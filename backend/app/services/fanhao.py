@@ -11,8 +11,17 @@ import re
 
 from .. import config
 
-# 番号主体：字母数字 + "-" + 数字
-_FANHAO_RE = re.compile(r"([a-zA-Z0-9]+-\d+)")
+# 番号主体：字母数字 + "-" + 数字；其后可再跟一个「分部号」-1 / -02
+#
+# 分部号用于上下部 / 分集这种「同一系列、但确实是两部独立影片」的命名
+# （MDSR-0006-1 与 MDSR-0006-2）。它们必须算作不同番号，否则洗板会把
+# 其中一部当成另一部的冗余版本删掉。
+#
+# 分部号的边界（很关键，别放宽）：
+#   1. 必须紧跟在番号数字之后，中间不能夹任何版本标签（ABP-123-C-2 不解析）；
+#   2. 只能是 1~2 位数字（-1 … -99）；
+#   3. 后面不能再接字母数字，否则 -4K / -8K / -1080p 会被误吃成「第 4 部」。
+_FANHAO_RE = re.compile(r"([a-zA-Z0-9]+-\d+)(?:-(\d{1,2})(?![0-9a-zA-Z]))?")
 _LEADING_DIGITS_RE = re.compile(r"^\d+([a-zA-Z])")
 _JAV_RE = re.compile(r"[a-zA-Z0-9]+-\d+")
 
@@ -53,10 +62,18 @@ def is_jav(text: str | None) -> bool:
     return _find_plain_fanhao(text) is not None
 
 
+def _with_part(raw: str, part: str | None) -> str:
+    """把分部号拼回番号，并归一前导零（-02 与 -2 视为同一部）。"""
+    if not part:
+        return raw
+    digits = part.lstrip("0") or part
+    return f"{raw}-{digits}"
+
+
 def parse_fanhao_info(text: str | None):
     """返回 (canonical, raw, has_leading)。
 
-    - raw            原样大写番号，如 ``100ABC-123``
+    - raw            原样大写番号（含分部号），如 ``100ABC-123`` / ``MDSR-0006-2``
     - canonical      去掉前置数字后的标准番号，如 ``ABC-123``
     - has_leading    是否存在前置数字
 
@@ -64,13 +81,18 @@ def parse_fanhao_info(text: str | None):
     1. 规范写法（带连字符）—— 与原脚本一致，优先匹配；
     2. 无连字符写法（如 ``katu00118`` / ``ABP00123``）—— 仅在完全找不到
        规范番号时兜底，避免影响既有洗板行为。
+
+    番号后面紧跟的 ``-1`` / ``-02`` 属于「分部号」（上下部、分集），
+    会保留在番号里，让 ``MDSR-0006-1`` 与 ``MDSR-0006-2`` 成为两个
+    互不相干的番号；而 ``-C`` / ``-4K`` / ``-1080p`` 这类版本标签
+    仍然不算番号的一部分。
     """
     if not text:
         return None, None, False
 
     match = _FANHAO_RE.search(text)
     if match:
-        raw = match.group(1).upper()
+        raw = _with_part(match.group(1).upper(), match.group(2))
         stripped = _LEADING_DIGITS_RE.sub(r"\1", raw)
         has_leading = stripped != raw
         canonical = stripped if has_leading else raw
@@ -232,6 +254,7 @@ def main_fanhao(text: str | None) -> str:
     """从任意文件名 / 描述中提取「主番号」。
 
     例：``ABF-391-破解`` -> ``ABF-391``；``SSNI-497-C`` -> ``SSNI-497``；
+    ``MDSR-0006-2`` -> ``MDSR-0006-2``（分部号属于番号本体）；
     ``100ABC-123`` -> ``ABC-123``（受 IGNORE_LEADING_DIGITS 控制）。
     非 JAV 文本则原样（去扩展名、去首尾空白）返回。
     """
@@ -242,6 +265,8 @@ def main_fanhao(text: str | None) -> str:
     if not canonical:
         return base.strip()
     root = canonical if config.get_ignore_leading_digits() else raw
-    # 主番号只保留 根番号-数字 这一段，丢弃其后的一切标签
+    # 主番号只保留「根番号-数字[-分部号]」这一段，丢弃其后的一切标签
     m = _FANHAO_RE.match(root)
-    return m.group(1) if m else root
+    if not m:
+        return root
+    return _with_part(m.group(1), m.group(2))

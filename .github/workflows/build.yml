@@ -210,6 +210,12 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: python -m tests.test_cms_debounce
 
+      - name: 运行分部号识别测试
+        working-directory: backend
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python -m tests.test_part_number
+
   # ---------- 构建并推送 GHCR ----------
   build:
     needs: test
