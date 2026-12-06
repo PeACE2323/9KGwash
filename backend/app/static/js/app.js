@@ -1166,6 +1166,7 @@
       RECURSIVE: $("deliver-recursive").checked,
       REMOVE_EMPTY_DIRS: $("deliver-remove-empty").checked,
       OVERWRITE: $("deliver-overwrite").checked,
+      WESTERN_DATE_COMPLETE: $("deliver-western-date").checked,
       GROUPS: collectGroups(),
     };
   }
@@ -1188,6 +1189,7 @@
       $("deliver-recursive").checked = cfg.RECURSIVE !== false;
       $("deliver-remove-empty").checked = cfg.REMOVE_EMPTY_DIRS !== false;
       $("deliver-overwrite").checked = cfg.OVERWRITE !== false;
+      $("deliver-western-date").checked = cfg.WESTERN_DATE_COMPLETE === true;
 
       renderGroups(cfg.GROUPS || []);
       updateDeliverStatus(data.watcher);
@@ -1266,7 +1268,13 @@
       const stats = await api("/api/deliver/run", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dry_run: dryRun }),
+        body: JSON.stringify({
+          dry_run: dryRun,
+          // 日期补全是一个「勾了就立刻生效」的开关，不强制先保存设置
+          WESTERN_DATE_COMPLETE: $("deliver-western-date")
+            ? $("deliver-western-date").checked
+            : undefined,
+        }),
       });
       // 执行结果统一写入「活动日志 → 文件投递」，这里不再单独渲染结果面板
       if (stats.success) {

@@ -1937,6 +1937,17 @@ html[data-theme="light"] .log-tab.active .log-tab-count {
 }
 .field-hint.bad { color: var(--red-text); }
 
+/* 字段说明里的代码片段（两套主题下都可见，所以用半透明灰而不是固定色） */
+.field-hint code {
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(127, 127, 127, 0.16);
+  color: var(--text-dim);
+  word-break: break-all;
+}
+
 /* ---------- 元数据备份 ---------- */
 .bk-actions {
   display: flex;

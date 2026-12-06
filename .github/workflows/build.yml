@@ -215,6 +215,11 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
         run: python -m tests.test_part_number
+      - name: 运行欧美番号日期补全测试
+        working-directory: backend
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python -m tests.test_western_date
 
   # ---------- 构建并推送 GHCR ----------
   build:

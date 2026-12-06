@@ -153,7 +153,8 @@ def save_config():
     rules = res.get("RULES", [])
     logger.info(
         f"📦 [投递] 配置已更新：启用监控={'是' if res.get('ENABLED') else '否'}，"
-        f"监控目录={res.get('SCAN_DIR') or '未设置'}，最小体积={res.get('MIN_SIZE_MB')}MB，规则数={len(rules)}"
+        f"监控目录={res.get('SCAN_DIR') or '未设置'}，最小体积={res.get('MIN_SIZE_MB')}MB，"
+        f"欧美日期补全={'是' if res.get('WESTERN_DATE_COMPLETE') else '否'}，规则数={len(rules)}"
     )
     return jsonify({"success": True, "config": res})
 
@@ -165,7 +166,15 @@ def run_now():
 
     # 允许前端临时覆盖部分参数（不影响已保存配置）
     merged = dict(cfg)
-    for key in ("SCAN_DIR", "MIN_SIZE_MB", "RECURSIVE", "REMOVE_EMPTY_DIRS", "OVERWRITE", "SETTLE_SECONDS"):
+    for key in (
+        "SCAN_DIR",
+        "MIN_SIZE_MB",
+        "RECURSIVE",
+        "REMOVE_EMPTY_DIRS",
+        "OVERWRITE",
+        "SETTLE_SECONDS",
+        "WESTERN_DATE_COMPLETE",
+    ):
         if key in data:
             merged[key] = data[key]
     if "RULES" in data:

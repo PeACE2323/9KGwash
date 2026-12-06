@@ -524,6 +524,43 @@ def find_western(name: str) -> dict | None:
     }
 
 
+def complete_western_date(name: str) -> str:
+    """把欧美番号的 2 位年份补全成 4 位，得到严格的 ``YYYY.MM.DD``。
+
+    例：``BlackedRaw.26.09.23.Delilah.Dagger...1080p.MP4-P2P``
+        => ``BlackedRaw.2026.09.23.Delilah.Dagger...1080p.MP4-P2P``
+
+    约束（防止误伤其它数字）：
+      - 只处理 ``find_western()`` 能识别出的日期（厂牌.年.月.日 结构），
+        分辨率、体积、集数等无关数字不会被当日期改写；
+      - 年份已是 4 位时原样返回，重复调用幂等；
+      - 月份 1~12、日期 1~31 才改写，否则视为不是日期；
+      - 两位年份按滚动窗口换算：>= 70 视为 19xx，其余视为 20xx
+        （片源年份集中在 1970 之后，``26`` -> 2026、``99`` -> 1999）。
+    """
+    info = find_western(name)
+    if not info:
+        return name
+
+    parts = info["date"].split(".")
+    if len(parts) != 3:
+        return name
+
+    year, month, day = parts
+    if len(year) != 2:
+        return name  # 已经是 YYYY，无需补全
+    try:
+        y, mo, d = int(year), int(month), int(day)
+    except ValueError:
+        return name
+    if not (1 <= mo <= 12 and 1 <= d <= 31):
+        return name
+
+    full_year = 1900 + y if y >= 70 else 2000 + y
+    completed = f"{full_year:04d}.{month}.{day}"
+    return name[: info["start"]] + completed + name[info["end"] :]
+
+
 def insert_mark_after_western(name: str, mark: str) -> str:
     """在欧美番号的日期后追加标记，其余部分不变。
 

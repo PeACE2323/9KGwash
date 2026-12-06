@@ -57,6 +57,8 @@ def default_deliver_config() -> dict:
         "OVERWRITE": True,             # 目标同名文件覆盖
         "WATCH_INTERVAL": 60,          # 监控轮询间隔（秒）
         "SETTLE_SECONDS": 10,          # 文件最后修改距今需超过此时长才处理（防止拷到一半）
+        # 欧美番号日期补全：BlackedRaw.26.09.23 -> BlackedRaw.2026.09.23
+        "WESTERN_DATE_COMPLETE": False,
         # 分组规则：优先级 = 先看组的顺序，再看组内子规则的顺序，命中即停
         #   GROUPS[*].kind        组内共享：jav / western / other / fallback
         #   GROUPS[*].target_dir  组内共享目标目录
@@ -225,7 +227,7 @@ def normalize_deliver_config(raw: dict) -> dict:
         if key in raw:
             cfg[key] = str(raw.get(key) or "").strip()
 
-    for key in ("ENABLED", "RECURSIVE", "REMOVE_EMPTY_DIRS", "OVERWRITE"):
+    for key in ("ENABLED", "RECURSIVE", "REMOVE_EMPTY_DIRS", "OVERWRITE", "WESTERN_DATE_COMPLETE"):
         if key in raw:
             cfg[key] = bool(raw.get(key))
 
@@ -576,6 +578,14 @@ def process_one_file(path: str, cfg: dict, dry_run: bool = False) -> dict:
 
     if kind == "fallback":
         logger.info(f"   [-] 🏷️ [投递] 未命中任何关键字，执行兜底组[{group_name}]")
+
+    # ---- 3.5 欧美番号日期补全（26.09.23 -> 2026.09.23）----
+    # 只改日期那一段，其余文件名保持不变；开关在「投递基础设置」里。
+    if cfg.get("WESTERN_DATE_COMPLETE") and new_name:
+        filled = naming.complete_western_date(new_name)
+        if filled != new_name:
+            logger.info(f"   [-] 📅 [投递] 欧美番号日期补全: {new_name} -> {filled}")
+            new_name = filled
 
     final_dir = target_root
 
