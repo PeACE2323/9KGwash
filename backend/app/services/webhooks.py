@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
+import copy
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -15,7 +17,7 @@ import requests
 
 from .. import config
 from ..logging_setup import categorized
-from ..services import fs, history, meta_backup, washer
+from ..services import fs, history, meta_backup, naming, washer
 from ..services.fanhao import get_weight_and_fanhao, is_jav, parse_fanhao_info
 
 # 本模块日志统一打上分类标签，供前端「活动日志」按标签页筛选
@@ -220,6 +222,54 @@ def _drop_backup_for_deleted(item_path: str, item_name: str, fanhao: str, basena
         logger.warning(f"🗂️ [备份清理] ⚠️ 跳过（{r.get('reason')}）: {label}")
 
 
+def _swap_western_date(text: str, src: str, dst: str) -> str:
+    """把 ``text`` 里的日期串 ``src`` 换成 ``dst``（要求两侧不是数字）。
+
+    不能用 ``str.replace``：``2026.11.07`` 里本身就含有 ``26.11.07``，
+    直接替换会得到 ``202026.11.07``。加上数字边界后，四位年份里的那截
+    「26.11.07」前面紧邻 ``0``，会被边界挡掉。
+    """
+    pattern = re.compile(r"(?<!\d)" + re.escape(src) + r"(?!\d)")
+    return pattern.sub(lambda _m: dst, text)
+
+
+def _db_notify_payloads(payload, western: bool) -> list[dict]:
+    """为 DB online 生成转发负载，欧美番号同时给出两种日期写法。
+
+    媒体库里的记录有可能是按 ``Blackedraw.2026.11.07`` 建的，也有可能是按
+    ``Blackedraw.26.11.07`` 建的；删除通知只带一种写法会漏删另一条记录。
+    这里对 ``Item.Name`` / ``Item.Path`` 做日期段替换，得到两份负载分别发送。
+
+    非欧美影片、或名称里识别不到「厂牌.年.月.日」时，原样返回单份负载。
+    """
+    if not western:
+        return [payload]
+
+    item = payload.get("Item")
+    if not isinstance(item, dict):
+        return [payload]
+
+    name = item.get("Name") if isinstance(item.get("Name"), str) else ""
+    path = item.get("Path") if isinstance(item.get("Path"), str) else ""
+
+    forms = naming.western_date_forms(path) or naming.western_date_forms(name)
+    if len(forms) != 2:
+        return [payload]
+    full, short = forms
+
+    out: list[dict] = []
+    for src, dst in ((short, full), (full, short)):
+        clone = copy.deepcopy(payload)
+        fwd_item = clone.get("Item")
+        if isinstance(fwd_item, dict):
+            for key in ("Name", "Path"):
+                value = fwd_item.get(key)
+                if isinstance(value, str):
+                    fwd_item[key] = _swap_western_date(value, src, dst)
+        out.append(clone)
+    return out
+
+
 def handle_emby(payload, incoming_headers) -> tuple[str, str]:
     """返回 (判定结果, 说明)，判定结果用于 HTTP 响应体。"""
     if not payload:
@@ -230,6 +280,8 @@ def handle_emby(payload, incoming_headers) -> tuple[str, str]:
     item_type = item.get("Type", "")
     item_path = item.get("Path", "")
     item_name = item.get("Name", "")
+
+    canonical_fanhao = ""
 
     if event_type == "library.deleted":
         if item_type not in ["Movie", "Episode", "Video"]:
@@ -288,15 +340,22 @@ def handle_emby(payload, incoming_headers) -> tuple[str, str]:
 
     db_webhook = config.get_db_webhook()
     if db_webhook:
-        fwd_item = payload.get("Item", {}) or {}
-        logger.info(
-            f"📤 [中转转发] 将 Emby 事件 [{event_type}] ({fwd_item.get('Name', '')}) 转发至 DB online..."
-        )
+        # 欧美番号：库里可能按四位年份建记录、也可能按两位年份建记录，
+        # 删除通知两种写法都要发一次（见 _db_notify_payloads）。
+        western = event_type == "library.deleted" and not is_jav(canonical_fanhao)
+        targets = _db_notify_payloads(payload, western)
         headers = {k: v for k, v in (incoming_headers or {}).items() if k.lower() != "host"}
-        try:
-            resp = requests.post(db_webhook, json=payload, headers=headers, timeout=5)
-            logger.info(f"   [反馈] DB online 返回状态码: {resp.status_code}")
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"   [转发失败] {e}")
+        for idx, body in enumerate(targets, 1):
+            fwd_item = body.get("Item", {}) or {}
+            tag = f"（{idx}/{len(targets)}）" if len(targets) > 1 else ""
+            logger.info(
+                f"📤 [中转转发] 将 Emby 事件 [{event_type}] ({fwd_item.get('Name', '')}) "
+                f"转发至 DB online{tag}..."
+            )
+            try:
+                resp = requests.post(db_webhook, json=body, headers=headers, timeout=5)
+                logger.info(f"   [反馈] DB online 返回状态码: {resp.status_code}")
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"   [转发失败] {e}")
 
     return "Forwarded", "已转发"

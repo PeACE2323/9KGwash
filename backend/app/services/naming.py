@@ -561,6 +561,34 @@ def complete_western_date(name: str) -> str:
     return name[: info["start"]] + completed + name[info["end"] :]
 
 
+def western_date_forms(name: str) -> list[str]:
+    """返回欧美番号日期的两种写法 ``[YYYY.MM.DD, YY.MM.DD]``。
+
+    例：``BlackedRaw.26.09.23.xxx`` -> ``["2026.09.23", "26.09.23"]``
+        ``BlackedRaw.2026.09.23.xxx`` -> ``["2026.09.23", "26.09.23"]``
+
+    识别不到欧美日期（没有「厂牌.年.月.日」结构）时返回空列表。
+    用途：删除通知转发给 DB online 时，库里可能按四位年份建记录、也可能
+    按两位年份建记录，两种写法都要发一遍才不会漏删。
+    """
+    info = find_western(name)
+    if not info:
+        return []
+
+    parts = info["date"].split(".")
+    if len(parts) != 3:
+        return []
+
+    year, month, day = parts
+    try:
+        y = int(year)
+    except ValueError:
+        return []
+    if len(year) == 2:
+        y = 1900 + y if y >= 70 else 2000 + y
+    return [f"{y:04d}.{month}.{day}", f"{y % 100:02d}.{month}.{day}"]
+
+
 def insert_mark_after_western(name: str, mark: str) -> str:
     """在欧美番号的日期后追加标记，其余部分不变。
 

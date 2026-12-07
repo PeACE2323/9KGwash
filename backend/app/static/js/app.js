@@ -2764,6 +2764,14 @@
     if ($("bk-prune")) $("bk-prune").addEventListener("click", pruneBackup);
     if ($("bk-refresh")) $("bk-refresh").addEventListener("click", loadBackupStatus);
 
+    // 委托：圆圈问号只是「悬停看说明」，点它不要连带切换所在 label 的开关
+    document.addEventListener("click", (e) => {
+      const dot = e.target.closest(".help-dot");
+      if (!dot) return;
+      e.preventDefault();
+      e.stopPropagation();
+    });
+
     // 委托：点击带 data-copy 的元素即复制
     document.addEventListener("click", (e) => {
       const el = e.target.closest("[data-copy]");

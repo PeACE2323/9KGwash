@@ -7,7 +7,8 @@
   B. 投递引擎：开关打开才补全、关闭原样投递、真实移动时文件名已补全
   C. 不影响其它规则类型（JAV 加标记、无日期文件、兜底组）
   D. 配置层：默认值、归一化、API 读写
-  E. 前端结构：开关控件与说明文字
+  E. DB online 转发：欧美番号同时发「四位年份」「两位年份」两份负载
+  F. 前端结构：开关控件 + 圆圈问号悬停说明
 """
 
 from __future__ import annotations
@@ -181,6 +182,19 @@ for src in ["Foo.26.13.07.mp4", "Foo.26.11.32.mp4", "Foo.26.00.10.mp4"]:
 got = naming.complete_western_date("BlackedRaw.26.09.23.2160p.5.1.GB.mp4")
 check("分辨率与体积不变", got == "BlackedRaw.2026.09.23.2160p.5.1.GB.mp4", got)
 
+# western_date_forms：两种日期写法（删除通知要用）
+check("两位年份 -> 两种写法",
+      naming.western_date_forms("Blackedraw.26.11.07.mp4") == ["2026.11.07", "26.11.07"],
+      naming.western_date_forms("Blackedraw.26.11.07.mp4"))
+check("四位年份 -> 两种写法",
+      naming.western_date_forms("Blackedraw.2026.11.07.mp4") == ["2026.11.07", "26.11.07"],
+      naming.western_date_forms("Blackedraw.2026.11.07.mp4"))
+check("路径也能取到两种写法",
+      naming.western_date_forms("/media/STRM/x/Blackedraw.26.11.07/Blackedraw.26.11.07.mp4")
+      == ["2026.11.07", "26.11.07"])
+check("不是欧美番号时为空列表",
+      naming.western_date_forms("ABP-123.mp4") == [] and naming.western_date_forms("") == [])
+
 # 发布站前缀保留
 got = naming.complete_western_date("www.98T.la@BlackedRaw.26.09.23.1080p.mp4")
 check("发布站前缀保留", got == "www.98T.la@BlackedRaw.2026.09.23.1080p.mp4", got)
@@ -327,16 +341,123 @@ check("预览结果已补全年份", detail.get("new_name") == "Blackedraw.2026.
 clean(SCAN, OUT_WEST)
 
 # ---------------------------------------------------------------------------
-print("\nE. 前端结构")
+print("\nE. DB online 转发：欧美番号两种日期写法都发")
+# ---------------------------------------------------------------------------
+import requests as _requests  # noqa: E402
+
+from app import config as cfg  # noqa: E402
+from app.services import webhooks  # noqa: E402
+
+
+class _Resp:
+    status_code = 200
+
+
+class _NoSleep:
+    @staticmethod
+    def sleep(*_a, **_k):
+        pass
+
+
+POSTED = []
+_orig_post = _requests.post
+_orig_time = webhooks.time
+
+
+def _fake_post(url, json=None, headers=None, timeout=None):
+    POSTED.append({"url": url, "json": json})
+    return _Resp()
+
+
+_requests.post = _fake_post
+webhooks.time = _NoSleep  # 跳过 2.5s 幽灵等待
+cfg.update_runtime(DB_ONLINE_WEBHOOK="http://fake/db")
+
+
+def emby_deleted(name, path):
+    """模拟 Emby 的 library.deleted 事件。"""
+    return client.post(
+        "/emby_webhook",
+        json={"Event": "library.deleted", "Item": {"Type": "Movie", "Name": name, "Path": path}},
+    )
+
+
+# E1 两位年份：转发两份（四位 + 两位），Name 与 Path 都改写
+POSTED.clear()
+r = emby_deleted(
+    "Blackedraw.26.11.07",
+    "/media/STRM/欧美/Blackedraw.26.11.07/Blackedraw.26.11.07.mp4",
+)
+check("E1 事件被放行", r.data.decode() == "Forwarded", r.data.decode())
+check("E1 欧美影片转发两次", len(POSTED) == 2, POSTED)
+if len(POSTED) == 2:
+    names = [p["json"]["Item"]["Name"] for p in POSTED]
+    paths = [p["json"]["Item"]["Path"] for p in POSTED]
+    check("E1 第一份是四位年份", names[0] == "Blackedraw.2026.11.07", names)
+    check("E1 第二份是两位年份", names[1] == "Blackedraw.26.11.07", names)
+    check("E1 文件夹名一起改写",
+          "/Blackedraw.2026.11.07/" in paths[0] and "/Blackedraw.26.11.07/" in paths[1], paths)
+    check("E1 文件名一起改写",
+          paths[0].endswith("Blackedraw.2026.11.07.mp4"), paths[0])
+    check("E1 负载其余字段原样保留",
+          POSTED[0]["json"]["Event"] == "library.deleted", POSTED[0]["json"])
+
+# E2 已是四位年份：同样两份（四位在前、两位在后）
+POSTED.clear()
+r = emby_deleted(
+    "Blackedraw.2026.11.07",
+    "/media/STRM/欧美/Blackedraw.2026.11.07/Blackedraw.2026.11.07.mp4",
+)
+check("E2 四位年份也转发两次", len(POSTED) == 2, POSTED)
+if len(POSTED) == 2:
+    names = [p["json"]["Item"]["Name"] for p in POSTED]
+    check("E2 两种写法都在",
+          names == ["Blackedraw.2026.11.07", "Blackedraw.26.11.07"], names)
+
+# E3 JAV 影片：只发一份，原样
+POSTED.clear()
+r = emby_deleted("ABP-123", "/media/STRM/ABP-123/ABP-123.mp4")
+check("E3 JAV 只转发一次", len(POSTED) == 1, POSTED)
+check("E3 JAV 名称不被改写",
+      POSTED and POSTED[0]["json"]["Item"]["Name"] == "ABP-123", POSTED)
+
+# E4 没有欧美日期的普通影片：只发一份
+POSTED.clear()
+r = emby_deleted("Some Movie", "/x/Some Movie.mkv")
+check("E4 无日期只转发一次", len(POSTED) == 1, POSTED)
+
+# E5 未配置 DB webhook：一次都不发
+POSTED.clear()
+cfg.update_runtime(DB_ONLINE_WEBHOOK="")
+r = emby_deleted(
+    "Blackedraw.26.11.07",
+    "/media/STRM/欧美/Blackedraw.26.11.07/Blackedraw.26.11.07.mp4",
+)
+check("E5 未配置时不转发", POSTED == [], POSTED)
+
+_requests.post = _orig_post
+webhooks.time = _orig_time
+cfg.update_runtime(DB_ONLINE_WEBHOOK="")
+
+# ---------------------------------------------------------------------------
+print("\nF. 前端结构：开关 + 圆圈问号说明")
 # ---------------------------------------------------------------------------
 HTML = open(os.path.join(BASE, "app", "templates", "index.html"), encoding="utf-8").read()
 JS = open(os.path.join(BASE, "app", "static", "js", "app.js"), encoding="utf-8").read()
+CSS = open(os.path.join(BASE, "app", "static", "css", "app.css"), encoding="utf-8").read()
 
 check("HTML 有开关控件", 'id="deliver-western-date"' in HTML)
 check("HTML 有开关说明", "欧美番号日期补全" in HTML)
 check("HTML 说明含前后对照", "BlackedRaw.26.11.07" in HTML and "BlackedRaw.2026.11.07" in HTML)
+check("说明挂在圆圈问号上（data-tip）", 'class="help-dot"' in HTML and "data-tip=" in HTML)
+check("说明不再常显", 'id="deliver-western-date-hint"' not in HTML)
+check("问号可键盘聚焦", 'tabindex="0"' in HTML)
+check("CSS 有 help-dot 气泡样式", ".help-dot::after" in CSS and "content: attr(data-tip)" in CSS)
+check("气泡默认隐藏、悬停显示",
+      "visibility: hidden" in CSS and ".help-dot:hover::after" in CSS)
 check("JS 收集该字段", "deliver-western-date" in JS and "WESTERN_DATE_COMPLETE:" in JS)
-check("JS 回填该字段", 'WESTERN_DATE_COMPLETE === true' in JS)
+check("JS 回填该字段", "WESTERN_DATE_COMPLETE === true" in JS)
+check("点击问号不会切换开关", 'closest(".help-dot")' in JS and "e.preventDefault()" in JS)
 
 # 收尾
 clean(SCAN, OUT_WEST, OUT_JAV, OUT_FB)

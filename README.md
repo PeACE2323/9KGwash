@@ -282,7 +282,7 @@ docker compose up -d --build
 | `GET /api/scan_duplicates` 全库查重（版本/目录/同源番号三维判重） | `services/library.py` | ✅ 一致 |
 | **查重目录判定修正**：改用目录完整路径，父目录同名不再漏判 | `services/library.py` | 🔧 修复 |
 | `POST /api/resolve_duplicates` 查重洗板（跨目录粉碎 / 同目录降维） | `services/library.py` | ✅ 一致 |
-| `GET/POST /emby_webhook`：幽灵防御、档案拦截、本地扫描、去前缀转发、Header 透传 | `services/webhooks.py::handle_emby` | ✅ 一致 |
+| `GET/POST /emby_webhook`：幽灵防御、档案拦截、本地扫描、去前缀转发、Header 透传、欧美删除通知按「四位/两位年份」两种写法各发一份 | `services/webhooks.py::handle_emby` | ✅ 一致 |
 | `POST /api/config` 热更新 | `routers/main.py` | ✅ 一致 |
 | `GET /api/logs`（最近 100 行） | `routers/main.py` | ✅ 一致 |
 | 按天滚动日志 + 保留 3 天（`xiban-YYYY-MM-DD.log`） | `logging_setup.py` | ✅ 一致 |
@@ -416,6 +416,11 @@ CD2 通关、Emby 五种判定分支、去前缀转发、配置热更新、日�
 - 月份 1~12、日期 1~31 才改写，`26.13.45` 这类非法日期原样保留
 - 两位年份换算窗口：`>= 70` → 19xx，其余 → 20xx（`26` → 2026、`99` → 1999）
 - 默认**关闭**；勾上后「预览」和「立即执行」都立刻生效，不需要先保存设置
+- 说明文字收在开关旁边的**圆圈问号**里，鼠标移上去（或键盘聚焦）才显示
+- **删除通知同样按两种写法各发一份**：欧美影片被手动删除时，转发给
+  `DB_ONLINE_WEBHOOK` 的通知会发两次，一次 `Blackedraw.2026.11.07`、
+  一次 `Blackedraw.26.11.07`（库里两种写法都可能有记录，只发一种会漏删另一条）。
+  `Item.Name` 与 `Item.Path` 里的日期段会一起改，其它的字段原样透传
 
 ### 6.3 规则分组（组 + 子规则）
 
