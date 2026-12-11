@@ -615,3 +615,84 @@ def insert_mark_after_western(name: str, mark: str) -> str:
 def match_studio(name: str, studios: list[str]) -> str | None:
     """不分大小写地判断文件名是否含某个厂牌关键字。"""
     return match_any_keyword(name, studios)
+
+
+# ---------------------------------------------------------------------------
+# 番号裁剪（投递规则组的「只保留番号」「去除番号前信息」两个开关）
+# ---------------------------------------------------------------------------
+def fanhao_core(name: str) -> tuple[str, int, int] | None:
+    """定位「番号核心段」在名称中的位置。
+
+    先按 JAV 番号找（``ABP-123`` / ``katu00118``），找不到再按欧美
+    「厂牌.年.月.日」找（``BlackedRaw.26.09.23``）。
+
+    返回 ``(kind, start, end)``，kind 为 ``"jav"`` 或 ``"western"``；
+    认不出番号时返回 None。
+    """
+    if not name:
+        return None
+
+    info = find_fanhao(name)
+    if info:
+        return ("jav", info["start"], info["end"])
+
+    winfo = find_western(name)
+    if winfo:
+        start = winfo["start"]
+        studio = winfo.get("studio") or ""
+        if studio:
+            cut = winfo["start"] - len(studio) - 1
+            # 必须正好是「厂牌.」紧跟日期，否则不动，避免把前面的其它文字一起算进来
+            if cut >= 0 and name[cut:winfo["start"]].lower() == (studio + ".").lower():
+                start = cut
+        return ("western", start, winfo["end"])
+
+    return None
+
+
+def strip_before_fanhao(name: str) -> str:
+    """删除番号（或欧美厂牌日期）之前的所有内容，其余原样保留。
+
+    例：``hhd800.com@ABP-123_chinese.mp4`` -> ``ABP-123_chinese.mp4``
+        ``[ThZu.Cc]BlackedRaw.26.09.23.xxx.mp4`` -> ``BlackedRaw.26.09.23.xxx.mp4``
+
+    认不出番号时原样返回（不猜）。
+    """
+    core = fanhao_core(name)
+    if not core:
+        return name
+    _, start, _ = core
+    if start <= 0:
+        return name
+    return name[start:]
+
+
+def keep_fanhao_only(name: str, mark: str = "", mark_position: str = "after") -> str:
+    """只保留番号（连同本组添加的标记）与扩展名，其余全部丢弃。
+
+    例：``hhd800.com@ABP-123_chinese_1080p.mp4`` 标记 ``-U``（番号后）
+        -> ``ABP-123-U.mp4``
+        ``BlackedRaw.26.09.23.Delilah.1080p.mp4``（欧美无标记）
+        -> ``BlackedRaw.26.09.23.mp4``
+
+    认不出番号时原样返回（不猜）。
+    """
+    base, ext = split_name_ext(name)
+    core = fanhao_core(base)
+    if not core:
+        return name
+    kind, start, end = core
+    core_text = base[start:end]
+    if not core_text:
+        return name
+
+    label = (mark or "").strip()
+    # 欧美组不提供标记；JAV 标记原样拼接（不自动补 "-"，与 apply_mark 一致）
+    if label and kind == "jav":
+        low_text, low_label = core_text.lower(), label.lower()
+        if str(mark_position).lower() == "before":
+            if not low_text.startswith(low_label):
+                core_text = label + core_text
+        elif not low_text.endswith(low_label):
+            core_text = core_text + label
+    return core_text + ext

@@ -1110,6 +1110,20 @@ select option { background: var(--surface); color: var(--text); }
 }
 .skill-check:hover { color: var(--text); }
 
+/* 组级文件名裁剪开关（只保留番号 / 去除番号前信息） */
+.group-trim {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 22px;
+  padding: 2px 0 6px;
+}
+.group-trim .skill-check {
+  padding-bottom: 0;
+  gap: 6px;
+}
+.group-trim .help-dot { margin-left: -2px; }
+
 /* 类型提示 */
 .group-fallback-tip,
 .group-western-tip {

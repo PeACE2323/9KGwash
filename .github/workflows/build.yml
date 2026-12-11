@@ -220,6 +220,11 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
         run: python -m tests.test_western_date
+      - name: 运行投递文件名裁剪测试
+        working-directory: backend
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python -m tests.test_deliver_trim
 
   # ---------- 构建并推送 GHCR ----------
   build:

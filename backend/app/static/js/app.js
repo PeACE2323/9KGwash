@@ -819,7 +819,11 @@
     badgeEl.textContent = badgeText;
     badgeEl.className = "rule-kind-badge " + badgeCls;
 
-    node.querySelector(".group-count").textContent = `${childCount} 条子规则`;
+    // 文件名裁剪开关也进组头摘要，折叠时一眼能看到
+    let trimNote = "";
+    if (node.querySelector(".group-keep-fanhao").checked) trimNote = " · 只保留番号";
+    else if (node.querySelector(".group-strip-before").checked) trimNote = " · 去除番号前";
+    node.querySelector(".group-count").textContent = `${childCount} 条子规则${trimNote}`;
 
     const stateEl = node.querySelector(".rule-state");
     stateEl.textContent = enabled ? "启用" : "已停用";
@@ -978,6 +982,8 @@
     node.querySelector(".group-action").value = group.action || "move";
     node.querySelector(".group-enabled-cb").checked = group.enabled !== false;
     node.querySelector(".group-target").value = group.target_dir || "";
+    node.querySelector(".group-keep-fanhao").checked = group.keep_fanhao_only === true;
+    node.querySelector(".group-strip-before").checked = group.strip_before_fanhao === true;
 
     // 子规则
     const children = (group.children && group.children.length) ? group.children : [{}];
@@ -1007,6 +1013,8 @@
     node.querySelector(".group-kind").addEventListener("change", onHeadChange);
     node.querySelector(".group-action").addEventListener("change", onHeadChange);
     node.querySelector(".group-enabled-cb").addEventListener("change", onHeadChange);
+    node.querySelector(".group-keep-fanhao").addEventListener("change", onHeadChange);
+    node.querySelector(".group-strip-before").addEventListener("change", onHeadChange);
     node.querySelector(".group-target").addEventListener("input", onHeadChange);
     node.querySelector(".group-name").addEventListener("input", () => refreshGroupHead(node));
 
@@ -1138,6 +1146,8 @@
         action: node.querySelector(".group-action").value,
         enabled: node.querySelector(".group-enabled-cb").checked,
         target_dir: node.querySelector(".group-target").value.trim(),
+        keep_fanhao_only: node.querySelector(".group-keep-fanhao").checked,
+        strip_before_fanhao: node.querySelector(".group-strip-before").checked,
         children,
         _expanded: node.classList.contains("is-expanded"),
       });
@@ -2657,6 +2667,8 @@
         action: "move",
         enabled: true,
         target_dir: "",
+        keep_fanhao_only: false,
+        strip_before_fanhao: false,
         children: [{ keywords: [], mark: "-U", mark_position: "after", enabled: true }],
         _expanded: true, // 新增组默认展开，方便立即填写
       });
@@ -2678,6 +2690,8 @@
         action: "move",
         enabled: true,
         target_dir: "",
+        keep_fanhao_only: false,
+        strip_before_fanhao: false,
         children: [{ keywords: [], mark: "", mark_position: "after", enabled: true }],
         _expanded: true,
       });

@@ -178,6 +178,9 @@ def _normalize_group(raw: dict, idx: int = 0) -> dict:
         "enabled": bool(raw.get("enabled", True)),
         "target_dir": str(raw.get("target_dir") or "").strip(),
         "action": "copy" if str(raw.get("action", "move")).lower() == "copy" else "move",
+        # 文件名裁剪开关（重命名之后再裁剪，只影响本组最终投递的那一份）
+        "keep_fanhao_only": bool(raw.get("keep_fanhao_only", False)),
+        "strip_before_fanhao": bool(raw.get("strip_before_fanhao", False)),
         "children": children,
     }
 
@@ -587,6 +590,22 @@ def process_one_file(path: str, cfg: dict, dry_run: bool = False) -> dict:
             logger.info(f"   [-] 📅 [投递] 欧美番号日期补全: {new_name} -> {filled}")
             new_name = filled
 
+    # ---- 3.6 组级文件名裁剪（只保留番号 / 去除番号前信息）----
+    # 在链式改名与日期补全之后执行，只影响本组最终投递的那一份。
+    # 两个开关同时勾选时「只保留番号」更严格，以它为准。
+    if new_name and group.get("keep_fanhao_only"):
+        mark = (child.get("mark") or "")
+        pos = child.get("mark_position", "after")
+        trimmed = naming.keep_fanhao_only(new_name, mark, pos)
+        if trimmed != new_name:
+            logger.info(f"   [-] ✂️ [投递] 只保留番号: {new_name} -> {trimmed}")
+            new_name = trimmed
+    elif new_name and group.get("strip_before_fanhao"):
+        trimmed = naming.strip_before_fanhao(new_name)
+        if trimmed != new_name:
+            logger.info(f"   [-] ✂️ [投递] 去除番号前信息: {new_name} -> {trimmed}")
+            new_name = trimmed
+
     final_dir = target_root
 
     result["new_name"] = new_name
@@ -606,25 +625,29 @@ def process_one_file(path: str, cfg: dict, dry_run: bool = False) -> dict:
     # ---- 4. 执行投递 ----
     action = group.get("action", "move")
     overwrite = bool(cfg.get("OVERWRITE", True))
+    # 日志里必须给出完整落地路径（目录 + 最终文件名），否则日志看不出投到哪了
+    dst = os.path.join(final_dir, new_name)
 
     if dry_run:
-        logger.info(f"   [-] [Dry Run] 准备{('复制' if action == 'copy' else '移动')}: {new_name} -> {final_dir}")
+        logger.info(
+            f"   [-] [Dry Run] 准备{('复制' if action == 'copy' else '移动')}: {filename} -> {dst}"
+        )
         result["action"] = "dry-run"
-        result["target"] = os.path.join(final_dir, new_name)
+        result["target"] = dst
         return result
 
     if not _ensure_dir(final_dir):
         result["reason"] = "目标目录创建失败"
         return result
 
-    dst = os.path.join(final_dir, new_name)
+    # 覆盖模式关闭且目标已存在时，落盘名会变成 xxx_1.mp4，日志用实际落盘路径
     if os.path.exists(dst) and not overwrite:
         dst = _unique_target_path(dst)
 
     try:
         if action == "copy":
             shutil.copy2(path, dst)
-            logger.info(f"   [-] ✅ [投递] 已复制: {new_name} -> {final_dir}")
+            logger.info(f"   [-] ✅ [投递] 已复制: {filename} -> {dst}")
         else:
             # 移动时源文件名可能被改写：先在同一目录下改名，再移动
             src_for_move = path
@@ -637,7 +660,7 @@ def process_one_file(path: str, cfg: dict, dry_run: bool = False) -> dict:
                     logger.info(f"   [-] ✏️ [投递] 已重命名: {filename} -> {new_name}")
                     src_for_move = renamed
             shutil.move(src_for_move, dst)
-            logger.info(f"   [-] ✅ [投递] 已移动: {new_name} -> {final_dir}")
+            logger.info(f"   [-] ✅ [投递] 已移动: {filename} -> {dst}")
         result["action"] = "copied" if action == "copy" else "moved"
         result["target"] = dst
         return result

@@ -662,6 +662,21 @@
           </label>
         </div>
 
+        <div class="group-trim">
+          <label class="skill-check">
+            <input type="checkbox" class="group-keep-fanhao">
+            <span>只保留番号</span>
+            <span class="help-dot" tabindex="0" role="note" aria-label="只保留番号说明"
+                  data-tip="重命名后只保留番号（连同本组添加的标记）和扩展名，其它信息全部丢弃。例：hhd800.com@ABP-123_chinese_1080p.mp4（标记 -U）→ ABP-123-U.mp4；欧美 BlackedRaw.26.09.23.Delilah.1080p.mp4 → BlackedRaw.26.09.23.mp4。认不出番号的文件保持原名。">?</span>
+          </label>
+          <label class="skill-check">
+            <input type="checkbox" class="group-strip-before">
+            <span>去除番号前信息</span>
+            <span class="help-dot" tabindex="0" role="note" aria-label="去除番号前信息说明"
+                  data-tip="重命名后删除番号（或欧美厂牌日期）之前的所有内容，番号及其后面的信息保留。例：hhd800.com@ABP-123_chinese.mp4 → ABP-123_chinese.mp4。与「只保留番号」同时勾选时以「只保留番号」为准。">?</span>
+          </label>
+        </div>
+
         <div class="group-fallback-tip">
           兜底组：前面所有组都未命中时执行。仅处理<strong>通过体积阈值的媒体文件</strong>，原样投递、不改名。
         </div>
