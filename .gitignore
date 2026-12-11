@@ -9,6 +9,8 @@ venv/
 data/
 .dev/
 tests/_tmp/
+backend/tests/_tmp*/
+backend/tests/tmp*/
 *.log
 config.json
 wash_history.json
