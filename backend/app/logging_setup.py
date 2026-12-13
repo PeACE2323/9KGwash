@@ -57,13 +57,14 @@ CATEGORY_LABELS = {
     "hound": "空间猎犬",
     "dedup": "影片查重",
     "deliver": "文件投递",
+    "ltx": "LTX 洗版",
     "emby": "Emby 中转",
     "system": "系统",
 }
 VALID_CATEGORIES = set(CATEGORY_LABELS)
 
 # 日志正文中的分类标签形如 "#wash#"
-_CATEGORY_TAG_RE = re.compile(r"#(wash|hound|dedup|deliver|emby|system)#")
+_CATEGORY_TAG_RE = re.compile(r"#(wash|hound|dedup|deliver|ltx|emby|system)#")
 
 
 def tag(category: str, msg: str) -> str:

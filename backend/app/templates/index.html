@@ -49,6 +49,10 @@
           <span class="nav-icon">📦</span><span class="nav-label">文件投递</span>
           <span class="nav-dot" id="nav-deliver-dot" title="监控已启用" style="display:none"></span>
         </button>
+        <button class="nav-item" data-view="ltx">
+          <span class="nav-icon">🧩</span><span class="nav-label">LTX 洗版</span>
+          <span class="nav-dot" id="nav-ltx-dot" title="定时扫描已开启" style="display:none"></span>
+        </button>
         <button class="nav-item" data-view="washcfg">
           <span class="nav-icon">⚖️</span><span class="nav-label">洗版权重</span>
         </button>
@@ -301,6 +305,121 @@
             </p>
             <div id="group-list" class="group-list">
               <div class="empty-hint">还没有规则组，点击右上角「添加规则组」</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ---------- 视图：LTX 洗版 ---------- -->
+        <section class="view" id="view-ltx">
+          <!-- 连接设置 -->
+          <div class="card">
+            <div class="card-head">
+              <h2>🔌 连接设置</h2>
+              <div class="head-tools">
+                <span class="status-msg" id="ltx-msg"></span>
+                <button class="btn btn-ghost btn-sm" id="ltx-test-btn">🧪 连接自检</button>
+                <button class="btn btn-primary btn-sm" id="ltx-save-btn">💾 保存</button>
+              </div>
+            </div>
+            <p class="view-tip">
+              连接 Emby 读取媒体库 → 判断哪些影片还不是 LTX 破解版 → 到 avdb 找 LTX 资源 → 让 avdb 用它已配好的 CloudDrive2 下载器拉取。
+              凭据只保存在容器内的 <code>/config/ltx.json</code>，不会回传到浏览器。
+            </p>
+
+            <div class="form-grid">
+              <label class="field">
+                <span>Emby 地址</span>
+                <input type="text" id="ltx-emby-base" placeholder="http://192.168.6.2:9096">
+              </label>
+              <label class="field">
+                <span>Emby API Key</span>
+                <input type="password" id="ltx-emby-key" placeholder="Emby 控制台 → 高级 → API 密钥">
+              </label>
+              <label class="field">
+                <span>avdb 地址</span>
+                <input type="text" id="ltx-avdb-base" placeholder="http://192.168.6.2:8081">
+              </label>
+              <label class="field">
+                <span>avdb 长期 Token</span>
+                <input type="password" id="ltx-avdb-token" placeholder="avdb → 设置 → 开放 API">
+              </label>
+              <label class="field">
+                <span>avdb 账号（可选）</span>
+                <input type="text" id="ltx-avdb-user" placeholder="Token 留空时用账号密码登录">
+              </label>
+              <label class="field">
+                <span>avdb 密码</span>
+                <input type="password" id="ltx-avdb-pass" placeholder="Token 留空时用账号密码登录">
+              </label>
+            </div>
+
+            <div class="form-grid">
+              <label class="field">
+                <span>「已是 LTX」关键字（逗号分隔）</span>
+                <input type="text" id="ltx-mark-keywords" placeholder="ltx">
+                <small class="field-hint">出现在文件名或 Emby 标签里就认为已经是 LTX 版，不分大小写。</small>
+              </label>
+              <label class="field">
+                <span>avdb 资源站（逗号分隔）</span>
+                <input type="text" id="ltx-source-sites" placeholder="ltx, ltxjav">
+                <small class="field-hint">对应 avdb 的 <code>website</code> 枚举，只有这些站点的资源才算命中。</small>
+              </label>
+              <label class="field">
+                <span>单次最多提交下载数</span>
+                <input type="text" id="ltx-max-per-run" placeholder="30">
+              </label>
+            </div>
+
+            <div class="switch-row">
+              <label class="switch-item">
+                <input type="checkbox" id="ltx-dry-run">
+                <span>模拟运行</span>
+                <span class="help-dot" tabindex="0" role="note" aria-label="模拟运行说明"
+                      data-tip="勾选后只做匹配和写日志，不会向 avdb 提交任何下载指令。确认判据和资源站都对了再关掉。">?</span>
+              </label>
+            </div>
+
+            <div class="result-box" id="ltx-test-box" hidden>
+              <div class="empty-hint">点「连接自检」验证 Emby 与 avdb。</div>
+            </div>
+          </div>
+
+          <!-- 媒体库策略 -->
+          <div class="card">
+            <div class="card-head">
+              <h2>📚 媒体库策略</h2>
+              <div class="head-tools">
+                <span class="status-msg" id="ltx-lib-msg"></span>
+                <button class="btn btn-ghost btn-sm" id="ltx-fetch-libs-btn">🔄 从 Emby 读取媒体库</button>
+                <button class="btn btn-primary btn-sm" id="ltx-save-libs-btn">💾 保存策略</button>
+              </div>
+            </div>
+            <p class="view-tip">
+              每个媒体库一套独立策略：用哪几级判据、去哪些资源站找、要不要自动下载、什么时候定时跑。
+              定时到点后如果 <strong>自动下载</strong> 是开的，就直接提交，无需人工确认。
+            </p>
+            <div id="ltx-lib-list" class="ltx-lib-list">
+              <div class="empty-hint">还没有媒体库。点右上角「从 Emby 读取媒体库」。</div>
+            </div>
+          </div>
+
+          <!-- 扫描与候选 -->
+          <div class="card card-fill">
+            <div class="card-head">
+              <h2>🎯 扫描与候选</h2>
+              <div class="head-tools">
+                <span class="status-msg" id="ltx-scan-msg"></span>
+                <button class="btn btn-ghost btn-sm" id="ltx-refresh-btn">🔄 刷新</button>
+                <button class="btn btn-primary btn-sm" id="ltx-scan-all-btn">🔍 扫描全部启用的库</button>
+              </div>
+            </div>
+            <p class="view-tip">
+              扫描结果按番号去重；<strong>已是 LTX</strong> 的条目只做记录不会下载，<strong>待补</strong>的会去 avdb 查资源。
+              单条也可以点「下载」手动补。
+            </p>
+            <div class="ltx-summary" id="ltx-summary" hidden></div>
+            <div class="result-box" id="ltx-items-box">
+              <div class="empty-hint">还没有扫描记录。</div>
             </div>
           </div>
         </section>

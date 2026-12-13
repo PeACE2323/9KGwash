@@ -1,0 +1,852 @@
+"""LTX 洗版：Emby 读库 → 三级判据 → avdb 查 LTX 资源 → 提交下载。
+
+三级判据（可在每个媒体库策略里选择）：
+    L1 path        文件名/路径里带关键字（默认 ``ltx``）——最稳，不依赖外部接口
+    L2 tags        Emby 条目的 ``Tags`` 里带关键字
+    L3 avdb        反查 avdb 的 ``articles/library-status``，看该番号的资源来源站
+
+判定为「已经是 LTX 版」的条目直接跳过；其余进入 avdb 搜索，命中
+``SOURCE_SITES``（默认 ``ltx`` / ``ltxjav``）的资源就提交下载，下载完成
+后由既有的洗版/投递链路接管。
+
+avdb 的响应体在 OpenAPI 里全部声明为 ``{}``，所以这里所有解析都必须容错：
+取不到预期字段时退化为「不确定」，而不是抛异常。
+"""
+
+from __future__ import annotations
+
+import os
+import time
+
+import requests
+
+from ..logging_setup import categorized
+from . import fanhao, ltx_store, naming
+
+logger = categorized("ltx")
+
+# 单次 HTTP 超时（秒）
+TIMEOUT = 20
+# 两次 avdb 请求之间的间隔，避免把自建服务打满
+AVDB_GAP = 0.25
+# Emby 分页大小
+EMBY_PAGE = 200
+# 单个媒体库最多扫描多少个条目（防跑飞）
+MAX_SCAN_ITEMS = 20000
+
+# Emby 条目里代表「文件路径」的字段
+_PATH_KEYS = ("Path", "path")
+# avdb 条目里可能表示资源站的字段名（大小写不一，统一小写比对）
+_SITE_KEYS = ("website", "site", "source_site", "from_site", "site_name", "website_name", "source")
+# avdb 条目里可能表示唯一 id 的字段名
+_TID_KEYS = ("tid", "id", "article_id", "Id")
+# avdb 列表响应里可能包一层的键
+_LIST_KEYS = ("data", "items", "list", "results", "records", "rows")
+
+
+# ---------------------------------------------------------------------------
+# 通用小工具
+# ---------------------------------------------------------------------------
+def _first(d, *keys, default=None):
+    if not isinstance(d, dict):
+        return default
+    for k in keys:
+        if k in d and d[k] is not None:
+            return d[k]
+    # 大小写不敏感兜底
+    low = {str(k).lower(): v for k, v in d.items()}
+    for k in keys:
+        if k.lower() in low and low[k.lower()] is not None:
+            return low[k.lower()]
+    return default
+
+
+def _as_list(payload) -> list:
+    """从任意响应里挖出「对象列表」。"""
+    if isinstance(payload, list):
+        return payload
+    if not isinstance(payload, dict):
+        return []
+    for key in _LIST_KEYS:
+        v = _first(payload, key)
+        if isinstance(v, list):
+            return v
+    # 再深一层（data: {items: [...]}）
+    for key in _LIST_KEYS:
+        v = _first(payload, key)
+        if isinstance(v, dict):
+            for k2 in _LIST_KEYS:
+                v2 = _first(v, k2)
+                if isinstance(v2, list):
+                    return v2
+    return []
+
+
+def _extract_magnet(payload) -> str:
+    """从 magnets 响应里挖出第一个磁力链接。"""
+    text_keys = ("magnet", "magnet_link", "magnetLink", "link", "url", "uri")
+
+    def walk(node, depth=0):
+        if depth > 5:
+            return ""
+        if isinstance(node, str):
+            return node if node.startswith("magnet:") else ""
+        if isinstance(node, list):
+            for x in node:
+                got = walk(x, depth + 1)
+                if got:
+                    return got
+            return ""
+        if isinstance(node, dict):
+            for k in text_keys:
+                v = _first(node, k)
+                if isinstance(v, str) and v.startswith("magnet:"):
+                    return v
+            for v in node.values():
+                got = walk(v, depth + 1)
+                if got:
+                    return got
+        return ""
+
+    return walk(payload)
+
+
+def _num(value) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+# ---------------------------------------------------------------------------
+# 文件名 → 番号
+# ---------------------------------------------------------------------------
+def extract_key(filename: str) -> tuple[str, str]:
+    """从文件名（可带路径）提取番号键与类型。
+
+    返回 ``(key, kind)``：``kind`` 为 ``"jav"`` / ``"western"`` / ``""``。
+
+    JAV 用 ``fanhao.parse_fanhao_info()`` 的**规范化番号**（与洗板用的是同一套：
+    ``katu00118hhb`` -> ``KATU-118``、``MDSR-0006-2`` 保留分部号），
+    欧美用 ``naming.find_western()`` 的「厂牌.日期」。
+    """
+    base = os.path.splitext(os.path.basename(filename or ""))[0]
+    if not base:
+        return "", ""
+
+    canonical = fanhao.parse_fanhao_info(base)
+    if isinstance(canonical, tuple) and canonical and canonical[0]:
+        return str(canonical[0]).upper(), "jav"
+
+    winfo = naming.find_western(base)
+    if winfo and winfo.get("date"):
+        key = (str(winfo.get("prefix") or "") + str(winfo["date"])).strip(" ._-")
+        if key:
+            return key, "western"
+    return "", ""
+
+
+def _item_path(item: dict) -> str:
+    for key in _PATH_KEYS:
+        v = _first(item, key)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    # MediaSources[0].Path（部分条目顶层没有 Path）
+    sources = _first(item, "MediaSources", "media_sources")
+    if isinstance(sources, list) and sources:
+        v = _first(sources[0], *_PATH_KEYS)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    return ""
+
+
+def _item_tags(item: dict) -> list[str]:
+    tags = _first(item, "Tags", "tags")
+    if isinstance(tags, list):
+        return [str(t) for t in tags if str(t).strip()]
+    if isinstance(tags, str) and tags.strip():
+        return [tags.strip()]
+    return []
+
+
+def _match_keywords(texts, keywords) -> str:
+    """返回命中的关键字（不分大小写），没命中返回空串。"""
+    lows = [str(k).lower() for k in keywords if str(k).strip()]
+    for text in texts:
+        low = str(text or "").lower()
+        if not low:
+            continue
+        for kw in lows:
+            if kw in low:
+                return kw
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Emby
+# ---------------------------------------------------------------------------
+def _emby_headers(cfg: dict) -> dict:
+    return {"X-Emby-Token": cfg.get("EMBY_KEY", ""), "Accept": "application/json"}
+
+
+def emby_libraries(cfg: dict) -> tuple[list[dict], str]:
+    """列出 Emby 全部媒体库。返回 ``(libraries, error)``。"""
+    base = str(cfg.get("EMBY_BASE") or "").rstrip("/")
+    if not base:
+        return [], "未填写 Emby 地址"
+    if not cfg.get("EMBY_KEY"):
+        return [], "未填写 Emby API Key"
+    try:
+        r = requests.get(f"{base}/Library/MediaFolders", headers=_emby_headers(cfg), timeout=TIMEOUT)
+    except Exception as e:  # noqa: BLE001
+        return [], f"连接失败: {e}"
+    if r.status_code == 401:
+        return [], "Emby API Key 无效或已过期"
+    if r.status_code != 200:
+        return [], f"Emby 返回状态码 {r.status_code}"
+    try:
+        payload = r.json()
+    except Exception:  # noqa: BLE001
+        return [], "Emby 返回的不是 JSON"
+
+    out = []
+    for item in _as_list(payload):
+        lib_id = str(_first(item, "Id", "id") or "").strip()
+        if not lib_id:
+            continue
+        out.append(
+            {
+                "id": lib_id,
+                "name": str(_first(item, "Name", "name") or lib_id),
+                "type": str(_first(item, "CollectionType", "collection_type") or ""),
+                "locations": _first(item, "Locations", "locations") or [],
+            }
+        )
+    out.sort(key=lambda x: x["name"])
+    return out, ""
+
+
+def emby_items(cfg: dict, lib_id: str) -> tuple[list[dict], str]:
+    """分页拉取某个媒体库的全部影片条目。"""
+    base = str(cfg.get("EMBY_BASE") or "").rstrip("/")
+    fields = "Path,MediaSources,Tags,ProviderIds,ProductionYear,ParentId"
+    items: list[dict] = []
+    start = 0
+    while start < MAX_SCAN_ITEMS:
+        params = {
+            "ParentId": lib_id,
+            "Recursive": "true",
+            "IncludeItemTypes": "Movie,Video,Episode",
+            "Fields": fields,
+            "Limit": EMBY_PAGE,
+            "StartIndex": start,
+            "SortBy": "SortName",
+            "SortOrder": "Ascending",
+        }
+        try:
+            r = requests.get(f"{base}/Items", headers=_emby_headers(cfg), params=params, timeout=TIMEOUT)
+        except Exception as e:  # noqa: BLE001
+            return items, f"读取媒体库失败: {e}"
+        if r.status_code == 401:
+            return items, "Emby API Key 无效或已过期"
+        if r.status_code != 200:
+            return items, f"Emby 返回状态码 {r.status_code}"
+        try:
+            payload = r.json()
+        except Exception:  # noqa: BLE001
+            return items, "Emby 返回的不是 JSON"
+
+        batch = _as_list(payload)
+        if not batch:
+            break
+        items.extend(batch)
+        if len(batch) < EMBY_PAGE:
+            break
+        start += EMBY_PAGE
+    return items, ""
+
+
+# ---------------------------------------------------------------------------
+# avdb
+# ---------------------------------------------------------------------------
+def _avdb_base(cfg: dict) -> str:
+    return str(cfg.get("AVDB_BASE") or "").rstrip("/")
+
+
+def avdb_token(cfg: dict, force_login: bool = False) -> tuple[str, str]:
+    """取 avdb 访问 Token。优先用配置里的长期 Token。"""
+    tok = str(cfg.get("AVDB_TOKEN") or "").strip()
+    if tok:
+        return tok, ""
+
+    if not force_login:
+        cached = ltx_store.get_cached_token()
+        if cached:
+            return cached, ""
+
+    user = str(cfg.get("AVDB_USER") or "").strip()
+    pwd = str(cfg.get("AVDB_PASS") or "")
+    base = _avdb_base(cfg)
+    if not (user and pwd and base):
+        return "", "未配置 avdb Token，且没有可用的账号密码"
+    try:
+        r = requests.post(
+            f"{base}/api/v1/users/login",
+            data={"username": user, "password": pwd},
+            timeout=TIMEOUT,
+        )
+    except Exception as e:  # noqa: BLE001
+        return "", f"avdb 登录失败: {e}"
+    if r.status_code != 200:
+        return "", f"avdb 登录返回状态码 {r.status_code}"
+    try:
+        payload = r.json()
+    except Exception:  # noqa: BLE001
+        return "", "avdb 登录返回的不是 JSON"
+
+    if _num(_first(payload, "code", default=0)) not in (0, 200):
+        return "", str(_first(payload, "message", "detail", default="avdb 登录失败"))
+
+    data = _first(payload, "data", default=payload)
+    token = str(
+        _first(data, "access_token", "token", "accessToken", default="")
+        or _first(payload, "access_token", "token", default="")
+        or ""
+    )
+    if not token:
+        return "", "avdb 登录成功但没拿到 Token"
+    ltx_store.set_cached_token(token)
+    logger.info("🧩 [LTX] avdb 账号登录成功，Token 已缓存（6 小时）。")
+    return token, ""
+
+
+def _avdb_headers(token: str) -> dict:
+    return {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+
+
+def avdb_search(cfg: dict, token: str, number: str, lib: dict) -> tuple[list[dict], str]:
+    """按番号搜索 avdb，返回条目列表（未按站点过滤）。"""
+    base = _avdb_base(cfg)
+    if not base:
+        return [], "未填写 avdb 地址"
+    body = {
+        "page": 1,
+        "page_size": 20,
+        "number": number,
+        "search_mode": "number",
+        "include_resource_groups": False,
+    }
+    section = str(lib.get("section") or "").strip()
+    if section:
+        body["section"] = section
+    try:
+        r = requests.post(
+            f"{base}/api/v1/articles/search",
+            json=body,
+            headers=_avdb_headers(token),
+            timeout=TIMEOUT,
+        )
+    except Exception as e:  # noqa: BLE001
+        return [], f"搜索失败: {e}"
+    if r.status_code in (401, 403):
+        return [], "avdb Token 无效或无权限"
+    if r.status_code != 200:
+        return [], f"avdb 搜索返回状态码 {r.status_code}"
+    try:
+        payload = r.json()
+    except Exception:  # noqa: BLE001
+        return [], "avdb 返回的不是 JSON"
+    return _as_list(payload), ""
+
+
+def filter_by_site(items: list[dict], sites: list[str]) -> tuple[list[dict], bool]:
+    """按资源站过滤。返回 ``(命中条目, 是否识别到了站点字段)``。
+
+    识别不到任何站点字段时**不**过滤（fail-open），由调用方给出提示。
+    """
+    wanted = [s.lower() for s in sites if s]
+    if not wanted:
+        return list(items), True
+    known = False
+    hits: list[dict] = []
+    for item in items:
+        site = ""
+        for key in _SITE_KEYS:
+            v = _first(item, key)
+            if isinstance(v, str) and v.strip():
+                site = v.strip().lower()
+                break
+        if not site:
+            # 可能是嵌套结构 {source: {site: "ltx"}}
+            src = _first(item, "resource_source", "source_info")
+            if isinstance(src, dict):
+                v = _first(src, *_SITE_KEYS)
+                if isinstance(v, str) and v.strip():
+                    site = v.strip().lower()
+        if site:
+            known = True
+            if any(w in site for w in wanted):
+                hits.append(item)
+        else:
+            # 单条没站点信息时先留着，最后看整体是否 known
+            hits.append(item)
+    if not known:
+        return list(items), False
+    return hits, True
+
+
+def avdb_library_status(cfg: dict, token: str, numbers: list[str]) -> tuple[dict, str]:
+    """L3 判据：反查一批番号在 avdb 里的收录/来源情况。
+
+    返回 ``{number: {"in_library": bool, "sites": [str]}}``。
+    """
+    base = _avdb_base(cfg)
+    if not base or not numbers:
+        return {}, ""
+    try:
+        r = requests.post(
+            f"{base}/api/v1/articles/library-status",
+            json={"numbers": list(numbers)},
+            headers=_avdb_headers(token),
+            timeout=TIMEOUT,
+        )
+    except Exception as e:  # noqa: BLE001
+        return {}, f"查询失败: {e}"
+    if r.status_code != 200:
+        return {}, f"avdb 返回状态码 {r.status_code}"
+    try:
+        payload = r.json()
+    except Exception:  # noqa: BLE001
+        return {}, "avdb 返回的不是 JSON"
+
+    out: dict = {}
+    for row in _as_list(payload):
+        number = str(_first(row, "number", "fanhao", "code", default="") or "").strip()
+        if not number:
+            continue
+        in_lib = bool(_first(row, "in_library", "inLibrary", "exists", default=False))
+        sites: list[str] = []
+        raw_sites = _first(row, "sites", "site", "source", default=None)
+        if isinstance(raw_sites, str):
+            sites = [raw_sites]
+        elif isinstance(raw_sites, list):
+            for s in raw_sites:
+                if isinstance(s, str):
+                    sites.append(s)
+                elif isinstance(s, dict):
+                    v = _first(s, *_SITE_KEYS)
+                    if isinstance(v, str):
+                        sites.append(v)
+        out[number.upper()] = {"in_library": in_lib, "sites": sites}
+    return out, ""
+
+
+def avdb_submit(cfg: dict, token: str, tid: int) -> tuple[bool, str]:
+    """提交一个下载任务。先试 ``GET /articles/download?tid=``，失败再走 link 接口。"""
+    base = _avdb_base(cfg)
+    if not base or not tid:
+        return False, "缺少 tid"
+
+    try:
+        r = requests.get(
+            f"{base}/api/v1/articles/download",
+            params={"tid": tid},
+            headers=_avdb_headers(token),
+            timeout=TIMEOUT,
+        )
+        if r.status_code == 200:
+            return True, "已提交（download）"
+        first_err = f"download 返回 {r.status_code}"
+    except Exception as e:  # noqa: BLE001
+        first_err = f"download 异常: {e}"
+
+    # 兜底：先取磁力链，再用 link 接口提交
+    magnet = ""
+    try:
+        r2 = requests.post(
+            f"{base}/api/v1/articles/magnets",
+            json={"tids": [tid], "include_resource_groups": False},
+            headers=_avdb_headers(token),
+            timeout=TIMEOUT,
+        )
+        if r2.status_code == 200:
+            magnet = _extract_magnet(r2.json())
+    except Exception:  # noqa: BLE001
+        pass
+    if not magnet:
+        return False, first_err
+
+    try:
+        r3 = requests.post(
+            f"{base}/api/v1/articles/download/link",
+            json={"tid": tid, "link": magnet, "downloader": "", "save_path": ""},
+            headers=_avdb_headers(token),
+            timeout=TIMEOUT,
+        )
+        if r3.status_code == 200:
+            return True, "已提交（download/link）"
+        return False, f"download/link 返回 {r3.status_code}"
+    except Exception as e:  # noqa: BLE001
+        return False, f"download/link 异常: {e}"
+
+
+# ---------------------------------------------------------------------------
+# 判定
+# ---------------------------------------------------------------------------
+def judge_item(cfg: dict, lib: dict, item: dict, status_map: dict | None = None) -> dict:
+    """对单个 Emby 条目做三级判定。
+
+    返回 ``{key, kind, path, tags, is_ltx, hits:[...], title, emby_id}``。
+    """
+    path = _item_path(item)
+    title = str(_first(item, "Name", "name", default="") or "")
+    emby_id = str(_first(item, "Id", "id", default="") or "")
+    key, kind = extract_key(path or title)
+    tags = _item_tags(item)
+    keywords = cfg.get("MARK_KEYWORDS") or ["ltx"]
+    mode = lib.get("judge") or ltx_store.DEFAULT_JUDGE
+
+    hits: list[str] = []
+    # L1：文件名/路径
+    if mode in ("path", "path+tags", "path+avdb", "all"):
+        hit = _match_keywords([path, os.path.basename(path or "")], keywords)
+        if hit:
+            hits.append(f"path:{hit}")
+    # L2：Emby 标签
+    if mode in ("path+tags", "all"):
+        hit = _match_keywords(tags, keywords)
+        if hit:
+            hits.append(f"tag:{hit}")
+    # L3：avdb 来源站
+    if mode in ("path+avdb", "all") and status_map and key:
+        st = status_map.get(key.upper()) or {}
+        site_text = " ".join(str(s) for s in (st.get("sites") or []))
+        hit = _match_keywords([site_text], cfg.get("SOURCE_SITES") or [])
+        if hit:
+            hits.append(f"avdb:{hit}")
+
+    return {
+        "key": key,
+        "kind": kind,
+        "path": path,
+        "title": title,
+        "emby_id": emby_id,
+        "tags": tags,
+        "is_ltx": bool(hits),
+        "hits": hits,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+def run_library_task(lib_id: str, trigger: str = "manual", dry_run: bool | None = None) -> dict:
+    """扫描一个媒体库：判定 → 查 avdb → 提交下载。
+
+    返回摘要 dict，异常情况放在 ``error`` 里，不抛给调用方。
+    """
+    started = time.time()
+    lib = ltx_store.find_library(lib_id)
+    if not lib:
+        return {"ok": False, "error": f"媒体库 {lib_id} 不存在", "library_id": lib_id}
+
+    cfg = ltx_store.current_ltx_config()
+    lib_name = lib.get("name") or lib_id
+    if dry_run is None:
+        dry_run = bool(cfg.get("DRY_RUN", True))
+    tag = "定时" if trigger == "schedule" else "手动"
+    logger.info(f"🧩 [LTX] [{tag}] 开始扫描媒体库「{lib_name}」{'（模拟运行）' if dry_run else ''}...")
+
+    items, err = emby_items(cfg, lib_id)
+    if err:
+        logger.error(f"🧩 [LTX] [{tag}] 媒体库「{lib_name}」读取失败: {err}")
+        ltx_store.set_scan_result(lib_id, ok=False, error=err, trigger=trigger, scanned=0, candidates=0, submitted=0)
+        ltx_store.save_state()
+        return {"ok": False, "error": err, "library_id": lib_id, "library_name": lib_name}
+
+    # L3 需要先把番号批量喂给 avdb
+    status_map: dict = {}
+    token, tok_err = avdb_token(cfg)
+    if lib.get("judge") in ("path+avdb", "all") and token:
+        keys: list[str] = []
+        for it in items:
+            k, _kind = extract_key(_item_path(it) or str(_first(it, "Name", default="") or ""))
+            if k and k.upper() not in keys:
+                keys.append(k.upper())
+        # 分批反查，每批 100 个
+        for i in range(0, len(keys), 100):
+            chunk = keys[i : i + 100]
+            got, st_err = avdb_library_status(cfg, token, chunk)
+            if st_err:
+                logger.warning(f"🧩 [LTX] avdb 来源反查失败（已降级为只靠路径/标签）: {st_err}")
+                break
+            status_map.update(got)
+            time.sleep(AVDB_GAP)
+        logger.info(f"🧩 [LTX] avdb 来源反查完成：{len(status_map)} 个番号有结果。")
+    elif lib.get("judge") in ("path+avdb", "all") and tok_err:
+        logger.warning(f"🧩 [LTX] avdb 未就绪（{tok_err}），本次只用路径/标签判定。")
+
+    judged: list[dict] = []
+    for it in items:
+        info = judge_item(cfg, lib, it, status_map)
+        judged.append(info)
+        if info["key"]:
+            ltx_store.upsert_item(
+                info["key"],
+                title=info["title"],
+                path=info["path"],
+                kind=info["kind"],
+                emby_id=info["emby_id"],
+                library_id=lib_id,
+                library_name=lib_name,
+                is_ltx=info["is_ltx"],
+                judge_hits=info["hits"],
+                tags=info["tags"][:12],
+            )
+
+    already = [j for j in judged if j["is_ltx"]]
+    candidates = [j for j in judged if j["key"] and not j["is_ltx"]]
+    unrecognized = [j for j in judged if not j["key"]]
+    logger.info(
+        f"🧩 [LTX] 媒体库「{lib_name}」共 {len(items)} 个条目："
+        f"已是 LTX {len(already)} 个，待补 {len(candidates)} 个，认不出番号 {len(unrecognized)} 个。"
+    )
+
+    # 查 avdb 是否有 LTX 资源
+    per_run = int(lib.get("max_per_run") or 0) or int(cfg.get("MAX_PER_RUN") or 30)
+    auto = bool(lib.get("auto_download", True))
+    submitted = 0
+    found = 0
+    details: list[dict] = []
+    search_token = token
+    if candidates and not search_token:
+        search_token, tok_err = avdb_token(cfg, force_login=True)
+        if not search_token:
+            logger.error(f"🧩 [LTX] avdb 不可用: {tok_err}")
+            ltx_store.set_scan_result(
+                lib_id,
+                ok=False,
+                error=tok_err,
+                trigger=trigger,
+                scanned=len(items),
+                candidates=len(candidates),
+                submitted=0,
+            )
+            ltx_store.save_state()
+            return {
+                "ok": False,
+                "error": tok_err,
+                "library_id": lib_id,
+                "library_name": lib_name,
+                "scanned": len(items),
+                "candidates": len(candidates),
+            }
+
+    for cand in candidates:
+        key = cand["key"]
+        rows, err = avdb_search(cfg, search_token, key, lib)
+        time.sleep(AVDB_GAP)
+        if err:
+            logger.warning(f"🧩 [LTX] 搜索「{key}」失败: {err}")
+            details.append({"fanhao": key, "title": cand["title"], "state": "搜索失败", "note": err})
+            ltx_store.upsert_item(key, source_state="error", source_note=err)
+            continue
+
+        rows, site_known = filter_by_site(rows, cfg.get("SOURCE_SITES") or [])
+        if not site_known:
+            logger.warning(f"🧩 [LTX] 搜索结果里没有可识别的站点字段，「{key}」按未过滤处理。")
+
+        if not rows:
+            details.append({"fanhao": key, "title": cand["title"], "state": "无 LTX 资源", "note": ""})
+            ltx_store.upsert_item(key, source_state="none", source_count=0, source_note="")
+            continue
+
+        found += 1
+        tid = _num(_first(rows[0], *_TID_KEYS))
+        title = str(_first(rows[0], "title", "name", default="") or "")
+        ltx_store.upsert_item(
+            key,
+            source_state="found",
+            source_count=len(rows),
+            source_tid=tid,
+            source_title=title,
+        )
+
+        if not auto:
+            details.append({"fanhao": key, "title": cand["title"], "state": "找到资源（未自动下载）", "note": title})
+            continue
+        if submitted >= per_run:
+            details.append({"fanhao": key, "title": cand["title"], "state": "找到资源（超出单次上限）", "note": title})
+            continue
+        if dry_run:
+            logger.info(f"   [-] 🧪 [模拟] 将提交下载: {key} (tid={tid}) {title}")
+            details.append({"fanhao": key, "title": cand["title"], "state": "模拟提交", "note": title})
+            ltx_store.upsert_item(key, download_state="dry_run")
+            continue
+
+        ok, note = avdb_submit(cfg, search_token, tid)
+        time.sleep(AVDB_GAP)
+        if ok:
+            submitted += 1
+            logger.info(f"   [-] ✅ [下载] {key} 已提交 (tid={tid}) {title}")
+            ltx_store.upsert_item(key, download_state="submitted", download_note=note, submitted_at=time.time())
+            details.append({"fanhao": key, "title": cand["title"], "state": "已提交下载", "note": title})
+        else:
+            logger.warning(f"   [-] ❌ [下载] {key} 提交失败: {note}")
+            ltx_store.upsert_item(key, download_state="failed", download_note=note)
+            details.append({"fanhao": key, "title": cand["title"], "state": "提交失败", "note": note})
+
+    elapsed = round(time.time() - started, 1)
+    logger.info(
+        f"🧩 [LTX] [{tag}] 媒体库「{lib_name}」扫描结束："
+        f"找到资源 {found} 个，提交下载 {submitted} 个，用时 {elapsed}s。"
+    )
+    ltx_store.set_scan_result(
+        lib_id,
+        ok=True,
+        error="",
+        trigger=trigger,
+        scanned=len(items),
+        already=len(already),
+        candidates=len(candidates),
+        unrecognized=len(unrecognized),
+        found=found,
+        submitted=submitted,
+        elapsed=elapsed,
+        details=details[:200],
+    )
+    ltx_store.save_state()
+    return {
+        "ok": True,
+        "library_id": lib_id,
+        "library_name": lib_name,
+        "scanned": len(items),
+        "already": len(already),
+        "candidates": len(candidates),
+        "unrecognized": len(unrecognized),
+        "found": found,
+        "submitted": submitted,
+        "elapsed": elapsed,
+        "details": details[:200],
+    }
+
+
+def _default_lib(cfg: dict) -> dict:
+    """手动下载时若找不到所属媒体库，用一个中性策略兜底。"""
+    return {
+        "id": "",
+        "name": "",
+        "enabled": True,
+        "judge": ltx_store.DEFAULT_JUDGE,
+        "sites": list(cfg.get("SOURCE_SITES") or []),
+        "section": "",
+        "auto_download": True,
+        "max_per_run": 0,
+        "schedule_enabled": False,
+        "schedule_times": [],
+    }
+
+
+def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
+    """手动为单个番号去 avdb 找 LTX 资源并提交下载。"""
+    key = str(fanhao or "").strip().upper()
+    if not key:
+        return {"ok": False, "error": "番号为空"}
+
+    cfg = ltx_store.current_ltx_config()
+    item = ltx_store.get_item(key)
+    lib = ltx_store.find_library(item.get("library_id") or "") or _default_lib(cfg)
+    if dry_run is None:
+        dry_run = bool(cfg.get("DRY_RUN", True))
+
+    token, tok_err = avdb_token(cfg)
+    if not token:
+        return {"ok": False, "error": tok_err, "fanhao": key}
+
+    rows, err = avdb_search(cfg, token, key, lib)
+    if err:
+        return {"ok": False, "error": err, "fanhao": key}
+
+    rows, site_known = filter_by_site(rows, cfg.get("SOURCE_SITES") or [])
+    if not rows:
+        ltx_store.upsert_item(key, source_state="none", source_count=0, source_note="")
+        ltx_store.save_state()
+        return {"ok": False, "error": "avdb 没找到 LTX 资源", "fanhao": key, "site_known": site_known}
+
+    tid = _num(_first(rows[0], *_TID_KEYS))
+    title = str(_first(rows[0], "title", "name", default="") or "")
+    if not tid:
+        return {"ok": False, "error": "搜索结果里没有 tid", "fanhao": key}
+
+    if dry_run:
+        ltx_store.upsert_item(
+            key,
+            source_state="found",
+            source_count=len(rows),
+            source_tid=tid,
+            source_title=title,
+            download_state="dry_run",
+        )
+        ltx_store.save_state()
+        logger.info(f"🧩 [LTX] 🧪 [模拟] 手动提交 {key} (tid={tid}) {title}")
+        return {"ok": True, "fanhao": key, "dry_run": True, "tid": tid, "title": title, "count": len(rows)}
+
+    ok, note = avdb_submit(cfg, token, tid)
+    ltx_store.upsert_item(
+        key,
+        source_state="found",
+        source_count=len(rows),
+        source_tid=tid,
+        source_title=title,
+        download_state="submitted" if ok else "failed",
+        download_note=note,
+        submitted_at=time.time() if ok else None,
+    )
+    ltx_store.save_state()
+    if ok:
+        logger.info(f"🧩 [LTX] ✅ 手动提交下载 {key} (tid={tid}) {title}")
+    else:
+        logger.warning(f"🧩 [LTX] ❌ 手动提交下载 {key} 失败: {note}")
+    return {
+        "ok": ok,
+        "fanhao": key,
+        "tid": tid,
+        "title": title,
+        "count": len(rows),
+        "note": note,
+        "error": "" if ok else note,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 连接自检
+# ---------------------------------------------------------------------------
+def selftest(cfg: dict) -> dict:
+    """逐项探测 Emby / avdb，返回给前端展示。"""
+    out: dict = {"emby": {}, "avdb": {}}
+
+    libs, err = emby_libraries(cfg)
+    out["emby"] = {"ok": not err, "error": err, "libraries": libs}
+
+    base = _avdb_base(cfg)
+    info = {"ok": False, "error": "", "token_source": "", "sample": {}}
+    if not base:
+        info["error"] = "未填写 avdb 地址"
+    else:
+        token, tok_err = avdb_token(cfg, force_login=True)
+        if not token:
+            info["error"] = tok_err
+        else:
+            info["token_source"] = "长期 Token" if cfg.get("AVDB_TOKEN") else "账号密码换取"
+            # 用一个已知存在的番号探一次搜索，验证权限与响应结构
+            rows, s_err = avdb_search(cfg, token, "ABP-123", {"section": ""})
+            if s_err:
+                info["error"] = s_err
+            else:
+                info["ok"] = True
+                info["sample"] = {
+                    "count": len(rows),
+                    "keys": sorted(list(rows[0].keys()))[:40] if rows else [],
+                }
+    out["avdb"] = info
+    return out

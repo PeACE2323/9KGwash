@@ -148,7 +148,11 @@ print("\n=== D. /api/logs/categories ===")
 r = client.get("/api/logs/categories")
 d = r.get_json()
 keys = [c["key"] for c in d["categories"]]
-check("包含全部分类", keys == ["all", "wash", "hound", "dedup", "deliver", "emby", "system"], keys)
+check(
+    "包含全部分类",
+    keys == ["all", "wash", "hound", "dedup", "deliver", "ltx", "emby", "system"],
+    keys,
+)
 counts = {c["key"]: c["count"] for c in d["categories"]}
 check("deliver 计数 > 0", counts["deliver"] > 0, counts)
 check("all 计数等于各行总数", counts["all"] == sum(v for k, v in counts.items() if k != "all"), counts)

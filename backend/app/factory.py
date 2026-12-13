@@ -9,6 +9,7 @@ from flask import Flask
 from . import config
 from .logging_setup import setup_logging
 from .routers.deliver_api import bp as deliver_bp
+from .routers.ltx_api import bp as ltx_bp
 from .routers.main import VERSION_LABEL, bp
 
 
@@ -30,6 +31,15 @@ def _print_banner() -> None:
         f"📦 文件投递: {'启用' if dcfg.get('ENABLED') else '未启用'} | "
         f"监控目录={dcfg.get('SCAN_DIR') or '未设置'} | 规则数={len(dcfg.get('RULES', []))}"
     )
+    from .services import ltx_store
+
+    lcfg = ltx_store.current_ltx_config()
+    libs = lcfg.get("LIBRARIES") or []
+    logger.info(
+        f"🧩 LTX 洗版: Emby={'已配置' if lcfg.get('EMBY_KEY') else '未配置'} | "
+        f"avdb={'已配置' if (lcfg.get('AVDB_TOKEN') or lcfg.get('AVDB_USER')) else '未配置'} | "
+        f"媒体库={len(libs)} 个 | 模拟运行={'是' if lcfg.get('DRY_RUN') else '否'}"
+    )
     logger.info("🌐 WebUI 控制台地址: 见宿主机映射端口")
     logger.info("===================================================")
 
@@ -46,6 +56,18 @@ def _start_deliver_watcher() -> None:
         logger.error(f"📦 投递监控线程启动失败: {e}")
 
 
+def _start_ltx_scheduler() -> None:
+    """启动 LTX 定时扫描线程（daemon）。"""
+    try:
+        from .services import ltx_store
+
+        ltx_store.start_scheduler()
+    except Exception as e:  # noqa: BLE001
+        from .logging_setup import logger
+
+        logger.error(f"🧩 LTX 定时线程启动失败: {e}")
+
+
 def create_app() -> Flask:
     config.init_config()
     setup_logging()
@@ -55,11 +77,15 @@ def create_app() -> Flask:
 
     app.register_blueprint(bp)
     app.register_blueprint(deliver_bp)
+    app.register_blueprint(ltx_bp)
 
     if os.environ.get("XIBAN_PRINT_BANNER", "1") != "0":
         _print_banner()
 
     if os.environ.get("XIBAN_DISABLE_WATCHER", "0") != "1":
         _start_deliver_watcher()
+
+    if os.environ.get("XIBAN_DISABLE_LTX_SCHEDULER", "0") != "1":
+        _start_ltx_scheduler()
 
     return app

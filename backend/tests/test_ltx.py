@@ -1,0 +1,566 @@
+"""LTX 洗版：解析 / 判定 / 客户端 / 扫描流程 / API / 前端结构。
+
+全程用假 HTTP 层（``ltx.requests``）拦截，不碰真实 Emby 与 avdb。
+"""
+
+import os
+import shutil
+
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TMP = os.environ.get("XIBAN_TEST_TMP") or os.path.join(BASE, "tests", "_tmp_ltx")
+CFG = os.path.join(TMP, "cfg")
+
+shutil.rmtree(TMP, ignore_errors=True)
+os.makedirs(CFG, exist_ok=True)
+
+os.environ["XIBAN_CONFIG_DIR"] = CFG
+os.environ["XIBAN_PRINT_BANNER"] = "0"
+os.environ["XIBAN_DISABLE_WATCHER"] = "1"
+os.environ["XIBAN_DISABLE_LTX_SCHEDULER"] = "1"
+
+from app.services import ltx, ltx_store  # noqa: E402
+from app import logging_setup  # noqa: E402
+from app.factory import create_app  # noqa: E402
+
+_ok = 0
+_fail = 0
+
+
+def check(name, cond, detail=""):
+    global _ok, _fail
+    if cond:
+        _ok += 1
+    else:
+        _fail += 1
+        print(f"  ❌ {name} {detail}")
+
+
+# ---------------------------------------------------------------------------
+# 假 HTTP 层
+# ---------------------------------------------------------------------------
+class Resp:
+    def __init__(self, status=200, payload=None):
+        self.status_code = status
+        self._p = payload
+
+    def json(self):
+        if self._p is None:
+            raise ValueError("not json")
+        return self._p
+
+
+class FakeHTTP:
+    def __init__(self):
+        self.rules = []
+        self.calls = []
+
+    def reset(self):
+        self.rules = []
+        self.calls = []
+
+    def add(self, method, needle, fn):
+        self.rules.append((method.upper(), needle, fn))
+
+    def _do(self, method, url, kw):
+        self.calls.append({"method": method, "url": url, **kw})
+        for m, needle, fn in self.rules:
+            if m == method and needle in url:
+                return fn(url, kw)
+        return Resp(404, {"detail": "no route"})
+
+    def get(self, url, **kw):
+        return self._do("GET", url, kw)
+
+    def post(self, url, **kw):
+        return self._do("POST", url, kw)
+
+    def count(self, method, needle):
+        return sum(1 for c in self.calls if c["method"] == method and needle in c["url"])
+
+
+FAKE = FakeHTTP()
+_REAL_REQUESTS = ltx.requests
+ltx.requests = FAKE
+ltx.AVDB_GAP = 0
+
+
+def reset_store():
+    ltx_store._cfg = None
+    ltx_store._state = None
+
+
+def base_cfg(**over):
+    cfg = dict(ltx_store.DEFAULT_LTX_CONFIG)
+    cfg.update(
+        {
+            "EMBY_BASE": "http://emby.test",
+            "EMBY_KEY": "emby-key",
+            "AVDB_BASE": "http://avdb.test",
+            "AVDB_TOKEN": "avdb-token",
+        }
+    )
+    cfg.update(over)
+    return ltx_store.normalize_ltx_config(cfg)
+
+
+def lib(**over):
+    raw = {
+        "id": "lib1",
+        "name": "日本有码",
+        "enabled": True,
+        "judge": "path+avdb",
+        "sites": ["ltx", "ltxjav"],
+        "section": "",
+        "auto_download": True,
+        "max_per_run": 0,
+        "schedule_enabled": False,
+        "schedule_times": [],
+    }
+    raw.update(over)
+    return ltx_store.normalize_library(raw)
+
+
+# ---------------------------------------------------------------------------
+# A. 纯函数
+# ---------------------------------------------------------------------------
+def section_a():
+    print("[A] 解析与归一化")
+    check("A1 jav 带标记", ltx.extract_key("ABP-123-U.strm") == ("ABP-123", "jav"))
+    check("A2 jav 裸番号", ltx.extract_key("SSIS-001.mp4") == ("SSIS-001", "jav"))
+    check("A3 无连字符归一", ltx.extract_key("katu00118hhb.mp4") == ("KATU-118", "jav"))
+    check("A4 分部号保留", ltx.extract_key("MDSR-0006-2.mp4") == ("MDSR-0006-2", "jav"))
+    check(
+        "A5 上下部不混淆",
+        ltx.extract_key("MDSR-0006-1.mp4")[0] != ltx.extract_key("MDSR-0006-2.mp4")[0],
+    )
+    check("A6 欧美两位年份", ltx.extract_key("BlackedRaw.26.09.23.mp4") == ("BlackedRaw.26.09.23", "western"))
+    check(
+        "A7 欧美四位年份",
+        ltx.extract_key("BlackedRaw.2026.09.23.1080p.mp4") == ("BlackedRaw.2026.09.23", "western"),
+    )
+    check("A8 带目录", ltx.extract_key("/media/a/b/ABP-123.mp4") == ("ABP-123", "jav"))
+    check("A9 认不出", ltx.extract_key("random_video.mp4") == ("", ""))
+    check("A10 空", ltx.extract_key("") == ("", ""))
+
+    check("A11 _first 大小写", ltx._first({"Items": [1]}, "items") == [1])
+    check("A12 _first 缺省", ltx._first({}, "x", default=7) == 7)
+    check("A13 _as_list 直接列表", ltx._as_list([1, 2]) == [1, 2])
+    check("A14 _as_list data", ltx._as_list({"data": [{"a": 1}]}) == [{"a": 1}])
+    check("A15 _as_list 嵌套", ltx._as_list({"data": {"items": [{"b": 2}]}}) == [{"b": 2}])
+    check("A16 _as_list 垃圾", ltx._as_list("nope") == [])
+    check(
+        "A17 磁力提取",
+        ltx._extract_magnet({"data": [{"magnet": "magnet:?xt=abc"}]}) == "magnet:?xt=abc",
+    )
+    check("A18 磁力缺失", ltx._extract_magnet({"data": []}) == "")
+    check("A19 _num", ltx._num("42") == 42 and ltx._num("x") == 0)
+
+    rows = [
+        {"tid": 1, "website": "ltx"},
+        {"tid": 2, "website": "sehuatang"},
+        {"tid": 3, "site_name": "ltxjav"},
+    ]
+    hits, known = ltx.filter_by_site(rows, ["ltx", "ltxjav"])
+    check("A20 站点过滤", [r["tid"] for r in hits] == [1, 3], str(hits))
+    check("A21 站点已识别", known is True)
+    hits2, known2 = ltx.filter_by_site([{"tid": 9, "title": "x"}], ["ltx"])
+    check("A22 无站点字段 fail-open", len(hits2) == 1 and known2 is False)
+
+    cfg = ltx_store.normalize_ltx_config({})
+    check("A23 默认 DRY_RUN", cfg["DRY_RUN"] is True)
+    check("A24 默认上限", cfg["MAX_PER_RUN"] == 30)
+    check("A25 默认关键字", cfg["MARK_KEYWORDS"] == ["ltx"])
+    check("A26 默认站点", cfg["SOURCE_SITES"] == ["ltx", "ltxjav"])
+
+    cfg2 = ltx_store.normalize_ltx_config({"MARK_KEYWORDS": "ltx，LTX、4k", "SOURCE_SITES": "LTX, ltxjav"})
+    check("A27 关键字去重", cfg2["MARK_KEYWORDS"] == ["ltx", "4k"], str(cfg2["MARK_KEYWORDS"]))
+    check("A28 站点小写", cfg2["SOURCE_SITES"] == ["ltx", "ltxjav"])
+
+    cfg3 = ltx_store.normalize_ltx_config({"MAX_PER_RUN": "999"})
+    check("A29 上限夹紧", cfg3["MAX_PER_RUN"] == 500)
+    check("A30 上限非法", ltx_store.normalize_ltx_config({"MAX_PER_RUN": "abc"})["MAX_PER_RUN"] == 30)
+
+    times = ltx_store._norm_times("3:5, 03:05, 25:00, 07:30")
+    check("A31 时间归一", times == ["03:05", "07:30"], str(times))
+
+    libs = ltx_store.normalize_ltx_config(
+        {"LIBRARIES": [{"id": "a", "judge": "bogus"}, {"id": "a"}, {"name": "no-id"}]}
+    )["LIBRARIES"]
+    check("A32 库去重", len(libs) == 1, str(libs))
+    check("A33 非法判据回落", libs[0]["judge"] == ltx_store.DEFAULT_JUDGE)
+
+    masked = ltx_store.masked_config() if ltx_store.save_ltx_config(base_cfg())[0] else {}
+    check("A34 凭据打码", masked.get("EMBY_KEY", "").startswith("*") and not masked.get("EMBY_KEY", "").endswith("key"))
+    check("A35 地址不脱敏", masked.get("EMBY_BASE") == "http://emby.test")
+
+
+# ---------------------------------------------------------------------------
+# B. 判定
+# ---------------------------------------------------------------------------
+def section_b():
+    print("[B] 三级判定")
+    cfg = base_cfg()
+    item = {"Id": "e1", "Name": "某片", "Path": "/m/ABP-123-LTX.mp4", "Tags": []}
+    r = ltx.judge_item(cfg, lib(judge="path"), item, {})
+    check("B1 L1 命中", r["is_ltx"] is True and r["hits"] == ["path:ltx"], str(r["hits"]))
+    check("B2 番号解析", r["key"] == "ABP-123" and r["kind"] == "jav")
+
+    plain = {"Id": "e2", "Name": "某片2", "Path": "/m/SSIS-001.mp4", "Tags": []}
+    check("B3 L1 未命中", ltx.judge_item(cfg, lib(judge="path"), plain, {})["is_ltx"] is False)
+
+    tagged = {"Id": "e3", "Name": "x", "Path": "/m/SSIS-002.mp4", "Tags": ["LTX破解"]}
+    check("B4 只看路径时忽略标签", ltx.judge_item(cfg, lib(judge="path"), tagged, {})["is_ltx"] is False)
+    r4 = ltx.judge_item(cfg, lib(judge="path+tags"), tagged, {})
+    check("B5 标签判据命中", r4["is_ltx"] is True and "tag:ltx" in r4["hits"], str(r4["hits"]))
+
+    status = {"SSIS-003": {"in_library": True, "sites": ["ltx"]}}
+    avdb_item = {"Id": "e4", "Name": "y", "Path": "/m/SSIS-003.mp4", "Tags": []}
+    r6 = ltx.judge_item(cfg, lib(judge="path+avdb"), avdb_item, status)
+    check("B6 avdb 判据命中", r6["is_ltx"] is True and "avdb:ltx" in r6["hits"], str(r6["hits"]))
+    r7 = ltx.judge_item(cfg, lib(judge="path+tags"), avdb_item, status)
+    check("B7 未启用 avdb 判据", r7["is_ltx"] is False)
+    r8 = ltx.judge_item(cfg, lib(judge="all"), tagged, status)
+    check("B8 all 模式", r8["is_ltx"] is True and len(r8["hits"]) >= 1)
+
+    check("B9 MediaSources 路径", ltx.judge_item(cfg, lib(), {"Id": "e5", "Name": "z", "MediaSources": [{"Path": "/m/ABP-999-LTX.mkv"}]}, {})["key"] == "ABP-999")
+
+
+# ---------------------------------------------------------------------------
+# C. Emby 客户端
+# ---------------------------------------------------------------------------
+def section_c():
+    print("[C] Emby 客户端")
+    FAKE.reset()
+    check("C1 未填地址", ltx.emby_libraries(base_cfg(EMBY_BASE=""))[1] != "")
+    check("C2 未填 Key", ltx.emby_libraries(base_cfg(EMBY_KEY=""))[1] != "")
+
+    FAKE.add("GET", "/Library/MediaFolders", lambda u, k: Resp(401, {"detail": "bad"}))
+    check("C3 Key 无效", "API Key" in ltx.emby_libraries(base_cfg())[1])
+
+    FAKE.reset()
+    FAKE.add(
+        "GET",
+        "/Library/MediaFolders",
+        lambda u, k: Resp(200, {"Items": [{"Id": "b", "Name": "欧美", "CollectionType": "movies"}, {"Id": "a", "Name": "日本"}]}),
+    )
+    libs, err = ltx.emby_libraries(base_cfg())
+    check("C4 列出媒体库", err == "" and len(libs) == 2, str(err))
+    check("C5 按名称排序", [x["name"] for x in libs] == ["日本", "欧美"])
+
+    FAKE.reset()
+    FAKE.add(
+        "GET",
+        "/Items",
+        lambda u, k: Resp(200, {"Items": [{"Id": "i1", "Name": "n", "Path": "/m/ABP-123.mp4"}]}),
+    )
+    items, err2 = ltx.emby_items(base_cfg(), "lib1")
+    check("C6 读取条目", err2 == "" and len(items) == 1)
+    check("C7 ParentId 传参", any(c.get("params", {}).get("ParentId") == "lib1" for c in FAKE.calls))
+    check("C8 请求头带 Key", any(c.get("headers", {}).get("X-Emby-Token") == "emby-key" for c in FAKE.calls))
+
+
+# ---------------------------------------------------------------------------
+# D. avdb 客户端
+# ---------------------------------------------------------------------------
+def section_d():
+    print("[D] avdb 客户端")
+    FAKE.reset()
+    tok, err = ltx.avdb_token(base_cfg())
+    check("D1 用长期 Token", tok == "avdb-token" and err == "")
+    check("D2 不发起请求", len(FAKE.calls) == 0)
+
+    reset_store()
+    FAKE.reset()
+    FAKE.add(
+        "POST",
+        "/users/login",
+        lambda u, k: Resp(200, {"code": 0, "message": "ok", "data": {"access_token": "fresh"}}),
+    )
+    tok2, err2 = ltx.avdb_token(base_cfg(AVDB_TOKEN="", AVDB_USER="u", AVDB_PASS="p"))
+    check("D3 账号换 Token", tok2 == "fresh" and err2 == "", f"{tok2} {err2}")
+    check("D4 Token 已缓存", ltx_store.get_cached_token() == "fresh")
+
+    reset_store()
+    FAKE.reset()
+    FAKE.add("POST", "/users/login", lambda u, k: Resp(200, {"code": 1, "message": "用户名或密码错误"}))
+    tok3, err3 = ltx.avdb_token(base_cfg(AVDB_TOKEN="", AVDB_USER="u", AVDB_PASS="bad"))
+    check("D5 登录失败", tok3 == "" and "用户名或密码错误" in err3, err3)
+
+    FAKE.reset()
+    FAKE.add("POST", "/articles/search", lambda u, k: Resp(200, {"data": [{"tid": 11, "website": "ltx"}]}))
+    rows, err4 = ltx.avdb_search(base_cfg(), "avdb-token", "ABP-123", lib())
+    check("D6 搜索返回", err4 == "" and len(rows) == 1)
+    body = FAKE.calls[-1].get("json") or {}
+    check("D7 搜索体番号", body.get("number") == "ABP-123")
+    check("D8 搜索模式", body.get("search_mode") == "number")
+    check("D9 Bearer 头", FAKE.calls[-1].get("headers", {}).get("Authorization") == "Bearer avdb-token")
+
+    FAKE.reset()
+    FAKE.add("POST", "/articles/search", lambda u, k: Resp(401, {"detail": "Token 无效"}))
+    check("D10 Token 无效", "Token" in ltx.avdb_search(base_cfg(), "x", "A-1", lib())[1])
+
+    FAKE.reset()
+    FAKE.add(
+        "POST",
+        "/articles/library-status",
+        lambda u, k: Resp(200, {"data": [{"number": "ABP-123", "in_library": True, "sites": [{"site": "ltx"}]}]}),
+    )
+    smap, serr = ltx.avdb_library_status(base_cfg(), "t", ["ABP-123"])
+    check("D11 来源反查", serr == "" and smap["ABP-123"]["in_library"] is True)
+    check("D12 来源站解析", smap["ABP-123"]["sites"] == ["ltx"], str(smap))
+
+    FAKE.reset()
+    FAKE.add("GET", "/articles/download", lambda u, k: Resp(200, {"ok": True}))
+    ok, note = ltx.avdb_submit(base_cfg(), "t", 11)
+    check("D13 直接提交", ok is True, note)
+    check("D14 带上 tid", (FAKE.calls[-1].get("params") or {}).get("tid") == 11, str(FAKE.calls[-1].get("params")))
+
+    FAKE.reset()
+    FAKE.add("GET", "/articles/download", lambda u, k: Resp(404, {"detail": "no"}))
+    FAKE.add("POST", "/articles/magnets", lambda u, k: Resp(200, {"data": [{"magnet": "magnet:?xt=z"}]}))
+    FAKE.add("POST", "/articles/download/link", lambda u, k: Resp(200, {"ok": True}))
+    ok2, note2 = ltx.avdb_submit(base_cfg(), "t", 12)
+    check("D15 回退 link 接口", ok2 is True and "link" in note2, note2)
+    link_body = [c for c in FAKE.calls if c["url"].endswith("/download/link")][0]["json"]
+    check("D16 link 体含磁力", link_body.get("link") == "magnet:?xt=z")
+    check("D17 link 体含 tid", link_body.get("tid") == 12)
+
+
+# ---------------------------------------------------------------------------
+# E. 扫描主流程
+# ---------------------------------------------------------------------------
+EMBY_ITEMS = [
+    {"Id": "i1", "Name": "已是LTX", "Path": "/m/ABP-001-LTX.mp4", "Tags": []},
+    {"Id": "i2", "Name": "待补一", "Path": "/m/ABP-002.mp4", "Tags": []},
+    {"Id": "i3", "Name": "待补二", "Path": "/m/ABP-003.mp4", "Tags": []},
+    {"Id": "i4", "Name": "认不出", "Path": "/m/holiday.mp4", "Tags": []},
+]
+
+
+def prepare_scan_cfg(dry_run=True, max_per_run=30, auto=True, judge="path"):
+    reset_store()
+    libs = [dict(lib(judge=judge, auto_download=auto))]
+    cfg = base_cfg(DRY_RUN=dry_run, MAX_PER_RUN=max_per_run, LIBRARIES=libs)
+    ltx_store.save_ltx_config(cfg)
+    FAKE.reset()
+    FAKE.add("GET", "/Library/MediaFolders", lambda u, k: Resp(200, {"Items": [{"Id": "lib1", "Name": "日本有码"}]}))
+    FAKE.add("GET", "/Items", lambda u, k: Resp(200, {"Items": EMBY_ITEMS}))
+    FAKE.add("POST", "/articles/search", lambda u, k: Resp(200, {"data": [{"tid": 21, "website": "ltx", "title": "T"}]}))
+    FAKE.add("GET", "/articles/download", lambda u, k: Resp(200, {"ok": True}))
+
+
+def section_e():
+    print("[E] 扫描主流程")
+
+    # 模拟运行
+    prepare_scan_cfg(dry_run=True)
+    res = ltx.run_library_task("lib1")
+    check("E1 扫描成功", res["ok"] is True, str(res.get("error")))
+    check("E2 条目总数", res["scanned"] == 4, str(res.get("scanned")))
+    check("E3 已是 LTX", res["already"] == 1)
+    check("E4 待补数", res["candidates"] == 2)
+    check("E5 认不出", res["unrecognized"] == 1)
+    check("E6 找到资源", res["found"] == 2)
+    check("E7 模拟不提交", res["submitted"] == 0)
+    check("E8 未调用下载接口", FAKE.count("GET", "/articles/download") == 0)
+    check("E9 已是 LTX 不搜索", all("ABP-001" not in (c.get("json") or {}).get("number", "") for c in FAKE.calls))
+    check("E10 详情有模拟", any(d["state"] == "模拟提交" for d in res["details"]), str(res["details"][:2]))
+    check("E11 扫描结果落盘", ltx_store.scan_result("lib1").get("scanned") == 4)
+    check("E12 状态记录", ltx_store.get_item("ABP-002").get("source_state") == "found")
+
+    # 关自动下载
+    prepare_scan_cfg(dry_run=False, auto=False)
+    res2 = ltx.run_library_task("lib1")
+    check("E13 不自动下载", res2["submitted"] == 0)
+    check("E14 提示未下载", any("未自动下载" in d["state"] for d in res2["details"]))
+    check("E15 仍未调用下载", FAKE.count("GET", "/articles/download") == 0)
+
+    # 实弹
+    prepare_scan_cfg(dry_run=False, auto=True)
+    res3 = ltx.run_library_task("lib1")
+    check("E16 实弹提交", res3["submitted"] == 2, str(res3["submitted"]))
+    check("E17 调用了下载", FAKE.count("GET", "/articles/download") == 2)
+    check("E18 下载状态", ltx_store.get_item("ABP-003").get("download_state") == "submitted")
+
+    # 单次上限
+    prepare_scan_cfg(dry_run=False, auto=True, max_per_run=1)
+    res4 = ltx.run_library_task("lib1")
+    check("E19 上限生效", res4["submitted"] == 1, str(res4["submitted"]))
+    check("E20 超限提示", any("超出单次上限" in d["state"] for d in res4["details"]))
+
+    # 无资源
+    reset_store()
+    ltx_store.save_ltx_config(base_cfg(LIBRARIES=[dict(lib(judge="path"))]))
+    FAKE.reset()
+    FAKE.add("GET", "/Items", lambda u, k: Resp(200, {"Items": [{"Id": "x", "Name": "n", "Path": "/m/ABP-777.mp4"}]}))
+    FAKE.add("POST", "/articles/search", lambda u, k: Resp(200, {"data": []}))
+    res5 = ltx.run_library_task("lib1")
+    check("E21 无资源", res5["ok"] is True and res5["found"] == 0)
+    check("E22 无资源状态", ltx_store.get_item("ABP-777").get("source_state") == "none")
+
+    # 不存在的库
+    check("E23 库不存在", ltx.run_library_task("nope")["ok"] is False)
+
+    # Emby 失败
+    reset_store()
+    ltx_store.save_ltx_config(base_cfg(LIBRARIES=[dict(lib())]))
+    FAKE.reset()
+    FAKE.add("GET", "/Items", lambda u, k: Resp(401, {"detail": "bad"}))
+    res6 = ltx.run_library_task("lib1")
+    check("E24 Emby 失败", res6["ok"] is False and "API Key" in res6["error"])
+    check("E25 失败落盘", ltx_store.scan_result("lib1").get("ok") is False)
+
+
+# ---------------------------------------------------------------------------
+# F. 手动下载
+# ---------------------------------------------------------------------------
+def section_f():
+    print("[F] 手动下载")
+    reset_store()
+    ltx_store.save_ltx_config(base_cfg(DRY_RUN=True, LIBRARIES=[dict(lib())]))
+    ltx_store.upsert_item("ABP-500", title="t", library_id="lib1", is_ltx=False)
+    FAKE.reset()
+    FAKE.add("POST", "/articles/search", lambda u, k: Resp(200, {"data": [{"tid": 31, "website": "ltx"}]}))
+    FAKE.add("GET", "/articles/download", lambda u, k: Resp(200, {"ok": True}))
+
+    r1 = ltx.download_by_fanhao("ABP-500")
+    check("F1 模拟提交", r1["ok"] is True and r1.get("dry_run") is True)
+    check("F2 模拟不调用", FAKE.count("GET", "/articles/download") == 0)
+
+    reset_store()
+    ltx_store.save_ltx_config(base_cfg(DRY_RUN=False, LIBRARIES=[dict(lib())]))
+    ltx_store.upsert_item("ABP-500", title="t", library_id="lib1", is_ltx=False)
+    FAKE.reset()
+    FAKE.add("POST", "/articles/search", lambda u, k: Resp(200, {"data": [{"tid": 31, "website": "ltx"}]}))
+    FAKE.add("GET", "/articles/download", lambda u, k: Resp(200, {"ok": True}))
+    r2 = ltx.download_by_fanhao("abp-500")
+    check("F3 大小写归一", r2["fanhao"] == "ABP-500")
+    check("F4 实弹提交", r2["ok"] is True and FAKE.count("GET", "/articles/download") == 1)
+    check("F5 状态落盘", ltx_store.get_item("ABP-500").get("download_state") == "submitted")
+
+    FAKE.reset()
+    FAKE.add("POST", "/articles/search", lambda u, k: Resp(200, {"data": []}))
+    r3 = ltx.download_by_fanhao("ABP-501")
+    check("F6 无资源报错", r3["ok"] is False and "没找到" in r3["error"], str(r3))
+    check("F7 空番号", ltx.download_by_fanhao("")["ok"] is False)
+
+
+# ---------------------------------------------------------------------------
+# G. API
+# ---------------------------------------------------------------------------
+def section_g():
+    print("[G] API")
+    app = create_app()
+    app.config["TESTING"] = True
+    c = app.test_client()
+
+    reset_store()
+    ltx_store.save_ltx_config(base_cfg(LIBRARIES=[dict(lib())]))
+
+    r = c.get("/api/ltx/config")
+    body = r.get_json()
+    check("G1 配置接口", r.status_code == 200 and body["ok"] is not False)
+    check("G2 Token 打码", body["config"]["AVDB_TOKEN"].startswith("*"))
+    check("G3 库列表", len(body["config"]["LIBRARIES"]) == 1)
+    check("G4 has_token", body["has_token"] is True)
+
+    r2 = c.post("/api/ltx/config", json={"EMBY_BASE": "http://new.test", "AVDB_TOKEN": "****", "DRY_RUN": False})
+    b2 = r2.get_json()
+    check("G5 保存成功", b2.get("ok") is True)
+    check("G6 地址更新", b2["config"]["EMBY_BASE"] == "http://new.test")
+    check("G7 打码串不覆盖", ltx_store.current_ltx_config()["AVDB_TOKEN"] == "avdb-token")
+    check("G8 开关更新", ltx_store.current_ltx_config()["DRY_RUN"] is False)
+    check("G9 库未丢", len(ltx_store.current_ltx_config()["LIBRARIES"]) == 1)
+
+    r3 = c.post("/api/ltx/scan", json={})
+    check("G10 缺 library_id 400", r3.status_code == 400)
+    r4 = c.post("/api/ltx/scan", json={"library_id": "nope"})
+    check("G11 未知库 409", r4.status_code == 409)
+
+    ltx_store.upsert_item("ABP-900", title="测试", library_id="lib1", is_ltx=True)
+    r5 = c.get("/api/ltx/items?limit=10")
+    b5 = r5.get_json()
+    check("G12 候选列表", b5["ok"] is True and any(x["fanhao"] == "ABP-900" for x in b5["items"]))
+    r6 = c.get("/api/ltx/items?only=pending")
+    check("G13 只看待补", all(not x["is_ltx"] for x in r6.get_json()["items"]))
+
+    r7 = c.get("/api/ltx/state")
+    check("G14 状态接口", r7.get_json()["ok"] is True)
+    r8 = c.post("/api/ltx/reset")
+    check("G15 清空状态", r8.get_json()["ok"] is True and ltx_store.all_items() == {})
+
+    r9 = c.get("/api/ltx/libraries")
+    check("G16 媒体库接口", "libraries" in r9.get_json())
+
+    r10 = c.post("/api/ltx/selftest", json={})
+    check("G17 自检接口", r10.get_json()["ok"] is True and "emby" in r10.get_json()["result"])
+
+
+# ---------------------------------------------------------------------------
+# H. 前端结构
+# ---------------------------------------------------------------------------
+def section_h():
+    print("[H] 前端结构")
+    root = os.path.dirname(BASE)
+    html = open(os.path.join(BASE, "app", "templates", "index.html"), encoding="utf-8").read()
+    js = open(os.path.join(BASE, "app", "static", "js", "app.js"), encoding="utf-8").read()
+    css = open(os.path.join(BASE, "app", "static", "css", "app.css"), encoding="utf-8").read()
+
+    check("H1 导航项", 'data-view="ltx"' in html)
+    check("H2 视图容器", 'id="view-ltx"' in html)
+    check("H3 Emby 地址输入", 'id="ltx-emby-base"' in html)
+    check("H4 Key 输入", 'id="ltx-emby-key"' in html)
+    check("H5 avdb Token 输入", 'id="ltx-avdb-token"' in html)
+    check("H6 库列表容器", 'id="ltx-lib-list"' in html)
+    check("H7 候选容器", 'id="ltx-items-box"' in html)
+    check("H8 扫描按钮", 'id="ltx-scan-all-btn"' in html)
+    check("H9 自检按钮", 'id="ltx-test-btn"' in html)
+    check("H10 问号说明", "模拟运行" in html and 'class="help-dot"' in html)
+
+    check("H11 VIEW_META", 'ltx: { title: "LTX 洗版"' in js)
+    check("H12 路由分支", 'if (name === "ltx") loadLtx();' in js)
+    check("H13 加载函数", "async function loadLtx()" in js)
+    check("H14 渲染库", "function renderLtxLibs()" in js)
+    check("H15 渲染候选", "function renderLtxItems(" in js)
+    check("H16 判据标签", "LTX_JUDGE_LABELS" in js)
+    check("H17 扫描全部接口", '"/api/ltx/scan_all"' in js)
+    check("H18 事件绑定", "bindLtx()" in js)
+
+    check("H19 徽标样式", ".ltx-badge" in css)
+    check("H20 库卡片样式", ".ltx-lib-grid" in css)
+    check("H21 浅色主题覆盖", 'html[data-theme="light"] .ltx-badge.warn' in css)
+
+
+# ---------------------------------------------------------------------------
+# I. 日志分类
+# ---------------------------------------------------------------------------
+def section_i():
+    print("[I] 日志分类")
+    check("I1 分类名", logging_setup.CATEGORY_LABELS.get("ltx") == "LTX 洗版")
+    check("I2 分类有效", "ltx" in logging_setup.VALID_CATEGORIES)
+    check("I3 解析标签", logging_setup.parse_category("#ltx#扫描") == "ltx")
+    check("I4 剥离标签", logging_setup.strip_category("#ltx#扫描") == "扫描")
+    check("I5 未知回退", logging_setup.parse_category("没有标签") == "system")
+
+
+def main():
+    try:
+        section_a()
+        section_b()
+        section_c()
+        section_d()
+        section_e()
+        section_f()
+        section_g()
+        section_h()
+        section_i()
+    finally:
+        ltx.requests = _REAL_REQUESTS
+        shutil.rmtree(TMP, ignore_errors=True)
+
+    print(f"\n通过 {_ok} / 失败 {_fail}")
+    return 0 if _fail == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

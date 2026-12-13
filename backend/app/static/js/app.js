@@ -13,6 +13,7 @@
     hound: { title: "空间猎犬", desc: "排查并清理本地无 STRM 的空壳目录" },
     dedup: { title: "影片查重", desc: "全库番号比对与一键洗板清理" },
     deliver: { title: "文件投递", desc: "关键字改名 + 按规则投递到指定目录" },
+    ltx: { title: "LTX 洗版", desc: "找出非 LTX 破解影片并从 avdb 补源" },
     washcfg: { title: "洗版权重", desc: "洗板对决的档位优先级与自定义关键字" },
     config: { title: "运行配置", desc: "Webhook、运行模式与存储路径" },
     logs: { title: "活动日志", desc: "洗板全过程实时输出" },
@@ -40,6 +41,10 @@
     weightDefaultCombos: [], // 默认组合（恢复默认用）
     selectedTags: new Set(), // 当前勾选的标签 id
     lastStatus: null, // 最近一次 /api/status 结果（路径表单与浏览起点会用到）
+    ltxCfg: null, // LTX 配置
+    ltxLibs: [], // LTX 媒体库策略草稿
+    ltxDefaults: null,
+    ltxTimer: null,
   };
 
   /* ----------------------------- 通用 ----------------------------- */
@@ -181,6 +186,7 @@
       setTimeout(() => scrollLogToBottom(false), 60);
     }
     if (name === "deliver") loadDeliverConfig();
+    if (name === "ltx") loadLtx();
     if (name === "washcfg") {
       // 洗版权重页：只需要权重档位
       loadWeights();
@@ -2813,6 +2819,461 @@
     window.addEventListener("resize", () => {
       if (window.innerWidth > 900) closeDrawer();
     });
+
+    bindLtx();
+  }
+
+  /* =====================================================================
+     LTX 洗版
+     ===================================================================== */
+  const LTX_JUDGE_LABELS = {
+    path: "只看文件名/路径",
+    "path+tags": "文件名 + Emby 标签",
+    "path+avdb": "文件名 + avdb 来源（推荐）",
+    all: "全部三级（最严）",
+  };
+
+  function ltxSetMsg(id, text, kind) {
+    const el = $(id);
+    if (!el) return;
+    el.textContent = text || "";
+    el.classList.remove("ok", "bad");
+    if (kind) el.classList.add(kind);
+  }
+
+  async function loadLtx() {
+    try {
+      const [cfgRes, itemsRes] = await Promise.all([api("/api/ltx/config"), api("/api/ltx/items?limit=300")]);
+      if (cfgRes && cfgRes.config) {
+        state.ltxCfg = cfgRes.config;
+        state.ltxDefaults = cfgRes.defaults || {};
+        fillLtxConfig(cfgRes.config);
+        state.ltxLibs = (cfgRes.config.LIBRARIES || []).map((x) => ({ ...x }));
+        renderLtxLibs();
+        updateLtxNavDot(cfgRes.config);
+      }
+      if (itemsRes && itemsRes.ok) renderLtxItems(itemsRes.items || [], itemsRes.scans || {});
+      // 若有任务在跑，接上轮询
+      const st = await api("/api/ltx/state");
+      if (st && st.job && st.job.running) startLtxPoll();
+    } catch (e) {
+      ltxSetMsg("ltx-msg", "加载失败: " + e.message, "bad");
+    }
+  }
+
+  function fillLtxConfig(cfg) {
+    if (!cfg) return;
+    const set = (id, v) => {
+      const el = $(id);
+      if (el) el.value = v == null ? "" : v;
+    };
+    set("ltx-emby-base", cfg.EMBY_BASE);
+    set("ltx-emby-key", cfg.EMBY_KEY);
+    set("ltx-avdb-base", cfg.AVDB_BASE);
+    set("ltx-avdb-token", cfg.AVDB_TOKEN);
+    set("ltx-avdb-user", cfg.AVDB_USER);
+    set("ltx-avdb-pass", cfg.AVDB_PASS);
+    set("ltx-mark-keywords", (cfg.MARK_KEYWORDS || []).join(", "));
+    set("ltx-source-sites", (cfg.SOURCE_SITES || []).join(", "));
+    set("ltx-max-per-run", cfg.MAX_PER_RUN);
+    if ($("ltx-dry-run")) $("ltx-dry-run").checked = cfg.DRY_RUN !== false;
+  }
+
+  function collectLtxConfig() {
+    return {
+      EMBY_BASE: $("ltx-emby-base").value.trim(),
+      EMBY_KEY: $("ltx-emby-key").value.trim(),
+      AVDB_BASE: $("ltx-avdb-base").value.trim(),
+      AVDB_TOKEN: $("ltx-avdb-token").value.trim(),
+      AVDB_USER: $("ltx-avdb-user").value.trim(),
+      AVDB_PASS: $("ltx-avdb-pass").value,
+      MARK_KEYWORDS: $("ltx-mark-keywords").value,
+      SOURCE_SITES: $("ltx-source-sites").value,
+      MAX_PER_RUN: $("ltx-max-per-run").value.trim(),
+      DRY_RUN: $("ltx-dry-run").checked,
+      LIBRARIES: collectLtxLibs(),
+    };
+  }
+
+  async function saveLtx() {
+    ltxSetMsg("ltx-msg", "保存中…");
+    try {
+      const res = await apiPost("/api/ltx/config", collectLtxConfig());
+      if (!res.ok) {
+        ltxSetMsg("ltx-msg", res.error || "保存失败", "bad");
+        return;
+      }
+      state.ltxCfg = res.config;
+      state.ltxLibs = (res.config.LIBRARIES || []).map((x) => ({ ...x }));
+      fillLtxConfig(res.config);
+      renderLtxLibs();
+      updateLtxNavDot(res.config);
+      ltxSetMsg("ltx-msg", "已保存", "ok");
+      toast("LTX 配置已保存");
+    } catch (e) {
+      ltxSetMsg("ltx-msg", "保存失败: " + e.message, "bad");
+    }
+  }
+
+  function updateLtxNavDot(cfg) {
+    const dot = $("nav-ltx-dot");
+    if (!dot) return;
+    const any = (cfg.LIBRARIES || []).some((l) => l.enabled && l.schedule_enabled && (l.schedule_times || []).length);
+    dot.style.display = any ? "" : "none";
+  }
+
+  async function ltxSelftest() {
+    ltxSetMsg("ltx-msg", "自检中…");
+    const box = $("ltx-test-box");
+    box.hidden = false;
+    box.innerHTML = '<div class="empty-hint">正在连接 Emby 与 avdb…</div>';
+    try {
+      const res = await apiPost("/api/ltx/selftest", collectLtxConfig());
+      const r = (res && res.result) || {};
+      const emby = r.emby || {};
+      const avdb = r.avdb || {};
+      const rows = [];
+      if (emby.ok) {
+        const libs = emby.libraries || [];
+        rows.push(
+          `<div class="ltx-test-row ok"><strong>Emby</strong> 连接正常，发现 <b>${libs.length}</b> 个媒体库：` +
+            libs.map((l) => `${escapeHtml(l.name)}${l.type ? `<span class="ltx-dim">(${escapeHtml(l.type)})</span>` : ""}`).join("、") +
+            "</div>"
+        );
+      } else {
+        rows.push(`<div class="ltx-test-row bad"><strong>Emby</strong> ${escapeHtml(emby.error || "连接失败")}</div>`);
+      }
+      if (avdb.ok) {
+        const sample = avdb.sample || {};
+        rows.push(
+          `<div class="ltx-test-row ok"><strong>avdb</strong> 连接正常（${escapeHtml(avdb.token_source || "")}），` +
+            `用 <code>ABP-123</code> 试搜返回 <b>${sample.count || 0}</b> 条` +
+            (sample.keys && sample.keys.length
+              ? `<br><span class="ltx-dim">响应字段：${escapeHtml(sample.keys.join(", "))}</span>`
+              : "") +
+            "</div>"
+        );
+      } else {
+        rows.push(`<div class="ltx-test-row bad"><strong>avdb</strong> ${escapeHtml(avdb.error || "连接失败")}</div>`);
+      }
+      box.innerHTML = rows.join("");
+      ltxSetMsg("ltx-msg", "自检完成", emby.ok && avdb.ok ? "ok" : "bad");
+    } catch (e) {
+      box.innerHTML = `<div class="ltx-test-row bad">自检失败: ${escapeHtml(e.message)}</div>`;
+      ltxSetMsg("ltx-msg", "自检失败", "bad");
+    }
+  }
+
+  async function fetchLtxLibs() {
+    ltxSetMsg("ltx-lib-msg", "读取中…");
+    try {
+      const res = await api("/api/ltx/libraries");
+      if (!res.ok) {
+        ltxSetMsg("ltx-lib-msg", res.error || "读取失败", "bad");
+        return;
+      }
+      const existing = new Map((state.ltxLibs || []).map((l) => [l.id, l]));
+      const merged = [];
+      (res.libraries || []).forEach((lib) => {
+        const old = existing.get(lib.id);
+        if (old) {
+          merged.push({ ...old, name: lib.name });
+        } else {
+          merged.push({
+            id: lib.id,
+            name: lib.name,
+            enabled: true,
+            judge: "path+avdb",
+            sites: state.ltxCfg && state.ltxCfg.SOURCE_SITES ? state.ltxCfg.SOURCE_SITES.join(", ") : "ltx, ltxjav",
+            section: "",
+            auto_download: true,
+            max_per_run: 0,
+            schedule_enabled: false,
+            schedule_times: [],
+          });
+        }
+      });
+      state.ltxLibs = merged;
+      renderLtxLibs();
+      ltxSetMsg("ltx-lib-msg", `读取到 ${merged.length} 个媒体库`, "ok");
+    } catch (e) {
+      ltxSetMsg("ltx-lib-msg", "读取失败: " + e.message, "bad");
+    }
+  }
+
+  function renderLtxLibs() {
+    const box = $("ltx-lib-list");
+    if (!box) return;
+    const libs = state.ltxLibs || [];
+    if (!libs.length) {
+      box.innerHTML = '<div class="empty-hint">还没有媒体库。点右上角「从 Emby 读取媒体库」。</div>';
+      return;
+    }
+    box.innerHTML = "";
+    libs.forEach((lib, idx) => {
+      const row = document.createElement("div");
+      row.className = "ltx-lib";
+      const opts = Object.keys(LTX_JUDGE_LABELS)
+        .map((k) => `<option value="${k}"${(lib.judge || "path+avdb") === k ? " selected" : ""}>${LTX_JUDGE_LABELS[k]}</option>`)
+        .join("");
+      row.innerHTML = `
+        <div class="ltx-lib-head">
+          <label class="switch-item ltx-lib-on">
+            <input type="checkbox" class="l-enabled"${lib.enabled ? " checked" : ""}>
+            <span>启用</span>
+          </label>
+          <strong class="ltx-lib-name">${escapeHtml(lib.name || lib.id)}</strong>
+          <span class="ltx-dim ltx-lib-id">${escapeHtml(lib.id)}</span>
+          <span class="ltx-lib-ops">
+            <button type="button" class="btn btn-ghost btn-sm l-scan">🔍 扫描此库</button>
+            <button type="button" class="btn btn-ghost btn-sm l-del">移除</button>
+          </span>
+        </div>
+        <div class="ltx-lib-grid">
+          <label class="field"><span>判据</span><select class="l-judge">${opts}</select></label>
+          <label class="field"><span>资源站</span><input type="text" class="l-sites" value="${escapeHtml((lib.sites || []).join(", "))}" placeholder="ltx, ltxjav"></label>
+          <label class="field"><span>板块（可选）</span><input type="text" class="l-section" value="${escapeHtml(lib.section || "")}" placeholder="留空 = 不限板块"></label>
+          <label class="field"><span>单次上限</span><input type="text" class="l-max" value="${lib.max_per_run || ""}" placeholder="0 = 用全局值"></label>
+          <label class="field"><span>定时时间</span><input type="text" class="l-times" value="${escapeHtml((lib.schedule_times || []).join(", "))}" placeholder="03:00, 15:30"></label>
+        </div>
+        <div class="switch-row ltx-lib-switches">
+          <label class="switch-item"><input type="checkbox" class="l-auto"${lib.auto_download ? " checked" : ""}><span>自动下载</span></label>
+          <label class="switch-item"><input type="checkbox" class="l-sched"${lib.schedule_enabled ? " checked" : ""}><span>启用定时</span></label>
+        </div>`;
+      row.querySelector(".l-del").addEventListener("click", () => {
+        state.ltxLibs.splice(idx, 1);
+        renderLtxLibs();
+      });
+      row.querySelector(".l-scan").addEventListener("click", () => startLtxScan(lib.id));
+      box.appendChild(row);
+    });
+  }
+
+  function collectLtxLibs() {
+    const box = $("ltx-lib-list");
+    if (!box) return state.ltxLibs || [];
+    const out = [];
+    box.querySelectorAll(".ltx-lib").forEach((row, idx) => {
+      const base = (state.ltxLibs || [])[idx] || {};
+      out.push({
+        id: base.id,
+        name: base.name,
+        enabled: row.querySelector(".l-enabled").checked,
+        judge: row.querySelector(".l-judge").value,
+        sites: row.querySelector(".l-sites").value,
+        section: row.querySelector(".l-section").value.trim(),
+        max_per_run: row.querySelector(".l-max").value.trim(),
+        schedule_times: row.querySelector(".l-times").value,
+        auto_download: row.querySelector(".l-auto").checked,
+        schedule_enabled: row.querySelector(".l-sched").checked,
+      });
+    });
+    return out;
+  }
+
+  async function saveLtxLibs() {
+    ltxSetMsg("ltx-lib-msg", "保存中…");
+    try {
+      const res = await apiPost("/api/ltx/config", collectLtxConfig());
+      if (!res.ok) {
+        ltxSetMsg("ltx-lib-msg", res.error || "保存失败", "bad");
+        return;
+      }
+      state.ltxCfg = res.config;
+      state.ltxLibs = (res.config.LIBRARIES || []).map((x) => ({ ...x }));
+      renderLtxLibs();
+      updateLtxNavDot(res.config);
+      ltxSetMsg("ltx-lib-msg", "策略已保存", "ok");
+      toast("媒体库策略已保存");
+    } catch (e) {
+      ltxSetMsg("ltx-lib-msg", "保存失败: " + e.message, "bad");
+    }
+  }
+
+  async function startLtxScan(libId) {
+    ltxSetMsg("ltx-scan-msg", "启动扫描…");
+    try {
+      const payload = { library_id: libId };
+      const res = await apiPost("/api/ltx/scan", payload);
+      if (!res.ok) {
+        ltxSetMsg("ltx-scan-msg", res.error || "启动失败", "bad");
+        return;
+      }
+      ltxSetMsg("ltx-scan-msg", "扫描中…");
+      startLtxPoll();
+    } catch (e) {
+      ltxSetMsg("ltx-scan-msg", "启动失败: " + e.message, "bad");
+    }
+  }
+
+  async function scanAllLtx() {
+    // 先把页面上的策略存下来，避免「改了没保存就扫描」的困惑
+    await saveLtxLibs();
+    ltxSetMsg("ltx-scan-msg", "启动扫描…");
+    try {
+      const res = await apiPost("/api/ltx/scan_all", {});
+      if (!res.ok) {
+        ltxSetMsg("ltx-scan-msg", res.error || "启动失败", "bad");
+        return;
+      }
+      ltxSetMsg("ltx-scan-msg", "扫描中…");
+      startLtxPoll();
+    } catch (e) {
+      ltxSetMsg("ltx-scan-msg", "启动失败: " + e.message, "bad");
+    }
+  }
+
+  function startLtxPoll() {
+    if (state.ltxTimer) clearTimeout(state.ltxTimer);
+    const tick = async () => {
+      try {
+        const res = await api("/api/ltx/state");
+        const job = (res && res.job) || {};
+        if (job.running) {
+          const secs = Math.max(0, Math.round(Date.now() / 1000 - (job.started_at || 0)));
+          ltxSetMsg("ltx-scan-msg", `扫描中：${job.library_name || ""}（${secs}s）`);
+          state.ltxTimer = setTimeout(tick, 2500);
+          return;
+        }
+        const r = job.result || {};
+        if (r && r.ok === false) {
+          ltxSetMsg("ltx-scan-msg", "扫描失败：" + (r.error || ""), "bad");
+        } else if (r && r.ok) {
+          ltxSetMsg(
+            "ltx-scan-msg",
+            `完成：扫描 ${r.scanned} · 已是 ${r.already} · 待补 ${r.candidates} · 找到 ${r.found} · 提交 ${r.submitted}`,
+            "ok"
+          );
+        } else {
+          ltxSetMsg("ltx-scan-msg", "");
+        }
+        await refreshLtxItems();
+      } catch (e) {
+        ltxSetMsg("ltx-scan-msg", "轮询失败: " + e.message, "bad");
+      }
+    };
+    state.ltxTimer = setTimeout(tick, 1200);
+  }
+
+  async function refreshLtxItems() {
+    try {
+      const res = await api("/api/ltx/items?limit=300");
+      if (res && res.ok) renderLtxItems(res.items || [], res.scans || {});
+    } catch (e) {
+      /* 静默 */
+    }
+  }
+
+  function ltxStateBadge(item) {
+    if (item.is_ltx) return '<span class="ltx-badge ok">已是 LTX</span>';
+    const st = item.download_state;
+    if (st === "submitted") return '<span class="ltx-badge ok">已提交下载</span>';
+    if (st === "dry_run") return '<span class="ltx-badge warn">模拟提交</span>';
+    if (st === "failed") return '<span class="ltx-badge bad">提交失败</span>';
+    if (item.source_state === "found") return '<span class="ltx-badge warn">找到资源</span>';
+    if (item.source_state === "none") return '<span class="ltx-badge">无资源</span>';
+    if (item.source_state === "error") return '<span class="ltx-badge bad">搜索失败</span>';
+    return '<span class="ltx-badge">待查</span>';
+  }
+
+  function renderLtxItems(items, scans) {
+    const box = $("ltx-items-box");
+    const sum = $("ltx-summary");
+    if (!box) return;
+
+    // 各库最近一次扫描摘要
+    const scanRows = Object.keys(scans || {})
+      .map((k) => ({ id: k, ...scans[k] }))
+      .filter((s) => s && s.at)
+      .sort((a, b) => (b.at || 0) - (a.at || 0));
+    if (sum) {
+      if (!scanRows.length) {
+        sum.hidden = true;
+      } else {
+        sum.hidden = false;
+        sum.innerHTML = scanRows
+          .slice(0, 6)
+          .map((s) => {
+            const when = new Date((s.at || 0) * 1000).toLocaleString();
+            const status = s.ok === false ? `<span class="ltx-badge bad">失败</span>` : "";
+            const body = s.ok === false
+              ? escapeHtml(s.error || "")
+              : `扫描 ${s.scanned || 0} · 已是 ${s.already || 0} · 待补 ${s.candidates || 0} · 找到 ${s.found || 0} · 提交 ${s.submitted || 0}`;
+            return `<div class="ltx-sum-row">${status}<span class="ltx-dim">${when}</span> ${body}</div>`;
+          })
+          .join("");
+      }
+    }
+
+    if (!items.length) {
+      box.innerHTML = '<div class="empty-hint">还没有扫描记录。</div>';
+      return;
+    }
+
+    const pending = items.filter((x) => !x.is_ltx);
+    const head = `<div class="ltx-items-head">
+        <span>共 <b>${items.length}</b> 个番号，其中待补 <b>${pending.length}</b> 个</span>
+        <span class="ltx-dim">按最近更新时间排序，只显示前 300 条</span>
+      </div>`;
+
+    const rows = items
+      .map((it) => {
+        const hits = (it.judge_hits || []).join(" · ");
+        const src = it.source_state === "found"
+          ? `<span class="ltx-dim">${it.source_count || 0} 个资源${it.source_title ? "：" + escapeHtml(it.source_title) : ""}</span>`
+          : it.source_state === "none"
+            ? '<span class="ltx-dim">avdb 无 LTX 资源</span>'
+            : it.source_state === "error"
+              ? `<span class="ltx-dim bad">${escapeHtml(it.source_note || "搜索失败")}</span>`
+              : '<span class="ltx-dim">未查询</span>';
+        const btn = it.is_ltx
+          ? ""
+          : `<button type="button" class="btn btn-ghost btn-sm ltx-dl" data-fanhao="${escapeHtml(it.fanhao)}">下载</button>`;
+        return `<div class="ltx-item">
+            <span class="chip ltx-fanhao" data-copy="${escapeHtml(it.fanhao)}" title="点击复制">${escapeHtml(it.fanhao)}</span>
+            <span class="ltx-item-main">
+              <span class="ltx-item-title">${escapeHtml(it.title || "—")}</span>
+              <span class="ltx-item-sub">${escapeHtml(it.library_name || "")}${hits ? " · " + escapeHtml(hits) : ""}</span>
+            </span>
+            ${ltxStateBadge(it)}
+            ${src}
+            ${btn}
+          </div>`;
+      })
+      .join("");
+
+    box.innerHTML = head + rows;
+    box.querySelectorAll(".ltx-dl").forEach((btn) => {
+      btn.addEventListener("click", () => downloadLtxOne(btn.dataset.fanhao, btn));
+    });
+  }
+
+  async function downloadLtxOne(fanhao, btn) {
+    const old = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "提交中…";
+    try {
+      const res = await apiPost("/api/ltx/download", { fanhao });
+      if (res.ok) {
+        toast(res.dry_run ? `${fanhao} 模拟提交成功` : `${fanhao} 已提交下载`);
+      } else {
+        toast(`${fanhao} 失败：${res.error || ""}`);
+      }
+    } catch (e) {
+      toast("提交失败: " + e.message);
+    }
+    btn.disabled = false;
+    btn.textContent = old;
+    await refreshLtxItems();
+  }
+
+  function bindLtx() {
+    if ($("ltx-save-btn")) $("ltx-save-btn").addEventListener("click", saveLtx);
+    if ($("ltx-test-btn")) $("ltx-test-btn").addEventListener("click", ltxSelftest);
+    if ($("ltx-fetch-libs-btn")) $("ltx-fetch-libs-btn").addEventListener("click", fetchLtxLibs);
+    if ($("ltx-save-libs-btn")) $("ltx-save-libs-btn").addEventListener("click", saveLtxLibs);
+    if ($("ltx-scan-all-btn")) $("ltx-scan-all-btn").addEventListener("click", scanAllLtx);
+    if ($("ltx-refresh-btn")) $("ltx-refresh-btn").addEventListener("click", refreshLtxItems);
   }
 
   /* ----------------------------- 启动 ----------------------------- */
