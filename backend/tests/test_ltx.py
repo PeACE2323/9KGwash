@@ -530,6 +530,20 @@ def section_h():
     check("H20 库卡片样式", ".ltx-lib-grid" in css)
     check("H21 浅色主题覆盖", 'html[data-theme="light"] .ltx-badge.warn' in css)
 
+    # 密码框曾因选择器只写 input[type=text] 而退回浏览器默认样式
+    check("H22 密码框与文本框同款样式", 'input[type="password"],' in css)
+    check("H23 密码框占位符颜色", 'input[type="password"]::placeholder' in css)
+    check("H24 密码框聚焦样式", 'input[type="password"]:focus' in css)
+    # 气泡贴边换向，避免被左侧导航或视口边缘裁掉
+    check("H25 气泡可换向", ".help-dot.tip-right::after" in css and ".help-dot.tip-left::after" in css)
+    check("H26 气泡可下翻", ".help-dot.tip-below::after" in css)
+    check("H27 换向逻辑", "placeHelpTip" in js and "tip-right" in js and "tip-below" in js)
+    # 资源站（website）与板块（section）是两回事，页面必须写清楚
+    check(
+        "H28 资源站说明区分板块",
+        "ltxjav" in html and "论坛站" in html and "板块" in html,
+    )
+
 
 # ---------------------------------------------------------------------------
 # I. 日志分类

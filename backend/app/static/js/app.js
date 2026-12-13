@@ -2792,6 +2792,28 @@
       e.stopPropagation();
     });
 
+    // 委托：气泡贴边时自动换方向，避免被左侧导航或视口边缘裁掉
+    const placeHelpTip = (dot) => {
+      dot.classList.remove("tip-right", "tip-left", "tip-below");
+      const r = dot.getBoundingClientRect();
+      const host = document.querySelector(".content");
+      const hr = host
+        ? host.getBoundingClientRect()
+        : { left: 0, right: window.innerWidth, top: 0 };
+      const half = Math.min(320, window.innerWidth * 0.72) / 2;
+      if (r.left - half < hr.left + 6) dot.classList.add("tip-right");
+      else if (r.right + half > hr.right - 6) dot.classList.add("tip-left");
+      if (r.top - 96 < hr.top + 6) dot.classList.add("tip-below");
+    };
+    document.addEventListener("mouseover", (e) => {
+      const dot = e.target.closest && e.target.closest(".help-dot");
+      if (dot) placeHelpTip(dot);
+    });
+    document.addEventListener("focusin", (e) => {
+      const dot = e.target.closest && e.target.closest(".help-dot");
+      if (dot) placeHelpTip(dot);
+    });
+
     // 委托：点击带 data-copy 的元素即复制
     document.addEventListener("click", (e) => {
       const el = e.target.closest("[data-copy]");
@@ -3032,7 +3054,7 @@
         <div class="ltx-lib-grid">
           <label class="field"><span>判据</span><select class="l-judge">${opts}</select></label>
           <label class="field"><span>资源站</span><input type="text" class="l-sites" value="${escapeHtml((lib.sites || []).join(", "))}" placeholder="ltx, ltxjav"></label>
-          <label class="field"><span>板块（可选）</span><input type="text" class="l-section" value="${escapeHtml(lib.section || "")}" placeholder="留空 = 不限板块"></label>
+          <label class="field"><span>板块（可选）</span><input type="text" class="l-section" value="${escapeHtml(lib.section || "")}" placeholder="如 LTX破解；留空 = 不限板块"></label>
           <label class="field"><span>单次上限</span><input type="text" class="l-max" value="${lib.max_per_run || ""}" placeholder="0 = 用全局值"></label>
           <label class="field"><span>定时时间</span><input type="text" class="l-times" value="${escapeHtml((lib.schedule_times || []).join(", "))}" placeholder="03:00, 15:30"></label>
         </div>
