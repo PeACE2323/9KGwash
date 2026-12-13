@@ -73,6 +73,7 @@ def get_config():
                 "default_judge": ltx_store.DEFAULT_JUDGE,
                 "mark_keywords": ltx_store.DEFAULT_LTX_CONFIG["MARK_KEYWORDS"],
                 "source_sites": ltx_store.DEFAULT_LTX_CONFIG["SOURCE_SITES"],
+                "site_priority": ltx_store.DEFAULT_LTX_CONFIG["SITE_PRIORITY"],
             },
             "has_token": bool(cfg.get("AVDB_TOKEN")),
             "has_key": bool(cfg.get("EMBY_KEY")),
@@ -96,7 +97,7 @@ def save_config():
             if key in ("EMBY_KEY", "AVDB_TOKEN", "AVDB_PASS") and (raw == "" or raw.startswith("*")):
                 continue  # 保留旧值
             merged[key] = raw
-    for key in ("MARK_KEYWORDS", "SOURCE_SITES", "MAX_PER_RUN", "DRY_RUN", "LIBRARIES"):
+    for key in ("MARK_KEYWORDS", "SOURCE_SITES", "SITE_PRIORITY", "MAX_PER_RUN", "DRY_RUN", "LIBRARIES"):
         if key in data:
             merged[key] = data[key]
 
@@ -221,42 +222,120 @@ def job():
 # ---------------------------------------------------------------------------
 # 候选 / 历史
 # ---------------------------------------------------------------------------
-@bp.route("/items", methods=["GET"])
-def items():
-    limit = request.args.get("limit", type=int) or 200
-    only = str(request.args.get("only") or "").strip().lower()
+def _row_of(key: str, it: dict) -> dict:
+    return {
+        "fanhao": key,
+        "title": it.get("title", ""),
+        "path": it.get("path", ""),
+        "library_id": it.get("library_id", ""),
+        "library_name": it.get("library_name", ""),
+        "is_ltx": bool(it.get("is_ltx")),
+        "judge_hits": it.get("judge_hits") or [],
+        "source_state": it.get("source_state", ""),
+        "source_count": it.get("source_count", 0),
+        "source_title": it.get("source_title", ""),
+        "source_note": it.get("source_note", ""),
+        "download_state": it.get("download_state", ""),
+        "updated_at": it.get("updated_at", 0),
+    }
 
+
+def _filter_rows(only: str, q: str, library_id: str) -> list[dict]:
+    """按筛选条件取全部候选行（按最近更新时间倒序）。"""
+    only = (only or "").strip().lower()
+    needle = (q or "").strip().lower()
     rows = []
     for key, it in ltx_store.all_items().items():
+        if library_id and it.get("library_id") != library_id:
+            continue
         if only == "pending" and it.get("is_ltx"):
+            continue
+        if only == "already" and not it.get("is_ltx"):
+            continue
+        if only == "todo" and (it.get("is_ltx") or it.get("download_state") in ("submitted", "dry_run")):
             continue
         if only == "found" and it.get("source_state") != "found":
             continue
+        if only == "none" and it.get("source_state") != "none":
+            continue
+        if only == "failed" and it.get("download_state") != "failed":
+            continue
         if only == "submitted" and it.get("download_state") not in ("submitted", "dry_run"):
             continue
-        rows.append(
-            {
-                "fanhao": key,
-                "title": it.get("title", ""),
-                "path": it.get("path", ""),
-                "library_id": it.get("library_id", ""),
-                "library_name": it.get("library_name", ""),
-                "is_ltx": bool(it.get("is_ltx")),
-                "judge_hits": it.get("judge_hits") or [],
-                "source_state": it.get("source_state", ""),
-                "source_count": it.get("source_count", 0),
-                "source_title": it.get("source_title", ""),
-                "source_note": it.get("source_note", ""),
-                "download_state": it.get("download_state", ""),
-                "updated_at": it.get("updated_at", 0),
-            }
-        )
+        if needle:
+            hay = f"{key} {it.get('title', '')}".lower()
+            if needle not in hay:
+                continue
+        rows.append(_row_of(key, it))
     rows.sort(key=lambda r: r["updated_at"], reverse=True)
+    return rows
+
+
+def _counts() -> dict:
+    total = pending = already = found = submitted = none = failed = todo = 0
+    for _key, it in ltx_store.all_items().items():
+        total += 1
+        if it.get("is_ltx"):
+            already += 1
+        else:
+            pending += 1
+            if it.get("download_state") in ("submitted", "dry_run"):
+                submitted += 1
+            else:
+                todo += 1
+        if it.get("source_state") == "found":
+            found += 1
+        elif it.get("source_state") == "none":
+            none += 1
+        if it.get("download_state") == "failed":
+            failed += 1
+    return {
+        "total": total,
+        "pending": pending,
+        "already": already,
+        "found": found,
+        "none": none,
+        "submitted": submitted,
+        "failed": failed,
+        "todo": todo,
+    }
+
+
+@bp.route("/items", methods=["GET"])
+def items():
+    only = str(request.args.get("only") or "").strip().lower()
+    q = str(request.args.get("q") or "").strip()
+    library_id = str(request.args.get("library_id") or "").strip()
+
+    page_size = request.args.get("page_size", type=int) or request.args.get("limit", type=int) or 50
+    page_size = max(10, min(500, page_size))
+    page = request.args.get("page", type=int) or 1
+    page = max(1, page)
+
+    rows = _filter_rows(only, q, library_id)
+    total = len(rows)
+    pages = max(1, (total + page_size - 1) // page_size)
+    if page > pages:
+        page = pages
+    start = (page - 1) * page_size
 
     scans = {}
     for lib in ltx_store.current_ltx_config().get("LIBRARIES") or []:
         scans[lib["id"]] = ltx_store.scan_result(lib["id"])
-    return jsonify({"ok": True, "items": rows[: max(1, min(2000, limit))], "scans": scans})
+
+    return jsonify(
+        {
+            "ok": True,
+            "items": rows[start : start + page_size],
+            "total": total,
+            "page": page,
+            "pages": pages,
+            "page_size": page_size,
+            "filtered": bool(only or q or library_id),
+            "counts": _counts(),
+            "scans": scans,
+        }
+    )
 
 
 @bp.route("/download", methods=["POST"])
@@ -271,6 +350,143 @@ def download_one():
         dry_run = bool(dry_run)
     res = ltx.download_by_fanhao(fanhao, dry_run=dry_run)
     return jsonify(res), (200 if res.get("ok") else 400)
+
+
+# ---------------------------------------------------------------------------
+# 批量下载
+# ---------------------------------------------------------------------------
+MAX_BATCH = 200
+_batch_lock = threading.Lock()
+_batch: dict = {
+    "running": False,
+    "total": 0,
+    "done": 0,
+    "ok": 0,
+    "failed": 0,
+    "current": "",
+    "dry_run": False,
+    "started_at": 0,
+    "finished_at": 0,
+    "items": [],
+    "error": "",
+}
+
+
+def _batch_worker(fanhaos: list[str], dry_run: bool | None) -> None:
+    for idx, fanhao in enumerate(fanhaos, 1):
+        with _batch_lock:
+            if not _batch.get("running"):
+                break
+            _batch["current"] = fanhao
+            _batch["done"] = idx - 1
+        try:
+            res = ltx.download_by_fanhao(fanhao, dry_run=dry_run)
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"   [-] ❌ [批量] {fanhao} 异常: {e}")
+            res = {"ok": False, "error": str(e)}
+        ok = bool(res.get("ok"))
+        with _batch_lock:
+            _batch["ok" if ok else "failed"] += 1
+            _batch["done"] = idx
+            _batch["items"].append(
+                {
+                    "fanhao": fanhao,
+                    "ok": ok,
+                    "note": str(res.get("note") or res.get("error") or "")[:200],
+                }
+            )
+    with _batch_lock:
+        _batch["running"] = False
+        _batch["current"] = ""
+        _batch["finished_at"] = time.time()
+    logger.info(
+        f"🧩 [LTX] 批量下载结束：成功 {_batch['ok']} 个，失败 {_batch['failed']} 个。"
+    )
+
+
+def _batch_snapshot() -> dict:
+    with _batch_lock:
+        snap = dict(_batch)
+        snap["items"] = list(_batch["items"])[-200:]
+    return snap
+
+
+def _eligible(row: dict) -> bool:
+    """是否还值得去补下载：已经是 LTX、或已经提交过的跳过。"""
+    if row.get("is_ltx"):
+        return False
+    return row.get("download_state") not in ("submitted", "dry_run")
+
+
+@bp.route("/batch", methods=["GET"])
+def batch_status():
+    return jsonify({"ok": True, "batch": _batch_snapshot()})
+
+
+@bp.route("/download_batch", methods=["POST"])
+def download_batch():
+    """按筛选条件批量补下载（后台串行跑，可用 /batch 查进度）。"""
+    data = request.get_json(silent=True) or {}
+    raw_list = data.get("fanhaos")
+    dry_run = data.get("dry_run")
+    if dry_run is not None:
+        dry_run = bool(dry_run)
+
+    with _batch_lock:
+        if _batch.get("running"):
+            return jsonify({"ok": False, "error": "已有批量下载在运行"}), 409
+
+    skipped = 0
+    if isinstance(raw_list, list) and raw_list:
+        wanted = [str(x or "").strip() for x in raw_list]
+        wanted = [x for x in wanted if x][: MAX_BATCH * 4]
+        rows = {x["fanhao"]: x for x in _filter_rows("", "", "") if x["fanhao"] in set(wanted)}
+        fanhaos = [x for x in wanted if rows.get(x) and _eligible(rows[x])][:MAX_BATCH]
+        skipped = len(wanted) - len(fanhaos)
+    else:
+        cfg = ltx_store.current_ltx_config()
+        try:
+            limit = int(data.get("limit") or cfg.get("MAX_PER_RUN") or 30)
+        except (TypeError, ValueError):
+            limit = 30
+        limit = max(1, min(MAX_BATCH, limit))
+        rows = _filter_rows(
+            str(data.get("only") or "todo"),
+            str(data.get("q") or ""),
+            str(data.get("library_id") or ""),
+        )
+        pool = [r for r in rows if _eligible(r)]
+        fanhaos = [r["fanhao"] for r in pool[:limit]]
+        skipped = len(rows) - len(fanhaos)
+
+    if not fanhaos:
+        return jsonify({"ok": False, "error": "没有匹配到需要补下载的番号"}), 400
+
+    with _batch_lock:
+        if _job.get("running"):
+            return jsonify({"ok": False, "error": "扫描任务正在运行，请稍后再试"}), 409
+        _batch.update(
+            {
+                "running": True,
+                "total": len(fanhaos),
+                "done": 0,
+                "ok": 0,
+                "failed": 0,
+                "current": "",
+                "dry_run": bool(dry_run),
+                "started_at": time.time(),
+                "finished_at": 0,
+                "items": [],
+                "error": "",
+            }
+        )
+
+    logger.info(
+        f"🧩 [LTX] 批量下载开始：共 {len(fanhaos)} 个番号（跳过 {skipped} 个已完成/已是 LTX）。"
+    )
+    t = threading.Thread(target=_batch_worker, args=(fanhaos, dry_run), name="ltx-batch", daemon=True)
+    t.start()
+    return jsonify({"ok": True, "total": len(fanhaos), "skipped": skipped})
 
 
 @bp.route("/reset", methods=["POST"])

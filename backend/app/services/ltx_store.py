@@ -42,6 +42,8 @@ DEFAULT_LTX_CONFIG = {
     "MARK_KEYWORDS": ["ltx"],
     # 到 avdb 的哪些资源站里找 LTX 资源（站点枚举：ltx / ltxjav / ftav …）
     "SOURCE_SITES": ["ltx", "ltxjav"],
+    # 同一个番号命中多个资源站时的下载优先级（靠前优先，未列出的排最后）
+    "SITE_PRIORITY": ["ltx", "ltxjav", "ftav"],
     # 单次最多提交多少个下载（防止一次把 115 打爆）
     "MAX_PER_RUN": 30,
     # 模拟运行：只扫描匹配、不真正提交下载
@@ -118,17 +120,17 @@ def _norm_keywords(raw) -> list[str]:
     return out or list(DEFAULT_LTX_CONFIG["MARK_KEYWORDS"])
 
 
-def _norm_sites(raw) -> list[str]:
+def _norm_sites(raw, default_key: str = "SOURCE_SITES") -> list[str]:
     if isinstance(raw, str):
         raw = raw.replace("，", ",").replace("、", ",").replace("\n", ",").split(",")
     if not isinstance(raw, (list, tuple)):
-        return list(DEFAULT_LTX_CONFIG["SOURCE_SITES"])
+        return list(DEFAULT_LTX_CONFIG[default_key])
     out: list[str] = []
     for item in raw:
         v = str(item or "").strip().lower()
         if v and v not in out:
             out.append(v)
-    return out or list(DEFAULT_LTX_CONFIG["SOURCE_SITES"])
+    return out or list(DEFAULT_LTX_CONFIG[default_key])
 
 
 def _norm_times(raw) -> list[str]:
@@ -201,6 +203,7 @@ def normalize_ltx_config(raw: dict) -> dict:
 
     out["MARK_KEYWORDS"] = _norm_keywords(out.get("MARK_KEYWORDS"))
     out["SOURCE_SITES"] = _norm_sites(out.get("SOURCE_SITES"))
+    out["SITE_PRIORITY"] = _norm_sites(out.get("SITE_PRIORITY"), "SITE_PRIORITY")
 
     try:
         out["MAX_PER_RUN"] = max(1, min(500, int(out.get("MAX_PER_RUN") or 30)))

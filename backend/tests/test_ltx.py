@@ -5,6 +5,7 @@
 
 import os
 import shutil
+import time
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = os.environ.get("XIBAN_TEST_TMP") or os.path.join(BASE, "tests", "_tmp_ltx")
@@ -520,6 +521,77 @@ def section_g():
     r10 = c.post("/api/ltx/selftest", json={})
     check("G17 自检接口", r10.get_json()["ok"] is True and "emby" in r10.get_json()["result"])
 
+    # ---------------- 分页 / 筛选 / 计数 ----------------
+    reset_store()
+    ltx_store.save_ltx_config(base_cfg(LIBRARIES=[dict(lib())]))
+    for i in range(120):
+        ltx_store.upsert_item(f"ABP-{i:03d}", title=f"片名{i}", library_id="lib1")
+    ltx_store.upsert_item("ABP-000", is_ltx=True)
+    ltx_store.upsert_item("ABP-001", source_state="found", source_count=2, source_title="t1")
+    ltx_store.upsert_item("ABP-002", download_state="submitted")
+    ltx_store.upsert_item("ABP-003", source_state="none")
+    ltx_store.upsert_item("ABP-004", download_state="failed")
+
+    b_all = c.get("/api/ltx/items?page=1&page_size=20").get_json()
+    check("G18 分页取一页", len(b_all["items"]) == 20)
+    check("G19 总数与页数", b_all["total"] == 120 and b_all["pages"] == 6)
+    b_last = c.get("/api/ltx/items?page=6&page_size=20").get_json()
+    check("G20 末页", b_last["page"] == 6 and len(b_last["items"]) == 20)
+    b_over = c.get("/api/ltx/items?page=99&page_size=20").get_json()
+    check("G21 越界夹紧", b_over["page"] == 6)
+    check("G22 计数总表", b_all["counts"]["total"] == 120 and b_all["counts"]["already"] == 1)
+    check(
+        "G23 待补与已提交计数",
+        b_all["counts"]["pending"] == 119 and b_all["counts"]["submitted"] == 1,
+    )
+    check(
+        "G24 found / none 计数",
+        b_all["counts"]["found"] == 1 and b_all["counts"]["none"] == 1,
+    )
+    b_found = c.get("/api/ltx/items?only=found").get_json()
+    check("G25 筛选 found", b_found["total"] == 1 and b_found["items"][0]["fanhao"] == "ABP-001")
+    b_none = c.get("/api/ltx/items?only=none").get_json()
+    check("G26 筛选 none", b_none["total"] == 1 and b_none["items"][0]["fanhao"] == "ABP-003")
+    b_already = c.get("/api/ltx/items?only=already").get_json()
+    check("G27 筛选 already", b_already["total"] == 1)
+    b_todo = c.get("/api/ltx/items?only=todo").get_json()
+    check("G28 筛选 todo", b_todo["total"] == 118)
+    b_q = c.get("/api/ltx/items?q=ABP-007").get_json()
+    check("G29 搜索番号", b_q["total"] == 1 and b_q["items"][0]["fanhao"] == "ABP-007")
+    check("G30 筛选标记", b_q["filtered"] is True and b_all["filtered"] is False)
+
+    # ---------------- 批量下载 ----------------
+    FAKE.reset()
+    FAKE.add(
+        "POST",
+        "/api/v1/articles/search",
+        lambda u, kw: Resp(200, {"data": [{"tid": 11, "title": "t", "website": "ltx"}]}),
+    )
+    r = c.post("/api/ltx/download_batch", json={"fanhaos": ["ABP-005", "ABP-006"], "dry_run": True})
+    jb = r.get_json()
+    check("G31 批量启动", r.status_code == 200 and jb["ok"] is True and jb["total"] == 2)
+    st = {}
+    for _ in range(300):
+        st = c.get("/api/ltx/batch").get_json()["batch"]
+        if not st["running"]:
+            break
+        time.sleep(0.02)
+    check("G32 批量跑完", st.get("running") is False and st.get("done") == 2)
+    check("G33 批量成功计数", st.get("ok") == 2 and st.get("failed") == 0)
+    check("G34 批量明细", [x["fanhao"] for x in st.get("items") or []] == ["ABP-005", "ABP-006"])
+    check("G35 状态落库", ltx_store.get_item("ABP-005").get("download_state") == "dry_run")
+    r = c.post("/api/ltx/download_batch", json={"fanhaos": ["ABP-000", "ABP-002"]})
+    check("G36 跳过已是 LTX / 已提交", r.status_code == 400)
+
+    r = c.post("/api/ltx/download_batch", json={"only": "found", "limit": 1, "dry_run": True})
+    check("G37 按筛选批量", r.status_code == 200 and r.get_json()["total"] == 1)
+    for _ in range(300):
+        st = c.get("/api/ltx/batch").get_json()["batch"]
+        if not st["running"]:
+            break
+        time.sleep(0.02)
+    check("G38 筛选批量完成", st.get("done") == 1 and st.get("ok") == 1)
+
 
 # ---------------------------------------------------------------------------
 # H. 前端结构
@@ -568,6 +640,18 @@ def section_h():
         "H28 资源站说明区分板块",
         "ltxjav" in html and "论坛站" in html and "板块" in html,
     )
+    # 筛选 / 分页 / 批量
+    check("H29 筛选下拉", 'id="ltx-filter"' in html and 'value="todo"' in html)
+    check("H30 搜索框", 'id="ltx-search"' in html)
+    check("H31 分页容器", 'id="ltx-pager"' in html)
+    check("H32 批量按钮", 'id="ltx-batch-btn"' in html)
+    check("H33 计数条", 'id="ltx-counts"' in html)
+    check("H34 分页渲染函数", "function renderLtxPager(" in js)
+    check("H35 批量接口", '"/api/ltx/download_batch"' in js and '"/api/ltx/batch"' in js)
+    check("H36 不再写死前 300 条", "只显示前 300 条" not in js)
+    check("H37 分页样式", ".ltx-pager" in css and ".ltx-page-cur" in css)
+    check("H38 分页状态字段", "ltxPageSize" in js and "ltxOnly" in js)
+    check("H39 站点优先级输入", 'id="ltx-site-priority"' in html and 'SITE_PRIORITY' in js)
 
 
 # ---------------------------------------------------------------------------
@@ -582,6 +666,71 @@ def section_i():
     check("I5 未知回退", logging_setup.parse_category("没有标签") == "system")
 
 
+# ---------------------------------------------------------------------------
+# J. 资源站优先级
+# ---------------------------------------------------------------------------
+def section_j():
+    print("[J] 资源站优先级")
+    rows = [
+        {"tid": 1, "website": "ftav"},
+        {"tid": 2, "website": "ltxjav"},
+        {"tid": 3, "website": "ltx"},
+        {"tid": 4, "title": "无站点"},
+    ]
+    out, known = ltx.filter_by_site(rows, ["ltx", "ltxjav", "ftav"], ["ltx", "ltxjav", "ftav"])
+    check("J1 识别到站点字段", known is True)
+    check("J2 默认优先级排序", [r["tid"] for r in out] == [3, 2, 1, 4])
+    out2, _ = ltx.filter_by_site(rows, ["ltx", "ltxjav", "ftav"], ["ftav", "ltxjav", "ltx"])
+    check("J3 自定义优先级", [r["tid"] for r in out2] == [1, 2, 3, 4])
+    out3, _ = ltx.filter_by_site(rows, ["ltx"], ["ltx"])
+    check("J4 先过滤再排序", [r["tid"] for r in out3] == [3, 2, 4])
+    out4, _ = ltx.filter_by_site(rows, [], ["ltx"])
+    check("J5 不筛选也排序", [r["tid"] for r in out4] == [3, 2, 1, 4])
+    out5, known5 = ltx.filter_by_site([{"tid": 9}], [], ["ltx"])
+    check("J6 无站点字段 fail-open", known5 is False and len(out5) == 1)
+    # ltxjav 不能被 ltx 抢走名次（完全相等优先于子串）
+    rank_ltx = ltx._priority_rank("ltx", ["ltx", "ltxjav"])
+    rank_ltxjav = ltx._priority_rank("ltxjav", ["ltx", "ltxjav"])
+    check("J7 相等优先于子串", rank_ltx < rank_ltxjav)
+
+    cfgj = ltx_store.normalize_ltx_config({"SITE_PRIORITY": "ftav, ltx"})
+    check("J8 优先级归一", cfgj["SITE_PRIORITY"] == ["ftav", "ltx"])
+    cfge = ltx_store.normalize_ltx_config({"SITE_PRIORITY": []})
+    check("J9 空值回默认", cfge["SITE_PRIORITY"] == ["ltx", "ltxjav", "ftav"])
+
+    # 扫描时优先用排在前面的站点
+    reset_store()
+    cfg = base_cfg(LIBRARIES=[dict(lib(judge="path", auto_download=False))])
+    cfg["SOURCE_SITES"] = ["ltx", "ltxjav", "ftav"]
+    cfg["SITE_PRIORITY"] = ["ftav", "ltx"]
+    ltx_store.save_ltx_config(cfg)
+    FAKE.reset()
+    FAKE.add("GET", "/Library/MediaFolders", lambda u, kw: Resp(200, {"Items": [{"Id": "lib1", "Name": "日本有码"}]}))
+    FAKE.add(
+        "GET",
+        "/Items",
+        lambda u, kw: Resp(200, {"Items": [{"Id": "i1", "Name": "ABP-777", "Path": "/m/ABP-777.mp4"}]}),
+    )
+    FAKE.add(
+        "POST",
+        "/api/v1/articles/search",
+        lambda u, kw: Resp(
+            200,
+            {
+                "data": [
+                    {"tid": 21, "title": "ltx版", "website": "ltx"},
+                    {"tid": 22, "title": "ftav版", "website": "ftav"},
+                ]
+            },
+        ),
+    )
+    FAKE.add("POST", "/api/v1/articles/library-status", lambda u, kw: Resp(200, {"data": []}))
+    res = ltx.run_library_task("lib1", trigger="manual", dry_run=True)
+    check("J10 扫描成功", res.get("ok") is True)
+    item = ltx_store.get_item("ABP-777") or {}
+    check("J11 按优先级取 tid", item.get("source_tid") == 22, str(item.get("source_tid")))
+
+
 def main():
     try:
         section_a()
@@ -593,6 +742,7 @@ def main():
         section_g()
         section_h()
         section_i()
+        section_j()
     finally:
         ltx.requests = _REAL_REQUESTS
         shutil.rmtree(TMP, ignore_errors=True)

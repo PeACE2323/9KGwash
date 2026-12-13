@@ -45,6 +45,13 @@
     ltxLibs: [], // LTX 媒体库策略草稿
     ltxDefaults: null,
     ltxTimer: null,
+    ltxPage: 1, // 候选列表当前页
+    ltxPageSize: 50, // 每页条数
+    ltxOnly: "", // 筛选条件（对应后端 only）
+    ltxQ: "", // 搜索关键字
+    ltxTotal: 0, // 当前筛选下总条数
+    ltxCounts: null, // 各状态计数
+    ltxBatchTimer: null, // 批量下载轮询定时器
   };
 
   /* ----------------------------- 通用 ----------------------------- */
@@ -2865,7 +2872,7 @@
 
   async function loadLtx() {
     try {
-      const [cfgRes, itemsRes] = await Promise.all([api("/api/ltx/config"), api("/api/ltx/items?limit=300")]);
+      const cfgRes = await api("/api/ltx/config");
       if (cfgRes && cfgRes.config) {
         state.ltxCfg = cfgRes.config;
         state.ltxDefaults = cfgRes.defaults || {};
@@ -2874,7 +2881,7 @@
         renderLtxLibs();
         updateLtxNavDot(cfgRes.config);
       }
-      if (itemsRes && itemsRes.ok) renderLtxItems(itemsRes.items || [], itemsRes.scans || {});
+      await refreshLtxItems(1);
       // 若有任务在跑，接上轮询
       const st = await api("/api/ltx/state");
       if (st && st.job && st.job.running) startLtxPoll();
@@ -2897,6 +2904,7 @@
     set("ltx-avdb-pass", cfg.AVDB_PASS);
     set("ltx-mark-keywords", (cfg.MARK_KEYWORDS || []).join(", "));
     set("ltx-source-sites", ltxSitesText(cfg.SOURCE_SITES));
+    set("ltx-site-priority", ltxSitesText(cfg.SITE_PRIORITY));
     set("ltx-max-per-run", cfg.MAX_PER_RUN);
     if ($("ltx-dry-run")) $("ltx-dry-run").checked = cfg.DRY_RUN !== false;
   }
@@ -2911,6 +2919,7 @@
       AVDB_PASS: $("ltx-avdb-pass").value,
       MARK_KEYWORDS: $("ltx-mark-keywords").value,
       SOURCE_SITES: $("ltx-source-sites").value,
+      SITE_PRIORITY: $("ltx-site-priority").value.trim(),
       MAX_PER_RUN: $("ltx-max-per-run").value.trim(),
       DRY_RUN: $("ltx-dry-run").checked,
       LIBRARIES: collectLtxLibs(),
@@ -3184,12 +3193,129 @@
     state.ltxTimer = setTimeout(tick, 1200);
   }
 
-  async function refreshLtxItems() {
+  const LTX_PAGE_SIZES = [20, 50, 100, 200];
+
+  async function refreshLtxItems(page) {
+    if (page) state.ltxPage = Number(page) || 1;
+    const qs = new URLSearchParams();
+    qs.set("page", String(state.ltxPage || 1));
+    qs.set("page_size", String(state.ltxPageSize || 50));
+    if (state.ltxOnly) qs.set("only", state.ltxOnly);
+    if (state.ltxQ) qs.set("q", state.ltxQ);
     try {
-      const res = await api("/api/ltx/items?limit=300");
-      if (res && res.ok) renderLtxItems(res.items || [], res.scans || {});
+      const res = await api(`/api/ltx/items?${qs.toString()}`);
+      if (res && res.ok) {
+        state.ltxPage = res.page || 1;
+        state.ltxTotal = res.total || 0;
+        state.ltxCounts = res.counts || {};
+        renderLtxItems(res);
+      }
     } catch (e) {
       /* 静默 */
+    }
+  }
+
+  function renderLtxPager(page, pages, total, pageSize) {
+    const box = $("ltx-pager");
+    if (!box) return;
+    box.hidden = false;
+
+    const jump = (target, label, disabled) =>
+      `<button type="button" class="btn btn-ghost btn-xs ltx-page" data-page="${target}"${disabled ? " disabled" : ""}>${label}</button>`;
+
+    const nums = new Set([1, pages]);
+    for (let i = Math.max(1, page - 2); i <= Math.min(pages, page + 2); i++) nums.add(i);
+    const sorted = [...nums].sort((a, b) => a - b);
+    let chain = "";
+    let prev = 0;
+    sorted.forEach((n) => {
+      if (prev && n - prev > 1) chain += '<span class="ltx-page-gap">…</span>';
+      chain +=
+        n === page
+          ? `<span class="ltx-page-cur">${n}</span>`
+          : `<button type="button" class="btn btn-ghost btn-xs ltx-page" data-page="${n}">${n}</button>`;
+      prev = n;
+    });
+
+    const sizes = LTX_PAGE_SIZES.map(
+      (n) => `<option value="${n}"${n === pageSize ? " selected" : ""}>${n}</option>`
+    ).join("");
+
+    box.innerHTML =
+      `<span class="ltx-page-info">共 <b>${total}</b> 条 · 第 ${page} / ${pages} 页</span>` +
+      jump(page - 1, "‹ 上一页", page <= 1) +
+      chain +
+      jump(page + 1, "下一页 ›", page >= pages) +
+      `<span class="ltx-page-size">每页 <select class="ltx-size-sel" aria-label="每页条数">${sizes}</select> 条</span>`;
+
+    box.querySelectorAll(".ltx-page").forEach((b) => {
+      b.addEventListener("click", () => refreshLtxItems(Number(b.dataset.page)));
+    });
+    const sel = box.querySelector(".ltx-size-sel");
+    if (sel) {
+      sel.addEventListener("change", () => {
+        state.ltxPageSize = Number(sel.value) || 50;
+        refreshLtxItems(1);
+      });
+    }
+  }
+
+  function ltxBatchMsg(text, kind) {
+    const el = $("ltx-batch-msg");
+    if (!el) return;
+    el.textContent = text || "";
+    el.className = "status-msg" + (kind ? " " + kind : "");
+  }
+
+  async function startLtxBatch() {
+    const btn = $("ltx-batch-btn");
+    if (!btn) return;
+    btn.disabled = true;
+    ltxBatchMsg("提交中…", "busy");
+    try {
+      const res = await apiPost("/api/ltx/download_batch", {
+        only: state.ltxOnly || "todo",
+        q: state.ltxQ || "",
+        limit: 200,
+      });
+      if (!res.ok) {
+        ltxBatchMsg(res.error || "批量下载失败", "err");
+        btn.disabled = false;
+        return;
+      }
+      toast(`已开始批量补下载，共 ${res.total} 个番号`);
+      pollLtxBatch();
+    } catch (e) {
+      ltxBatchMsg("批量下载失败: " + e.message, "err");
+      btn.disabled = false;
+    }
+  }
+
+  async function pollLtxBatch() {
+    clearTimeout(state.ltxBatchTimer);
+    try {
+      const res = await api("/api/ltx/batch");
+      const b = (res && res.batch) || {};
+      const btn = $("ltx-batch-btn");
+      if (b.running) {
+        if (btn) btn.disabled = true;
+        ltxBatchMsg(
+          `批量下载中 ${b.done || 0}/${b.total || 0}（成功 ${b.ok || 0}，失败 ${b.failed || 0}）${
+            b.current ? " · " + b.current : ""
+          }`,
+          "busy"
+        );
+        state.ltxBatchTimer = setTimeout(pollLtxBatch, 1200);
+        return;
+      }
+      if (btn) btn.disabled = false;
+      if (b.total) {
+        ltxBatchMsg(`批量下载完成：成功 ${b.ok || 0}，失败 ${b.failed || 0}`, b.failed ? "err" : "ok");
+        toast(`批量下载完成：成功 ${b.ok || 0}，失败 ${b.failed || 0}`);
+        await refreshLtxItems();
+      }
+    } catch (e) {
+      if ($("ltx-batch-btn")) $("ltx-batch-btn").disabled = false;
     }
   }
 
@@ -3205,7 +3331,9 @@
     return '<span class="ltx-badge">待查</span>';
   }
 
-  function renderLtxItems(items, scans) {
+  function renderLtxItems(res) {
+    const items = (res && res.items) || [];
+    const scans = (res && res.scans) || {};
     const box = $("ltx-items-box");
     const sum = $("ltx-summary");
     if (!box) return;
@@ -3234,15 +3362,30 @@
       }
     }
 
+    const c = (res && res.counts) || {};
+    const cnt = $("ltx-counts");
+    if (cnt) {
+      cnt.innerHTML =
+        `共 <b>${c.total || 0}</b> · 待补 <b>${c.pending || 0}</b> · 找到 <b>${c.found || 0}</b>` +
+        ` · 已提交 <b>${c.submitted || 0}</b> · 已是 LTX <b>${c.already || 0}</b>`;
+    }
+    renderLtxPager(
+      (res && res.page) || 1,
+      (res && res.pages) || 1,
+      (res && res.total) || 0,
+      (res && res.page_size) || state.ltxPageSize || 50
+    );
+
     if (!items.length) {
-      box.innerHTML = '<div class="empty-hint">还没有扫描记录。</div>';
+      box.innerHTML = `<div class="empty-hint">${
+        res && res.filtered ? "当前筛选下没有条目。" : "还没有扫描记录。"
+      }</div>`;
       return;
     }
 
-    const pending = items.filter((x) => !x.is_ltx);
     const head = `<div class="ltx-items-head">
-        <span>共 <b>${items.length}</b> 个番号，其中待补 <b>${pending.length}</b> 个</span>
-        <span class="ltx-dim">按最近更新时间排序，只显示前 300 条</span>
+        <span>本页 <b>${items.length}</b> 条${res && res.filtered ? "（筛选后）" : ""}</span>
+        <span class="ltx-dim">按最近更新时间排序</span>
       </div>`;
 
     const rows = items
@@ -3302,7 +3445,24 @@
     if ($("ltx-fetch-libs-btn")) $("ltx-fetch-libs-btn").addEventListener("click", fetchLtxLibs);
     if ($("ltx-save-libs-btn")) $("ltx-save-libs-btn").addEventListener("click", saveLtxLibs);
     if ($("ltx-scan-all-btn")) $("ltx-scan-all-btn").addEventListener("click", scanAllLtx);
-    if ($("ltx-refresh-btn")) $("ltx-refresh-btn").addEventListener("click", refreshLtxItems);
+    if ($("ltx-refresh-btn")) $("ltx-refresh-btn").addEventListener("click", () => refreshLtxItems(1));
+    if ($("ltx-filter")) {
+      $("ltx-filter").addEventListener("change", () => {
+        state.ltxOnly = $("ltx-filter").value;
+        refreshLtxItems(1);
+      });
+    }
+    if ($("ltx-search")) {
+      let t = null;
+      $("ltx-search").addEventListener("input", () => {
+        clearTimeout(t);
+        t = setTimeout(() => {
+          state.ltxQ = $("ltx-search").value.trim();
+          refreshLtxItems(1);
+        }, 300);
+      });
+    }
+    if ($("ltx-batch-btn")) $("ltx-batch-btn").addEventListener("click", startLtxBatch);
   }
 
   /* ----------------------------- 启动 ----------------------------- */

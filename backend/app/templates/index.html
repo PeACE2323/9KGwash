@@ -365,6 +365,11 @@
                 <small class="field-hint">avdb 的 <code>website</code> 只有 3 个资源来源站：<code>ltx</code> / <code>ftav</code> / <code>ltxjav</code>；<code>javdb</code>、<code>sehuatang</code>、<code>x1080x</code> 是论坛站，不算资源来源。板块（如「LTX破解」）是另一个维度，填在每个媒体库的「板块」里。</small>
               </label>
               <label class="field">
+                <span>资源站优先级（逗号分隔，靠前优先）</span>
+                <input type="text" id="ltx-site-priority" placeholder="ltx, ltxjav, ftav">
+                <small class="field-hint">同一个番号在多个资源站都有资源时，按这个顺序挑一个去下载；不在列表里的站点排最后。</small>
+              </label>
+              <label class="field">
                 <span>单次最多提交下载数</span>
                 <input type="text" id="ltx-max-per-run" placeholder="30">
               </label>
@@ -415,8 +420,25 @@
             </div>
             <p class="view-tip">
               扫描结果按番号去重；<strong>已是 LTX</strong> 的条目只做记录不会下载，<strong>待补</strong>的会去 avdb 查资源。
-              单条也可以点「下载」手动补。
+              单条可以点「下载」手动补，也可以按下面的筛选批量补。
             </p>
+            <div class="ltx-toolbar">
+              <select id="ltx-filter" class="ltx-filter" aria-label="筛选候选">
+                <option value="">全部番号</option>
+                <option value="todo">待补（还没提交）</option>
+                <option value="pending">待补（全部非 LTX）</option>
+                <option value="found">找到资源</option>
+                <option value="none">无资源</option>
+                <option value="failed">提交失败</option>
+                <option value="submitted">已提交下载</option>
+                <option value="already">已是 LTX</option>
+              </select>
+              <input type="text" id="ltx-search" class="ltx-search" placeholder="搜索番号 / 片名">
+              <span class="ltx-counts" id="ltx-counts"></span>
+              <button class="btn btn-ghost btn-sm" id="ltx-batch-btn">⬇️ 批量下载当前筛选</button>
+              <span class="status-msg" id="ltx-batch-msg"></span>
+            </div>
+            <div class="ltx-pager" id="ltx-pager" hidden></div>
             <div class="ltx-summary" id="ltx-summary" hidden></div>
             <div class="result-box" id="ltx-items-box">
               <div class="empty-hint">还没有扫描记录。</div>

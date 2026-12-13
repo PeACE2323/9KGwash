@@ -401,39 +401,65 @@ def avdb_search(cfg: dict, token: str, number: str, lib: dict) -> tuple[list[dic
     return _as_list(payload), ""
 
 
-def filter_by_site(items: list[dict], sites: list[str]) -> tuple[list[dict], bool]:
-    """按资源站过滤。返回 ``(命中条目, 是否识别到了站点字段)``。
+def _site_of(item: dict) -> str:
+    """取一条 avdb 结果里的资源站名（小写）。"""
+    site = ""
+    for key in _SITE_KEYS:
+        v = _first(item, key)
+        if isinstance(v, str) and v.strip():
+            site = v.strip().lower()
+            break
+    if not site:
+        # 可能是嵌套结构 {source: {site: "ltx"}}
+        src = _first(item, "resource_source", "source_info")
+        if isinstance(src, dict):
+            v = _first(src, *_SITE_KEYS)
+            if isinstance(v, str) and v.strip():
+                site = v.strip().lower()
+    return site
+
+
+def _priority_rank(site: str, priority: list[str]) -> float:
+    """优先级排序用的名次：靠前优先，未列出（含空）排最后。
+
+    先比完全相等，再退回子串匹配（``ltxjav`` 不该被 ``ltx`` 抢走名次）。
+    """
+    if not site:
+        return len(priority) + 1
+    for idx, name in enumerate(priority):
+        if name and site == name:
+            return float(idx)
+    for idx, name in enumerate(priority):
+        if name and name in site:
+            return idx + 0.5
+    return len(priority) + 1
+
+
+def filter_by_site(
+    items: list[dict], sites: list[str], priority: list[str] | None = None
+) -> tuple[list[dict], bool]:
+    """按资源站过滤并按优先级排序。返回 ``(命中条目, 是否识别到了站点字段)``。
 
     识别不到任何站点字段时**不**过滤（fail-open），由调用方给出提示。
+    ``priority`` 决定同一番号命中多个站点时谁排第一（调用方取 ``rows[0]``）。
     """
     wanted = [s.lower() for s in sites if s]
-    if not wanted:
-        return list(items), True
+    order = [str(s).strip().lower() for s in (priority or []) if str(s or "").strip()]
     known = False
     hits: list[dict] = []
     for item in items:
-        site = ""
-        for key in _SITE_KEYS:
-            v = _first(item, key)
-            if isinstance(v, str) and v.strip():
-                site = v.strip().lower()
-                break
-        if not site:
-            # 可能是嵌套结构 {source: {site: "ltx"}}
-            src = _first(item, "resource_source", "source_info")
-            if isinstance(src, dict):
-                v = _first(src, *_SITE_KEYS)
-                if isinstance(v, str) and v.strip():
-                    site = v.strip().lower()
+        site = _site_of(item)
         if site:
             known = True
-            if any(w in site for w in wanted):
+            if not wanted or any(w in site for w in wanted):
                 hits.append(item)
         else:
             # 单条没站点信息时先留着，最后看整体是否 known
             hits.append(item)
     if not known:
         return list(items), False
+    if order:
+        hits.sort(key=lambda it: _priority_rank(_site_of(it), order))
     return hits, True
 
 
@@ -694,7 +720,9 @@ def run_library_task(lib_id: str, trigger: str = "manual", dry_run: bool | None 
             ltx_store.upsert_item(key, source_state="error", source_note=err)
             continue
 
-        rows, site_known = filter_by_site(rows, cfg.get("SOURCE_SITES") or [])
+        rows, site_known = filter_by_site(
+            rows, cfg.get("SOURCE_SITES") or [], cfg.get("SITE_PRIORITY") or []
+        )
         if not site_known:
             logger.warning(f"🧩 [LTX] 搜索结果里没有可识别的站点字段，「{key}」按未过滤处理。")
 
@@ -713,6 +741,11 @@ def run_library_task(lib_id: str, trigger: str = "manual", dry_run: bool | None 
             source_tid=tid,
             source_title=title,
         )
+        if len(rows) > 1:
+            logger.info(
+                f"   [-] 🧭 [站序] {key} 命中 {len(rows)} 个资源，"
+                f"按优先级选「{_site_of(rows[0]) or '未知站点'}」"
+            )
 
         if not auto:
             details.append({"fanhao": key, "title": cand["title"], "state": "找到资源（未自动下载）", "note": title})
@@ -809,7 +842,9 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
     if err:
         return {"ok": False, "error": err, "fanhao": key}
 
-    rows, site_known = filter_by_site(rows, cfg.get("SOURCE_SITES") or [])
+    rows, site_known = filter_by_site(
+        rows, cfg.get("SOURCE_SITES") or [], cfg.get("SITE_PRIORITY") or []
+    )
     if not rows:
         ltx_store.upsert_item(key, source_state="none", source_count=0, source_note="")
         ltx_store.save_state()
