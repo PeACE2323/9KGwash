@@ -52,6 +52,7 @@
     ltxTotal: 0, // 当前筛选下总条数
     ltxCounts: null, // 各状态计数
     ltxBatchTimer: null, // 批量下载轮询定时器
+    ltxTab: "task", // LTX 二级目录：task / settings
   };
 
   /* ----------------------------- 通用 ----------------------------- */
@@ -3439,7 +3440,36 @@
     await refreshLtxItems();
   }
 
+  /* LTX 二级目录：任务 / 设置，二选一显示，选择记在 localStorage */
+  function switchLtxTab(name) {
+    const tab = name === "settings" ? "settings" : "task";
+    state.ltxTab = tab;
+    document.querySelectorAll("#ltx-subnav .subnav-item").forEach((btn) => {
+      const on = btn.dataset.ltxTab === tab;
+      btn.classList.toggle("is-active", on);
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    document.querySelectorAll("#view-ltx .ltx-pane").forEach((pane) => {
+      pane.hidden = pane.dataset.ltxPane !== tab;
+    });
+    try {
+      localStorage.setItem("xiban.ltxTab", tab);
+    } catch (e) {
+      /* 隐私模式下忽略 */
+    }
+  }
+
   function bindLtx() {
+    document.querySelectorAll("#ltx-subnav .subnav-item").forEach((btn) => {
+      btn.addEventListener("click", () => switchLtxTab(btn.dataset.ltxTab));
+    });
+    let savedTab = "task";
+    try {
+      savedTab = localStorage.getItem("xiban.ltxTab") || "task";
+    } catch (e) {
+      savedTab = "task";
+    }
+    switchLtxTab(savedTab);
     if ($("ltx-save-btn")) $("ltx-save-btn").addEventListener("click", saveLtx);
     if ($("ltx-test-btn")) $("ltx-test-btn").addEventListener("click", ltxSelftest);
     if ($("ltx-fetch-libs-btn")) $("ltx-fetch-libs-btn").addEventListener("click", fetchLtxLibs);

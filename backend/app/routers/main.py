@@ -23,7 +23,7 @@ import os
 
 from flask import Blueprint, jsonify, render_template, request
 
-from .. import __version__, config, version_full
+from .. import __version__, cache_key, config, version_full
 from ..logging_setup import logger
 from ..services import history, library, meta_backup, webhooks
 from ..services.fanhao import main_fanhao
@@ -45,6 +45,7 @@ def dashboard():
     return render_template(
         "index.html",
         version=VERSION_LABEL,
+        asset_ver=cache_key(),
         db_webhook=config.get_db_webhook(),
         strm_webhook=config.get_strm_webhook(),
         dry_run=config.get_dry_run(),

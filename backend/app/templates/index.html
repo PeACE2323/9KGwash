@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>9KGwash · 自动洗板控制台</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🌸</text></svg>">
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}?v={{ asset_ver }}">
   <script>
     /* 在样式生效前恢复主题，避免刷新时闪一下深色 */
     (function () {
@@ -311,6 +311,13 @@
 
         <!-- ---------- 视图：LTX 洗版 ---------- -->
         <section class="view" id="view-ltx">
+          <!-- 二级目录：任务 / 设置 -->
+          <div class="subnav" id="ltx-subnav" role="tablist" aria-label="LTX 洗版子页">
+            <button type="button" class="subnav-item is-active" data-ltx-tab="task" role="tab" aria-selected="true">🎯 扫描与候选</button>
+            <button type="button" class="subnav-item" data-ltx-tab="settings" role="tab" aria-selected="false">⚙️ 连接与策略</button>
+          </div>
+
+          <div class="ltx-pane" data-ltx-pane="settings" hidden>
           <!-- 连接设置 -->
           <div class="card">
             <div class="card-head">
@@ -408,6 +415,9 @@
             </div>
           </div>
 
+          </div><!-- /ltx-pane settings -->
+
+          <div class="ltx-pane" data-ltx-pane="task">
           <!-- 扫描与候选 -->
           <div class="card card-fill">
             <div class="card-head">
@@ -444,6 +454,7 @@
               <div class="empty-hint">还没有扫描记录。</div>
             </div>
           </div>
+          </div><!-- /ltx-pane task -->
         </section>
 
         <!-- ---------- 视图：洗版配置 ---------- -->
@@ -855,6 +866,6 @@
     </div>
   </template>
 
-  <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+  <script src="{{ url_for('static', filename='js/app.js') }}?v={{ asset_ver }}"></script>
 </body>
 </html>

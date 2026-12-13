@@ -3,7 +3,7 @@
 import os
 
 # 基础语义版本号：功能有迭代时手动递增
-BASE_VERSION = "9.26.0"
+BASE_VERSION = "9.26.1"
 
 __version__ = BASE_VERSION
 
@@ -41,6 +41,16 @@ def version_full() -> str:
     if date:
         return f"{ver} · {date}"
     return ver
+
+
+def cache_key() -> str:
+    """静态资源缓存键，形如 ``9.26.0-8aa2890``。
+
+    升级镜像后浏览器若仍用旧的 app.js / app.css，界面看起来就像"没更新"；
+    模板里给静态文件加 ``?v=<cache_key>`` 可以直接破掉这种缓存。
+    """
+    commit = _build_info()["commit"][:7]
+    return f"{__version__}-{commit}" if commit else __version__
 
 
 def create_app():

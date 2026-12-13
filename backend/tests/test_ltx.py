@@ -21,6 +21,7 @@ os.environ["XIBAN_DISABLE_LTX_SCHEDULER"] = "1"
 
 from app.services import ltx, ltx_store  # noqa: E402
 from app import logging_setup  # noqa: E402
+import app as from_app  # noqa: E402
 from app.factory import create_app  # noqa: E402
 
 _ok = 0
@@ -652,6 +653,34 @@ def section_h():
     check("H37 分页样式", ".ltx-pager" in css and ".ltx-page-cur" in css)
     check("H38 分页状态字段", "ltxPageSize" in js and "ltxOnly" in js)
     check("H39 站点优先级输入", 'id="ltx-site-priority"' in html and 'SITE_PRIORITY' in js)
+    # 二级目录：设置性质的卡片收进「连接与策略」，扫描与候选单独一页
+    check("H40 二级目录容器", 'id="ltx-subnav"' in html and 'class="subnav"' in html)
+    check(
+        "H41 两个子页签",
+        'data-ltx-tab="task"' in html and 'data-ltx-tab="settings"' in html,
+    )
+    check(
+        "H42 设置面板默认隐藏",
+        'data-ltx-pane="settings" hidden' in html,
+    )
+    check("H43 任务面板独立", 'data-ltx-pane="task"' in html)
+    check(
+        "H44 切换函数与记忆",
+        "function switchLtxTab(" in js and "xiban.ltxTab" in js,
+    )
+    check(
+        "H45 子页签样式",
+        ".subnav-item.is-active" in css and ".ltx-pane[hidden]" in css,
+    )
+    check(
+        "H46 静态资源带版本号",
+        "app.css') }}?v={{ asset_ver }}" in html
+        and "app.js') }}?v={{ asset_ver }}" in html,
+    )
+    check(
+        "H47 缓存键不含空格",
+        all(ch not in from_app.cache_key() for ch in ' \t\n·'),
+    )
 
 
 # ---------------------------------------------------------------------------
