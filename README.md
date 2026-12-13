@@ -892,8 +892,8 @@ Emby 读库 ──▶ 三级判据（已是 LTX？）──▶ avdb 按番号搜
 | 键 | 说明 |
 | --- | --- |
 | `EMBY_BASE` / `EMBY_KEY` | Emby 地址与 API Key |
-| `AVDB_BASE` / `AVDB_TOKEN` | avdb 地址与长期 Token |
-| `AVDB_USER` / `AVDB_PASS` | 可选，Token 留空时用账号密码换 Token（换来的 Token 缓存 6 小时） |
+| `AVDB_BASE` / `AVDB_TOKEN` | avdb 地址与凭据。凭据可以是「访问令牌」或「JWT」，两者 Header 不同，见下面的鉴权说明 |
+| `AVDB_USER` / `AVDB_PASS` | **推荐填**。有账号密码时容器会自动登录换 JWT，并缓存 6 小时后自动续期 |
 | `MARK_KEYWORDS` | 「已是 LTX」关键字，默认 `["ltx"]` |
 | `SOURCE_SITES` | 认哪些资源站，默认 `["ltx", "ltxjav"]` |
 | `MAX_PER_RUN` | 全局单次提交上限，默认 30，范围 1~500 |
@@ -902,6 +902,20 @@ Emby 读库 ──▶ 三级判据（已是 LTX？）──▶ avdb 按番号搜
 
 状态（候选、扫描结果、Token 缓存、定时去重）存在 `/config/ltx_state.json`，
 最多保留 3000 条番号记录，超出按更新时间淘汰。
+
+### avdb 的鉴权（重要）
+
+avdb 的接口分三种鉴权标记：`API Key/JWT`、`API Key`、`JWT`。**搜库和下载要用的
+`/api/v1/articles/*` 全是 `JWT` 专属**，只填访问令牌一定会 401/403。
+
+| 你填的凭据 | 容器发什么 Header | 能覆盖的接口 |
+| --- | --- | --- |
+| **账号 + 密码**（推荐） | `Authorization: Bearer <登录换来的 JWT>` | 全部；JWT 缓存 6 小时，过期自动重新登录 |
+| JWT（浏览器登录后复制过来） | `Authorization: Bearer <JWT>` | 全部，但会过期，过期后要重新粘 |
+| 访问令牌 | `X-API-Key` 与 `Bearer` 都带上 | 只有少数 `API Key/JWT` 接口，**搜不了库** |
+
+所以「avdb 账号 / 密码」不是可选项，而是主路径；Token 框留给「不想在容器里存密码」的场景。
+判断依据很简单：JWT 是三段式（两个点），访问令牌不是。
 
 ### 注意事项
 

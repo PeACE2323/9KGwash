@@ -16,6 +16,7 @@ avdb 的响应体在 OpenAPI 里全部声明为 ``{}``，所以这里所有解�
 from __future__ import annotations
 
 import os
+import re
 import time
 
 import requests
@@ -273,22 +274,16 @@ def _avdb_base(cfg: dict) -> str:
     return str(cfg.get("AVDB_BASE") or "").rstrip("/")
 
 
-def avdb_token(cfg: dict, force_login: bool = False) -> tuple[str, str]:
-    """取 avdb 访问 Token。优先用配置里的长期 Token。"""
-    tok = str(cfg.get("AVDB_TOKEN") or "").strip()
-    if tok:
-        return tok, ""
+_JWT_RE = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$")
 
-    if not force_login:
-        cached = ltx_store.get_cached_token()
-        if cached:
-            return cached, ""
 
-    user = str(cfg.get("AVDB_USER") or "").strip()
-    pwd = str(cfg.get("AVDB_PASS") or "")
-    base = _avdb_base(cfg)
-    if not (user and pwd and base):
-        return "", "未配置 avdb Token，且没有可用的账号密码"
+def looks_like_jwt(text: str) -> bool:
+    """avdb 的 JWT 是三段式（header.payload.signature）；访问令牌不是。"""
+    return bool(_JWT_RE.match(str(text or "").strip()))
+
+
+def _avdb_login(base: str, user: str, pwd: str) -> tuple[bool, str, str]:
+    """form 登录换 JWT。返回 (成功, token, 错误)。"""
     try:
         r = requests.post(
             f"{base}/api/v1/users/login",
@@ -296,32 +291,74 @@ def avdb_token(cfg: dict, force_login: bool = False) -> tuple[str, str]:
             timeout=TIMEOUT,
         )
     except Exception as e:  # noqa: BLE001
-        return "", f"avdb 登录失败: {e}"
+        return False, "", f"avdb 登录失败: {e}"
     if r.status_code != 200:
-        return "", f"avdb 登录返回状态码 {r.status_code}"
+        return False, "", f"avdb 登录返回状态码 {r.status_code}"
     try:
         payload = r.json()
     except Exception:  # noqa: BLE001
-        return "", "avdb 登录返回的不是 JSON"
+        return False, "", "avdb 登录返回的不是 JSON"
 
     if _num(_first(payload, "code", default=0)) not in (0, 200):
-        return "", str(_first(payload, "message", "detail", default="avdb 登录失败"))
+        return False, "", str(_first(payload, "message", "detail", default="avdb 登录失败"))
 
     data = _first(payload, "data", default=payload)
+    if isinstance(data, dict) and data.get("otp_token") and not data.get("access_token"):
+        return False, "", "avdb 账号开了两步验证：先在 avdb 关闭，或用浏览器登录后把 JWT 粘到 Token 框"
     token = str(
         _first(data, "access_token", "token", "accessToken", default="")
         or _first(payload, "access_token", "token", default="")
         or ""
     )
     if not token:
-        return "", "avdb 登录成功但没拿到 Token"
-    ltx_store.set_cached_token(token)
-    logger.info("🧩 [LTX] avdb 账号登录成功，Token 已缓存（6 小时）。")
-    return token, ""
+        return False, "", "avdb 登录成功但没拿到 access_token"
+    return True, token, ""
+
+
+def avdb_token(cfg: dict, force_login: bool = False) -> tuple[str, str]:
+    """取 avdb 凭据（可能是 JWT，也可能是访问令牌）。
+
+    ``/api/v1/articles/*`` 那些搜库与下载端点**只认 JWT**，访问令牌打不通，
+    所以有账号密码时优先登录；登录失败或没填账号时才退回长期 Token。
+    """
+    base = _avdb_base(cfg)
+    tok = str(cfg.get("AVDB_TOKEN") or "").strip()
+    user = str(cfg.get("AVDB_USER") or "").strip()
+    pwd = str(cfg.get("AVDB_PASS") or "")
+
+    can_login = bool(base and user and pwd)
+    if can_login:
+        if not force_login:
+            cached = ltx_store.get_cached_token()
+            if cached:
+                return cached, ""
+        ok, token, err = _avdb_login(base, user, pwd)
+        if ok:
+            ltx_store.set_cached_token(token)
+            logger.info("🧩 [LTX] avdb 账号登录成功，JWT 已缓存（6 小时自动续期）。")
+            return token, ""
+        if tok:
+            logger.warning("🧩 [LTX] avdb 账号登录失败（%s），改用长期 Token。", err)
+            return tok, ""
+        return "", err
+
+    if tok:
+        return tok, ""
+    return "", "未配置 avdb Token，也没有可用的账号密码"
 
 
 def _avdb_headers(token: str) -> dict:
-    return {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    token = str(token or "").strip()
+    headers = {"Accept": "application/json"}
+    if not token:
+        return headers
+    if looks_like_jwt(token):
+        headers["Authorization"] = f"Bearer {token}"
+        return headers
+    # 访问令牌：两种标记都带上，能过哪种算哪种
+    headers["X-API-Key"] = token
+    headers["Authorization"] = f"Bearer {token}"
+    return headers
 
 
 def avdb_search(cfg: dict, token: str, number: str, lib: dict) -> tuple[list[dict], str]:
@@ -349,7 +386,12 @@ def avdb_search(cfg: dict, token: str, number: str, lib: dict) -> tuple[list[dic
     except Exception as e:  # noqa: BLE001
         return [], f"搜索失败: {e}"
     if r.status_code in (401, 403):
-        return [], "avdb Token 无效或无权限"
+        if not looks_like_jwt(token):
+            return [], (
+                "avdb 的 /api/v1/articles/* 只认 JWT，访问令牌不够："
+                "请填 avdb 账号密码（自动登录），或浏览器登录后把 JWT 粘到 Token 框"
+            )
+        return [], "avdb 凭据无效或已过期（JWT 会过期，请重新登录或填账号密码）"
     if r.status_code != 200:
         return [], f"avdb 搜索返回状态码 {r.status_code}"
     try:

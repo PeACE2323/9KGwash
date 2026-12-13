@@ -2896,7 +2896,7 @@
     set("ltx-avdb-user", cfg.AVDB_USER);
     set("ltx-avdb-pass", cfg.AVDB_PASS);
     set("ltx-mark-keywords", (cfg.MARK_KEYWORDS || []).join(", "));
-    set("ltx-source-sites", (cfg.SOURCE_SITES || []).join(", "));
+    set("ltx-source-sites", ltxSitesText(cfg.SOURCE_SITES));
     set("ltx-max-per-run", cfg.MAX_PER_RUN);
     if ($("ltx-dry-run")) $("ltx-dry-run").checked = cfg.DRY_RUN !== false;
   }
@@ -3006,7 +3006,7 @@
             name: lib.name,
             enabled: true,
             judge: "path+avdb",
-            sites: state.ltxCfg && state.ltxCfg.SOURCE_SITES ? state.ltxCfg.SOURCE_SITES.join(", ") : "ltx, ltxjav",
+            sites: ltxSitesText(state.ltxCfg && state.ltxCfg.SOURCE_SITES) || "ltx, ltxjav",
             section: "",
             auto_download: true,
             max_per_run: 0,
@@ -3021,6 +3021,13 @@
     } catch (e) {
       ltxSetMsg("ltx-lib-msg", "读取失败: " + e.message, "bad");
     }
+  }
+
+  // 服务端把 sites 存成数组，输入框需要字符串；两处都要兼容，避免 .join 报错
+  function ltxSitesText(v) {
+    if (Array.isArray(v)) return v.join(", ");
+    if (typeof v === "string") return v;
+    return "";
   }
 
   function renderLtxLibs() {
@@ -3053,7 +3060,7 @@
         </div>
         <div class="ltx-lib-grid">
           <label class="field"><span>判据</span><select class="l-judge">${opts}</select></label>
-          <label class="field"><span>资源站</span><input type="text" class="l-sites" value="${escapeHtml((lib.sites || []).join(", "))}" placeholder="ltx, ltxjav"></label>
+          <label class="field"><span>资源站</span><input type="text" class="l-sites" value="${escapeHtml(ltxSitesText(lib.sites))}" placeholder="ltx, ltxjav"></label>
           <label class="field"><span>板块（可选）</span><input type="text" class="l-section" value="${escapeHtml(lib.section || "")}" placeholder="如 LTX破解；留空 = 不限板块"></label>
           <label class="field"><span>单次上限</span><input type="text" class="l-max" value="${lib.max_per_run || ""}" placeholder="0 = 用全局值"></label>
           <label class="field"><span>定时时间</span><input type="text" class="l-times" value="${escapeHtml((lib.schedule_times || []).join(", "))}" placeholder="03:00, 15:30"></label>

@@ -299,6 +299,31 @@ def section_d():
     FAKE.add("POST", "/articles/search", lambda u, k: Resp(401, {"detail": "Token 无效"}))
     check("D10 Token 无效", "Token" in ltx.avdb_search(base_cfg(), "x", "A-1", lib())[1])
 
+    # 凭据形态：JWT 走 Bearer，访问令牌两种标记都带
+    check(
+        "D21 识别 JWT 形态",
+        ltx.looks_like_jwt("a.b.c") is True and ltx.looks_like_jwt("avdb-token") is False,
+    )
+    hd = ltx._avdb_headers("a.b.c")
+    check(
+        "D22 记录用 Bearer",
+        hd.get("Authorization") == "Bearer a.b.c" and "X-API-Key" not in hd,
+        str(hd),
+    )
+    hd2 = ltx._avdb_headers("avdb-token")
+    check(
+        "D23 令牌用 X-API-Key",
+        hd2.get("X-API-Key") == "avdb-token" and hd2.get("Authorization") == "Bearer avdb-token",
+        str(hd2),
+    )
+
+    # 账号密码优先登录换 JWT
+    reset_store()
+    FAKE.reset()
+    FAKE.add("POST", "/users/login", lambda u, k: Resp(200, {"code": 0, "data": {"access_token": "a.b.c"}}))
+    tok5, err5 = ltx.avdb_token(base_cfg(AVDB_USER="u", AVDB_PASS="p"))
+    check("D24 账号登录优先", tok5 == "a.b.c" and err5 == "", f"{tok5}/{err5}")
+
     FAKE.reset()
     FAKE.add(
         "POST",
