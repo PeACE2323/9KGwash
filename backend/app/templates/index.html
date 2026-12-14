@@ -408,7 +408,8 @@
             </div>
             <p class="view-tip">
               每个媒体库一套独立策略：用哪几级判据、去哪些资源站找、要不要自动下载、什么时候定时跑。
-              定时到点后如果 <strong>自动下载</strong> 是开的，就直接提交，无需人工确认。
+              定时用标准 <strong>cron</strong> 表达式（5 段：分 时 日 月 周），留空 = 不启用；
+              到点后如果 <strong>自动下载</strong> 是开的，就直接提交，无需人工确认。
             </p>
             <div id="ltx-lib-list" class="ltx-lib-list">
               <div class="empty-hint">还没有媒体库。点右上角「从 Emby 读取媒体库」。</div>
@@ -425,12 +426,16 @@
               <div class="head-tools">
                 <span class="status-msg" id="ltx-scan-msg"></span>
                 <button class="btn btn-ghost btn-sm" id="ltx-refresh-btn">🔄 刷新</button>
-                <button class="btn btn-primary btn-sm" id="ltx-scan-all-btn">🔍 扫描全部启用的库</button>
+                <button class="btn btn-primary btn-sm" id="ltx-scan-full-btn">🔍 全量扫描</button>
+                <button class="btn btn-ghost btn-sm" id="ltx-scan-incr-btn">⚡ 增量扫描</button>
               </div>
             </div>
             <p class="view-tip">
               扫描结果按番号去重；<strong>已是 LTX</strong> 的条目只做记录不会下载，<strong>待补</strong>的会去 avdb 查资源。
               单条可以点「下载」手动补，也可以按下面的筛选批量补。
+              <br>
+              <strong>全量</strong>=把库里每个条目重新判一遍；<strong>增量</strong>=只看状态里还没有记录过的新番号，
+              适合高频定时（比如每 30 分钟跑一次，只处理新入库的片子）。
             </p>
             <div class="ltx-toolbar">
               <select id="ltx-filter" class="ltx-filter" aria-label="筛选候选">

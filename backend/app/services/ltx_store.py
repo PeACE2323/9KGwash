@@ -159,6 +159,172 @@ def _norm_times(raw) -> list[str]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# cron 表达式（标准 5 段：分 时 日 月 周）
+# ---------------------------------------------------------------------------
+# 支持：``*``、``*/n``、``a``、``a-b``、``a-b/n``、逗号列表、月份/星期英文缩写，
+# 以及 ``@hourly`` / ``@daily`` / ``@weekly`` / ``@monthly`` / ``@yearly`` 简写。
+# 星期：0 与 7 都表示周日；「日」和「周」同时受限时按传统 cron 取「或」。
+_CRON_ALIASES = {
+    "@hourly": "0 * * * *",
+    "@daily": "0 0 * * *",
+    "@midnight": "0 0 * * *",
+    "@weekly": "0 0 * * 0",
+    "@monthly": "0 0 1 * *",
+    "@yearly": "0 0 1 1 *",
+    "@annually": "0 0 1 1 *",
+}
+_CRON_MONTHS = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+_CRON_DOWS = {"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6}
+
+
+def _cron_one(token: str, lo: int, hi: int, names: dict | None) -> tuple[int | None, str]:
+    token = (token or "").strip().lower()
+    if not token:
+        return None, "存在空项"
+    if names and token in names:
+        return names[token], ""
+    if not token.isdigit():
+        return None, f"无法识别「{token}」"
+    value = int(token)
+    if value < lo or value > hi:
+        return None, f"{value} 超出 {lo}-{hi}"
+    return value, ""
+
+
+def _cron_field(text: str, lo: int, hi: int, names: dict | None = None) -> tuple[set[int] | None, str]:
+    """解析单个 cron 字段，返回 ``(取值集合, 错误)``；出错时集合为 None。"""
+    text = (text or "").strip().lower()
+    if not text:
+        return None, "字段为空"
+
+    values: set[int] = set()
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            return None, "存在空项"
+        step = 1
+        if "/" in part:
+            part, step_text = part.split("/", 1)
+            if not step_text.isdigit() or int(step_text) <= 0:
+                return None, f"步长「{step_text}」不合法"
+            step = int(step_text)
+        if part == "*":
+            start, end = lo, hi
+        elif "-" in part:
+            left, right = part.split("-", 1)
+            start, err = _cron_one(left, lo, hi, names)
+            if err:
+                return None, err
+            end, err = _cron_one(right, lo, hi, names)
+            if err:
+                return None, err
+            if start > end:
+                return None, f"范围「{part}」起点大于终点"
+        else:
+            value, err = _cron_one(part, lo, hi, names)
+            if err:
+                return None, err
+            start, end = value, (hi if step > 1 else value)
+        values.update(range(start, end + 1, step))
+
+    if not values:
+        return None, "没有有效取值"
+    return values, ""
+
+
+def cron_parse(expr: str) -> tuple[dict | None, str]:
+    """解析 cron 表达式，返回 ``(规格, 错误)``。"""
+    text = str(expr or "").strip()
+    if not text:
+        return None, "表达式为空"
+    text = _CRON_ALIASES.get(text.lower(), text)
+    parts = text.split()
+    if len(parts) == 6:
+        # 兼容 Quartz 风格的「秒 分 时 日 月 周」，秒位直接忽略
+        parts = parts[1:]
+    if len(parts) != 5:
+        return None, f"需要 5 段（分 时 日 月 周），当前 {len(parts)} 段"
+
+    spec: dict = {}
+    for name, field, lo, hi, names in (
+        ("minute", parts[0], 0, 59, None),
+        ("hour", parts[1], 0, 23, None),
+        ("dom", parts[2], 1, 31, None),
+        ("month", parts[3], 1, 12, _CRON_MONTHS),
+        ("dow", parts[4], 0, 7, _CRON_DOWS),
+    ):
+        values, err = _cron_field(field, lo, hi, names)
+        if err:
+            return None, f"{name}: {err}"
+        spec[name] = values
+
+    if 7 in spec["dow"]:
+        spec["dow"].discard(7)
+        spec["dow"].add(0)
+    spec["dom_any"] = len(spec["dom"]) >= 31
+    spec["dow_any"] = len(spec["dow"]) >= 7
+    return spec, ""
+
+
+def cron_valid(expr: str) -> tuple[bool, str]:
+    spec, err = cron_parse(expr)
+    return (spec is not None), err
+
+
+def _cron_day_ok(spec: dict, w: time.struct_time) -> bool:
+    if w.tm_mon not in spec["month"]:
+        return False
+    if spec["dom_any"] and spec["dow_any"]:
+        return True
+    dom_ok = w.tm_mday in spec["dom"]
+    dow_ok = ((w.tm_wday + 1) % 7) in spec["dow"]
+    if spec["dom_any"]:
+        return dow_ok
+    if spec["dow_any"]:
+        return dom_ok
+    return dom_ok or dow_ok
+
+
+def _spec_match(spec: dict, when: time.struct_time) -> bool:
+    if when.tm_min not in spec["minute"] or when.tm_hour not in spec["hour"]:
+        return False
+    return _cron_day_ok(spec, when)
+
+
+def cron_match(expr: str, when: time.struct_time | None = None) -> bool:
+    """判断某个时刻是否命中表达式。"""
+    spec, _err = cron_parse(expr)
+    if not spec:
+        return False
+    return _spec_match(spec, when or time.localtime())
+
+
+def cron_next(expr: str, after: float | None = None, limit_days: int = 400) -> float:
+    """返回下一次命中的时间戳；400 天内都不命中返回 0。"""
+    spec, _err = cron_parse(expr)
+    if not spec:
+        return 0.0
+    base = int((after if after is not None else time.time()) // 60) * 60 + 60
+    now = time.localtime(base)
+    day0 = base - (now.tm_hour * 3600 + now.tm_min * 60 + now.tm_sec)
+    hours = sorted(spec["hour"])
+    minutes = sorted(spec["minute"])
+    for day in range(limit_days + 1):
+        ts_day = day0 + day * 86400
+        if not _cron_day_ok(spec, time.localtime(ts_day)):
+            continue
+        for hh in hours:
+            for mm in minutes:
+                ts = ts_day + hh * 3600 + mm * 60
+                if ts >= base:
+                    return float(ts)
+    return 0.0
+
+
 def normalize_library(raw: dict, idx: int = 0) -> dict | None:
     """规范化单个媒体库策略。没有 id 的条目直接丢弃。"""
     if not isinstance(raw, dict):
@@ -176,6 +342,15 @@ def normalize_library(raw: dict, idx: int = 0) -> dict | None:
     except (TypeError, ValueError):
         max_per_run = 0
 
+    cron_full = str(raw.get("cron_full") or "").strip()
+    cron_incr = str(raw.get("cron_incr") or "").strip()
+    # 兼容旧版「启用定时 + 定时时间列表」：取第一个时间点转成 cron（全量）
+    if not cron_full and not cron_incr and raw.get("schedule_enabled"):
+        times = _norm_times(raw.get("schedule_times"))
+        if times:
+            hh, mm = times[0].split(":")
+            cron_full = f"{int(mm)} {int(hh)} * * *"
+
     return {
         "id": lib_id,
         "name": str(raw.get("name") or lib_id).strip(),
@@ -185,8 +360,9 @@ def normalize_library(raw: dict, idx: int = 0) -> dict | None:
         "section": str(raw.get("section") or "").strip(),
         "auto_download": bool(raw.get("auto_download", True)),
         "max_per_run": max_per_run,
-        "schedule_enabled": bool(raw.get("schedule_enabled", False)),
-        "schedule_times": _norm_times(raw.get("schedule_times")),
+        # 全量 / 增量 各自的 cron（空 = 不启用该模式）
+        "cron_full": cron_full,
+        "cron_incr": cron_incr,
     }
 
 
@@ -239,6 +415,18 @@ def save_ltx_config(raw: dict) -> tuple[bool, dict | str]:
     global _cfg
     with _lock:
         cfg = normalize_ltx_config(raw)
+        # cron 写错就整体拒绝：存进去只会让定时静默失效，不如当场报错
+        for lib in cfg.get("LIBRARIES") or []:
+            for field, label in (("cron_full", "全量"), ("cron_incr", "增量")):
+                expr = lib.get(field) or ""
+                if not expr:
+                    continue
+                ok, err = cron_valid(expr)
+                if not ok:
+                    return False, (
+                        f"媒体库「{lib.get('name') or lib['id']}」{label} cron 无效：{err}"
+                        f"（写法示例：0 3 * * * 表示每天 03:00）"
+                    )
         try:
             _atomic_write_json(LTX_CONFIG_FILE, cfg)
         except Exception as e:  # noqa: BLE001
@@ -386,37 +574,59 @@ def _sched_loop() -> None:
     logger.info("🧩 [LTX 定时] 调度线程已停止。")
 
 
+def _sched_fire(lib: dict, mode: str, expr: str) -> None:
+    """到点后在独立线程里跑，避免一个库跑十几分钟把调度线程堵死。"""
+    name = lib.get("name") or lib.get("id")
+    label = "全量" if mode == "full" else "增量"
+    logger.info(f"🧩 [LTX 定时] 命中 cron「{expr}」，对媒体库「{name}」执行{label}扫描。")
+    try:
+        from . import ltx  # 惰性导入，避免循环依赖
+
+        ltx.run_library_task(lib["id"], trigger="schedule", mode=mode)
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"🧩 [LTX 定时] 媒体库「{name}」{label}扫描失败: {e}")
+
+
 def _sched_tick() -> None:
     cfg = load_ltx_config()
-    if not cfg.get("LIBRARIES"):
+    libs = cfg.get("LIBRARIES") or []
+    if not libs:
         return
     now = time.localtime()
-    today = time.strftime("%Y-%m-%d", now)
-    hhmm = time.strftime("%H:%M", now)
+    day = time.strftime("%Y-%m-%d", now)
+    minute_key = time.strftime("%Y-%m-%dT%H:%M", now)
 
     st = load_state()
     sched = st.setdefault("sched", {})
-    dirty = False
+    # 只保留今天的触发记录，避免状态文件无限增长
+    stale = [k for k in sched if not str(sched.get(k) or "").startswith(day)]
+    for k in stale:
+        sched.pop(k, None)
+    dirty = bool(stale)
 
-    for lib in cfg["LIBRARIES"]:
-        if not lib.get("enabled") or not lib.get("schedule_enabled"):
+    for lib in libs:
+        if not lib.get("enabled"):
             continue
-        if hhmm not in (lib.get("schedule_times") or []):
-            continue
-        slot = f"{lib['id']}|{hhmm}"
-        if sched.get(slot) == today:
-            continue
-        # 先占位再执行，避免 tick 重叠时重复触发
-        sched[slot] = today
-        dirty = True
-        _sched_state["last_fire"] = f"{lib.get('name') or lib['id']} @ {hhmm}"
-        logger.info(f"🧩 [LTX 定时] 触发媒体库「{lib.get('name') or lib['id']}」的定时任务（{hhmm}）。")
-        try:
-            from . import ltx  # 惰性导入，避免循环依赖
-
-            ltx.run_library_task(lib["id"], trigger="schedule")
-        except Exception as e:  # noqa: BLE001
-            logger.error(f"🧩 [LTX 定时] 媒体库「{lib.get('name') or lib['id']}」执行失败: {e}")
+        for mode, field in (("full", "cron_full"), ("incr", "cron_incr")):
+            expr = str(lib.get(field) or "").strip()
+            if not expr:
+                continue
+            spec, _err = cron_parse(expr)
+            if not spec or not _spec_match(spec, now):
+                continue
+            slot = f"{lib['id']}|{mode}|{minute_key}"
+            if sched.get(slot):
+                continue
+            # 先占位再起线程，避免同一分钟被 tick 重复触发
+            sched[slot] = day
+            dirty = True
+            _sched_state["last_fire"] = f"{lib.get('name') or lib['id']} {mode} @ {minute_key}"
+            threading.Thread(
+                target=_sched_fire,
+                args=(dict(lib), mode, expr),
+                name=f"ltx-cron-{mode}",
+                daemon=True,
+            ).start()
 
     if dirty:
         save_state()
@@ -440,32 +650,39 @@ def stop_scheduler() -> None:
 def scheduler_status() -> dict:
     cfg = load_ltx_config()
     nexts = []
-    now = time.localtime()
-    today = time.strftime("%Y-%m-%d", now)
-    cur_min = now.tm_hour * 60 + now.tm_min
+    now = time.time()
     for lib in cfg.get("LIBRARIES") or []:
-        if not lib.get("enabled") or not lib.get("schedule_enabled"):
+        if not lib.get("enabled"):
             continue
-        for t in lib.get("schedule_times") or []:
-            hh, mm = t.split(":")
-            mins = int(hh) * 60 + int(mm)
-            # 今天还没到就今天，否则明天
-            delta = mins - cur_min
-            if delta <= 0:
-                delta += 24 * 60
-            nexts.append(
-                {
-                    "library_id": lib["id"],
-                    "library_name": lib.get("name") or lib["id"],
-                    "time": t,
-                    "in_minutes": delta,
-                    "today": today if mins > cur_min else "",
-                }
-            )
-    nexts.sort(key=lambda x: x["in_minutes"])
+        for mode, field in (("full", "cron_full"), ("incr", "cron_incr")):
+            expr = str(lib.get(field) or "").strip()
+            if not expr:
+                continue
+            ok, err = cron_valid(expr)
+            item = {
+                "library_id": lib["id"],
+                "library_name": lib.get("name") or lib["id"],
+                "mode": mode,
+                "mode_label": "全量" if mode == "full" else "增量",
+                "cron": expr,
+                "valid": ok,
+                "error": err,
+                "next_at": 0,
+                "time": "",
+                "in_minutes": 0,
+            }
+            if ok:
+                ts = cron_next(expr, now)
+                if ts:
+                    item["next_at"] = int(ts)
+                    item["time"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+                    item["in_minutes"] = int(round((ts - now) / 60))
+            nexts.append(item)
+    # 写错的表达式排在最前面，方便一眼看到
+    nexts.sort(key=lambda x: (x["valid"], x["next_at"] or 10 ** 12))
     return {
         "thread_running": bool(_sched_thread and _sched_thread.is_alive()),
         "last_tick": _sched_state.get("last_tick", 0),
         "last_fire": _sched_state.get("last_fire", ""),
-        "next": nexts[:6],
+        "next": nexts[:8],
     }

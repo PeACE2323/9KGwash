@@ -27,18 +27,28 @@ def _print_banner() -> None:
     from .services import deliver_store
 
     dcfg = deliver_store.current_deliver_config()
+    groups = dcfg.get("GROUPS") or []
+    child_total = sum(len(g.get("children") or []) for g in groups)
+    enabled_groups = sum(1 for g in groups if g.get("enabled", True))
     logger.info(
         f"📦 文件投递: {'启用' if dcfg.get('ENABLED') else '未启用'} | "
-        f"监控目录={dcfg.get('SCAN_DIR') or '未设置'} | 规则数={len(dcfg.get('RULES', []))}"
+        f"监控目录={dcfg.get('SCAN_DIR') or '未设置'} | "
+        f"规则组={len(groups)} 个（启用 {enabled_groups}）· 子规则 {child_total} 条"
     )
     from .services import ltx_store
 
     lcfg = ltx_store.current_ltx_config()
     libs = lcfg.get("LIBRARIES") or []
+    scheduled = sum(
+        1
+        for lib in libs
+        if (lib.get("cron_full") or "").strip() or (lib.get("cron_incr") or "").strip()
+    )
     logger.info(
         f"🧩 LTX 洗版: Emby={'已配置' if lcfg.get('EMBY_KEY') else '未配置'} | "
         f"avdb={'已配置' if (lcfg.get('AVDB_TOKEN') or lcfg.get('AVDB_USER')) else '未配置'} | "
-        f"媒体库={len(libs)} 个 | 模拟运行={'是' if lcfg.get('DRY_RUN') else '否'}"
+        f"媒体库={len(libs)} 个 | 定时={scheduled} 个 | "
+        f"模拟运行={'是' if lcfg.get('DRY_RUN') else '否'}"
     )
     logger.info("🌐 WebUI 控制台地址: 见宿主机映射端口")
     logger.info("===================================================")

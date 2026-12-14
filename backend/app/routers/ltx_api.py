@@ -19,9 +19,15 @@ _job_lock = threading.Lock()
 _job: dict = {"running": False, "library_id": "", "library_name": "", "started_at": 0, "trigger": "", "result": None}
 
 
-def _job_worker(lib_id: str, trigger: str, dry_run: bool | None) -> None:
+def _norm_mode(raw) -> str:
+    """``full`` 全量（重扫整库） / ``incr`` 增量（只看状态里没有的新条目）。"""
+    text = str(raw or "").strip().lower()
+    return "incr" if text in ("incr", "incremental", "delta", "增量") else "full"
+
+
+def _job_worker(lib_id: str, trigger: str, dry_run: bool | None, mode: str = "full") -> None:
     try:
-        res = ltx.run_library_task(lib_id, trigger=trigger, dry_run=dry_run)
+        res = ltx.run_library_task(lib_id, trigger=trigger, dry_run=dry_run, mode=mode)
     except Exception as e:  # noqa: BLE001
         logger.error(f"🧩 [LTX] 扫描任务异常: {e}")
         res = {"ok": False, "error": str(e), "library_id": lib_id}
@@ -29,7 +35,7 @@ def _job_worker(lib_id: str, trigger: str, dry_run: bool | None) -> None:
         _job.update({"running": False, "result": res, "finished_at": time.time()})
 
 
-def _start_job(lib_id: str, trigger: str, dry_run: bool | None) -> tuple[bool, str]:
+def _start_job(lib_id: str, trigger: str, dry_run: bool | None, mode: str = "full") -> tuple[bool, str]:
     with _job_lock:
         if _job.get("running"):
             return False, "已有扫描任务正在运行"
@@ -44,12 +50,13 @@ def _start_job(lib_id: str, trigger: str, dry_run: bool | None) -> tuple[bool, s
                 "started_at": time.time(),
                 "finished_at": 0,
                 "trigger": trigger,
+                "mode": mode,
                 "result": None,
             }
         )
     t = threading.Thread(
         target=_job_worker,
-        args=(lib_id, trigger, dry_run),
+        args=(lib_id, trigger, dry_run, mode),
         name="ltx-scan",
         daemon=True,
     )
@@ -74,6 +81,12 @@ def get_config():
                 "mark_keywords": ltx_store.DEFAULT_LTX_CONFIG["MARK_KEYWORDS"],
                 "source_sites": ltx_store.DEFAULT_LTX_CONFIG["SOURCE_SITES"],
                 "site_priority": ltx_store.DEFAULT_LTX_CONFIG["SITE_PRIORITY"],
+                "cron_examples": [
+                    "0 3 * * *",
+                    "*/30 * * * *",
+                    "0 */6 * * *",
+                    "0 4 * * 1",
+                ],
             },
             "has_token": bool(cfg.get("AVDB_TOKEN")),
             "has_key": bool(cfg.get("EMBY_KEY")),
@@ -103,8 +116,9 @@ def save_config():
 
     ok, res = ltx_store.save_ltx_config(merged)
     if not ok:
-        logger.error(f"🧩 [LTX] 配置保存失败: {res}")
-        return jsonify({"ok": False, "error": res}), 500
+        # cron 写错属于用户输入问题，返回 400 让前端直接显示原因
+        logger.warning(f"🧩 [LTX] 配置未保存: {res}")
+        return jsonify({"ok": False, "error": res}), 400
 
     libs = res.get("LIBRARIES") or []
     logger.info(
@@ -164,7 +178,8 @@ def scan():
     dry_run = data.get("dry_run")
     if dry_run is not None:
         dry_run = bool(dry_run)
-    ok, err = _start_job(lib_id, "manual", dry_run)
+    mode = _norm_mode(data.get("mode"))
+    ok, err = _start_job(lib_id, "manual", dry_run, mode)
     if not ok:
         return jsonify({"ok": False, "error": err}), 409
     return jsonify({"ok": True, "job": _job_snapshot()})
@@ -172,8 +187,10 @@ def scan():
 
 @bp.route("/scan_all", methods=["POST"])
 def scan_all():
-    """把所有「启用 + 自动下载」的媒体库依次排进任务。"""
+    """把所有启用的媒体库依次排进任务（全量或增量）。"""
     data = request.get_json(silent=True) or {}
+    mode = _norm_mode(data.get("mode"))
+    mode_label = "全量" if mode == "full" else "增量"
     cfg = ltx_store.current_ltx_config()
     targets = [lib for lib in cfg.get("LIBRARIES") or [] if lib.get("enabled")]
     if not targets:
@@ -185,7 +202,7 @@ def scan_all():
     def worker():
         for lib in targets:
             try:
-                ltx.run_library_task(lib["id"], trigger="manual", dry_run=dry_run)
+                ltx.run_library_task(lib["id"], trigger="manual", dry_run=dry_run, mode=mode)
             except Exception as e:  # noqa: BLE001
                 logger.error(f"🧩 [LTX] 媒体库「{lib.get('name') or lib['id']}」失败: {e}")
         with _job_lock:
@@ -198,10 +215,11 @@ def scan_all():
             {
                 "running": True,
                 "library_id": "",
-                "library_name": f"全部（{len(targets)} 个）",
+                "library_name": f"{mode_label}·全部（{len(targets)} 个库）",
                 "started_at": time.time(),
                 "finished_at": 0,
                 "trigger": "manual",
+                "mode": mode,
                 "result": None,
             }
         )

@@ -608,11 +608,20 @@ def judge_item(cfg: dict, lib: dict, item: dict, status_map: dict | None = None)
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
-def run_library_task(lib_id: str, trigger: str = "manual", dry_run: bool | None = None) -> dict:
+def run_library_task(
+    lib_id: str,
+    trigger: str = "manual",
+    dry_run: bool | None = None,
+    mode: str = "full",
+) -> dict:
     """扫描一个媒体库：判定 → 查 avdb → 提交下载。
+
+    ``mode``：``full`` 全量（重扫整库）或 ``incr`` 增量（只看状态里还没记录过的
+    新条目，已记录过的直接跳过，适合高频定时）。
 
     返回摘要 dict，异常情况放在 ``error`` 里，不抛给调用方。
     """
+    mode = "incr" if str(mode or "").lower() in ("incr", "incremental", "delta") else "full"
     started = time.time()
     lib = ltx_store.find_library(lib_id)
     if not lib:
@@ -623,7 +632,11 @@ def run_library_task(lib_id: str, trigger: str = "manual", dry_run: bool | None 
     if dry_run is None:
         dry_run = bool(cfg.get("DRY_RUN", True))
     tag = "定时" if trigger == "schedule" else "手动"
-    logger.info(f"🧩 [LTX] [{tag}] 开始扫描媒体库「{lib_name}」{'（模拟运行）' if dry_run else ''}...")
+    mode_label = "全量" if mode == "full" else "增量"
+    logger.info(
+        f"🧩 [LTX] [{tag}·{mode_label}] 开始扫描媒体库「{lib_name}」"
+        f"{'（模拟运行）' if dry_run else ''}..."
+    )
 
     items, err = emby_items(cfg, lib_id)
     if err:
@@ -631,6 +644,60 @@ def run_library_task(lib_id: str, trigger: str = "manual", dry_run: bool | None 
         ltx_store.set_scan_result(lib_id, ok=False, error=err, trigger=trigger, scanned=0, candidates=0, submitted=0)
         ltx_store.save_state()
         return {"ok": False, "error": err, "library_id": lib_id, "library_name": lib_name}
+
+    # 增量：只处理状态里还没出现过的番号，已记录的一律跳过
+    total_items = len(items)
+    skipped_known = 0
+    if mode == "incr":
+        known = {str(k).upper() for k in (ltx_store.all_items() or {})}
+        fresh: list[dict] = []
+        for it in items:
+            key, _kind = extract_key(_item_path(it) or str(_first(it, "Name", default="") or ""))
+            if key and key.upper() in known:
+                continue
+            fresh.append(it)
+        skipped_known = total_items - len(fresh)
+        items = fresh
+        logger.info(
+            f"🧩 [LTX] [{tag}·{mode_label}] 增量模式：全库 {total_items} 个条目，"
+            f"跳过已记录 {skipped_known} 个，本次处理 {len(items)} 个。"
+        )
+        if not items:
+            logger.info(f"🧩 [LTX] [{tag}·{mode_label}] 媒体库「{lib_name}」没有新增条目，本次结束。")
+            ltx_store.set_scan_result(
+                lib_id,
+                ok=True,
+                error="",
+                trigger=trigger,
+                mode=mode,
+                scanned=0,
+                total=total_items,
+                skipped=skipped_known,
+                already=0,
+                candidates=0,
+                unrecognized=0,
+                found=0,
+                submitted=0,
+                elapsed=0.0,
+                details=[],
+            )
+            ltx_store.save_state()
+            return {
+                "ok": True,
+                "library_id": lib_id,
+                "library_name": lib_name,
+                "mode": mode,
+                "scanned": 0,
+                "total": total_items,
+                "skipped": skipped_known,
+                "already": 0,
+                "candidates": 0,
+                "unrecognized": 0,
+                "found": 0,
+                "submitted": 0,
+                "elapsed": 0.0,
+                "details": [],
+            }
 
     # L3 需要先把番号批量喂给 avdb
     status_map: dict = {}
@@ -773,15 +840,18 @@ def run_library_task(lib_id: str, trigger: str = "manual", dry_run: bool | None 
 
     elapsed = round(time.time() - started, 1)
     logger.info(
-        f"🧩 [LTX] [{tag}] 媒体库「{lib_name}」扫描结束："
-        f"找到资源 {found} 个，提交下载 {submitted} 个，用时 {elapsed}s。"
+        f"🧩 [LTX] [{tag}·{mode_label}] 媒体库「{lib_name}」扫描结束："
+        f"处理 {len(items)} 个条目，找到资源 {found} 个，提交下载 {submitted} 个，用时 {elapsed}s。"
     )
     ltx_store.set_scan_result(
         lib_id,
         ok=True,
         error="",
         trigger=trigger,
+        mode=mode,
         scanned=len(items),
+        total=total_items,
+        skipped=skipped_known,
         already=len(already),
         candidates=len(candidates),
         unrecognized=len(unrecognized),
@@ -795,7 +865,10 @@ def run_library_task(lib_id: str, trigger: str = "manual", dry_run: bool | None 
         "ok": True,
         "library_id": lib_id,
         "library_name": lib_name,
+        "mode": mode,
         "scanned": len(items),
+        "total": total_items,
+        "skipped": skipped_known,
         "already": len(already),
         "candidates": len(candidates),
         "unrecognized": len(unrecognized),
@@ -817,8 +890,8 @@ def _default_lib(cfg: dict) -> dict:
         "section": "",
         "auto_download": True,
         "max_per_run": 0,
-        "schedule_enabled": False,
-        "schedule_times": [],
+        "cron_full": "",
+        "cron_incr": "",
     }
 
 

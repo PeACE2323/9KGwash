@@ -2950,7 +2950,7 @@
   function updateLtxNavDot(cfg) {
     const dot = $("nav-ltx-dot");
     if (!dot) return;
-    const any = (cfg.LIBRARIES || []).some((l) => l.enabled && l.schedule_enabled && (l.schedule_times || []).length);
+    const any = (cfg.LIBRARIES || []).some((l) => l.enabled && ((l.cron_full || "").trim() || (l.cron_incr || "").trim()));
     dot.style.display = any ? "" : "none";
   }
 
@@ -3020,8 +3020,8 @@
             section: "",
             auto_download: true,
             max_per_run: 0,
-            schedule_enabled: false,
-            schedule_times: [],
+            cron_full: "",
+            cron_incr: "",
           });
         }
       });
@@ -3073,11 +3073,12 @@
           <label class="field"><span>资源站</span><input type="text" class="l-sites" value="${escapeHtml(ltxSitesText(lib.sites))}" placeholder="ltx, ltxjav"></label>
           <label class="field"><span>板块（可选）</span><input type="text" class="l-section" value="${escapeHtml(lib.section || "")}" placeholder="如 LTX破解；留空 = 不限板块"></label>
           <label class="field"><span>单次上限</span><input type="text" class="l-max" value="${lib.max_per_run || ""}" placeholder="0 = 用全局值"></label>
-          <label class="field"><span>定时时间</span><input type="text" class="l-times" value="${escapeHtml((lib.schedule_times || []).join(", "))}" placeholder="03:00, 15:30"></label>
+          <label class="field"><span>全量 cron</span><input type="text" class="l-cron-full" value="${escapeHtml(lib.cron_full || "")}" placeholder="0 3 * * *"></label>
+          <label class="field"><span>增量 cron</span><input type="text" class="l-cron-incr" value="${escapeHtml(lib.cron_incr || "")}" placeholder="*/30 * * * *"></label>
         </div>
         <div class="switch-row ltx-lib-switches">
           <label class="switch-item"><input type="checkbox" class="l-auto"${lib.auto_download ? " checked" : ""}><span>自动下载</span></label>
-          <label class="switch-item"><input type="checkbox" class="l-sched"${lib.schedule_enabled ? " checked" : ""}><span>启用定时</span></label>
+          <span class="ltx-dim ltx-cron-hint">cron 5 段：分 时 日 月 周，留空 = 不启用；例 <code>0 3 * * *</code> 每天 03:00、<code>*/30 * * * *</code> 每 30 分钟、<code>0 4 * * 1</code> 每周一 04:00</span>
         </div>`;
       row.querySelector(".l-del").addEventListener("click", () => {
         state.ltxLibs.splice(idx, 1);
@@ -3102,9 +3103,9 @@
         sites: row.querySelector(".l-sites").value,
         section: row.querySelector(".l-section").value.trim(),
         max_per_run: row.querySelector(".l-max").value.trim(),
-        schedule_times: row.querySelector(".l-times").value,
+        cron_full: row.querySelector(".l-cron-full").value.trim(),
+        cron_incr: row.querySelector(".l-cron-incr").value.trim(),
         auto_download: row.querySelector(".l-auto").checked,
-        schedule_enabled: row.querySelector(".l-sched").checked,
       });
     });
     return out;
@@ -3129,10 +3130,11 @@
     }
   }
 
-  async function startLtxScan(libId) {
-    ltxSetMsg("ltx-scan-msg", "启动扫描…");
+  async function startLtxScan(libId, mode) {
+    const m = mode === "incr" ? "incr" : "full";
+    ltxSetMsg("ltx-scan-msg", m === "incr" ? "启动增量扫描…" : "启动全量扫描…");
     try {
-      const payload = { library_id: libId };
+      const payload = { library_id: libId, mode: m };
       const res = await apiPost("/api/ltx/scan", payload);
       if (!res.ok) {
         ltxSetMsg("ltx-scan-msg", res.error || "启动失败", "bad");
@@ -3145,17 +3147,18 @@
     }
   }
 
-  async function scanAllLtx() {
+  async function scanAllLtx(mode) {
+    const m = mode === "incr" ? "incr" : "full";
     // 先把页面上的策略存下来，避免「改了没保存就扫描」的困惑
     await saveLtxLibs();
-    ltxSetMsg("ltx-scan-msg", "启动扫描…");
+    ltxSetMsg("ltx-scan-msg", m === "incr" ? "启动增量扫描…" : "启动全量扫描…");
     try {
-      const res = await apiPost("/api/ltx/scan_all", {});
+      const res = await apiPost("/api/ltx/scan_all", { mode: m });
       if (!res.ok) {
         ltxSetMsg("ltx-scan-msg", res.error || "启动失败", "bad");
         return;
       }
-      ltxSetMsg("ltx-scan-msg", "扫描中…");
+      ltxSetMsg("ltx-scan-msg", m === "incr" ? "增量扫描中…" : "全量扫描中…");
       startLtxPoll();
     } catch (e) {
       ltxSetMsg("ltx-scan-msg", "启动失败: " + e.message, "bad");
@@ -3474,7 +3477,8 @@
     if ($("ltx-test-btn")) $("ltx-test-btn").addEventListener("click", ltxSelftest);
     if ($("ltx-fetch-libs-btn")) $("ltx-fetch-libs-btn").addEventListener("click", fetchLtxLibs);
     if ($("ltx-save-libs-btn")) $("ltx-save-libs-btn").addEventListener("click", saveLtxLibs);
-    if ($("ltx-scan-all-btn")) $("ltx-scan-all-btn").addEventListener("click", scanAllLtx);
+    if ($("ltx-scan-full-btn")) $("ltx-scan-full-btn").addEventListener("click", () => scanAllLtx("full"));
+    if ($("ltx-scan-incr-btn")) $("ltx-scan-incr-btn").addEventListener("click", () => scanAllLtx("incr"));
     if ($("ltx-refresh-btn")) $("ltx-refresh-btn").addEventListener("click", () => refreshLtxItems(1));
     if ($("ltx-filter")) {
       $("ltx-filter").addEventListener("change", () => {

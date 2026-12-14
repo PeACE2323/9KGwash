@@ -23,6 +23,7 @@ from app.services import ltx, ltx_store  # noqa: E402
 from app import logging_setup  # noqa: E402
 import app as from_app  # noqa: E402
 from app.factory import create_app  # noqa: E402
+from app.routers import ltx_api  # noqa: E402
 
 _ok = 0
 _fail = 0
@@ -115,8 +116,8 @@ def lib(**over):
         "section": "",
         "auto_download": True,
         "max_per_run": 0,
-        "schedule_enabled": False,
-        "schedule_times": [],
+        "cron_full": "",
+        "cron_incr": "",
     }
     raw.update(over)
     return ltx_store.normalize_library(raw)
@@ -611,7 +612,8 @@ def section_h():
     check("H5 avdb Token 输入", 'id="ltx-avdb-token"' in html)
     check("H6 库列表容器", 'id="ltx-lib-list"' in html)
     check("H7 候选容器", 'id="ltx-items-box"' in html)
-    check("H8 扫描按钮", 'id="ltx-scan-all-btn"' in html)
+    check("H8 全量/增量两个扫描按钮", 'id="ltx-scan-full-btn"' in html and 'id="ltx-scan-incr-btn"' in html)
+    check("H8b 旧的合并扫描按钮已移除", 'id="ltx-scan-all-btn"' not in html)
     check("H9 自检按钮", 'id="ltx-test-btn"' in html)
     check("H10 问号说明", "模拟运行" in html and 'class="help-dot"' in html)
 
@@ -760,6 +762,266 @@ def section_j():
     check("J11 按优先级取 tid", item.get("source_tid") == 22, str(item.get("source_tid")))
 
 
+# ---------------------------------------------------------------------------
+# K. cron 定时与全量 / 增量
+# ---------------------------------------------------------------------------
+class _FakeTime:
+    """只替换 localtime / strftime，其余属性透传给真正的 time 模块。"""
+
+    def __init__(self, st):
+        self._st = st
+
+    def localtime(self, *args):
+        if args:
+            return time.localtime(*args)
+        return self._st
+
+    def strftime(self, fmt, t=None):
+        return time.strftime(fmt, t or self._st)
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def section_k():
+    print("[K] cron 定时与全量/增量")
+
+    # ---- 表达式解析 ----
+    spec, err = ltx_store.cron_parse("0 3 * * *")
+    check("K1 解析成功", spec is not None and err == "", err)
+    check("K2 分/时取值", spec["minute"] == {0} and spec["hour"] == {3})
+    check(
+        "K3 日/月/周为任意",
+        spec["dom_any"] and spec["dow_any"] and spec["month"] == set(range(1, 13)),
+    )
+
+    spec, err = ltx_store.cron_parse("*/30 * * * *")
+    check("K4 步长", spec["minute"] == {0, 30}, str(err))
+
+    spec, _ = ltx_store.cron_parse("0 9-17 * * *")
+    check("K5 范围", spec["hour"] == set(range(9, 18)))
+
+    spec, _ = ltx_store.cron_parse("0 1,13 * * *")
+    check("K6 逗号列表", spec["hour"] == {1, 13})
+
+    spec, _ = ltx_store.cron_parse("0 0 1 jan *")
+    check("K7 月份英文缩写", spec["month"] == {1})
+
+    spec, _ = ltx_store.cron_parse("0 4 * * mon")
+    check("K8 星期英文缩写", spec["dow"] == {1})
+
+    spec, _ = ltx_store.cron_parse("0 0 * * 7")
+    check("K9 周日 7 归一为 0", spec["dow"] == {0})
+
+    spec, _ = ltx_store.cron_parse("0 0 3 * * *")
+    check("K10 六段丢秒位", spec["hour"] == {3})
+
+    spec, _ = ltx_store.cron_parse("@daily")
+    check("K11 别名 @daily", spec["minute"] == {0} and spec["hour"] == {0})
+
+    spec, err = ltx_store.cron_parse("60 * * * *")
+    check("K12 越界报错", spec is None and "超出" in err, err)
+
+    spec, err = ltx_store.cron_parse("0 3 * *")
+    check("K13 段数不对", spec is None and "5 段" in err, err)
+
+    check("K14 cron_valid 合法", ltx_store.cron_valid("0 3 * * *") == (True, ""))
+    ok, err = ltx_store.cron_valid("随便写")
+    check("K15 cron_valid 非法", ok is False and err != "")
+
+    # ---- 时刻匹配 ----
+    monday_3 = time.struct_time((2026, 1, 5, 3, 0, 0, 0, 5, -1))  # 2026-01-05 周一
+    check("K16 命中", ltx_store.cron_match("0 3 * * *", monday_3))
+    check("K17 分钟不符不命中", not ltx_store.cron_match("1 3 * * *", monday_3))
+    check("K18 周几命中", ltx_store.cron_match("0 3 * * 1", monday_3))
+    check("K19 周几不符不命中", not ltx_store.cron_match("0 3 * * 2", monday_3))
+    check("K20 非法表达式不命中", not ltx_store.cron_match("bad", monday_3))
+
+    base = time.mktime((2026, 1, 5, 3, 0, 0, 0, 5, -1))
+    nxt = ltx_store.cron_next("0 3 * * *", base)
+    check("K21 下次为次日", time.localtime(nxt)[:5] == (2026, 1, 6, 3, 0), str(time.localtime(nxt)[:5]))
+    check("K22 非法表达式返回 0", ltx_store.cron_next("bad", base) == 0.0)
+    nxt2 = ltx_store.cron_next("*/30 * * * *", base)
+    check("K23 半小时一次", time.localtime(nxt2)[:5] == (2026, 1, 5, 3, 30), str(time.localtime(nxt2)[:5]))
+
+    # ---- 归一化与旧数据迁移 ----
+    lib_new = ltx_store.normalize_library(
+        {"id": "L1", "name": "有码", "cron_full": "0 3 * * *", "cron_incr": "*/30 * * * *"}
+    )
+    check(
+        "K24 cron 字段保留",
+        lib_new["cron_full"] == "0 3 * * *" and lib_new["cron_incr"] == "*/30 * * * *",
+    )
+    check(
+        "K25 旧的定时字段已移除",
+        "schedule_times" not in lib_new and "schedule_enabled" not in lib_new,
+    )
+
+    lib_old = ltx_store.normalize_library(
+        {"id": "L2", "name": "旧配置", "schedule_enabled": True, "schedule_times": ["03:00", "15:30"]}
+    )
+    check("K26 旧时间点迁移成全量 cron", lib_old["cron_full"] == "0 3 * * *", lib_old["cron_full"])
+    check("K27 迁移后增量留空", lib_old["cron_incr"] == "")
+
+    lib_empty = ltx_store.normalize_library({"id": "L3"})
+    check("K28 默认不启用定时", lib_empty["cron_full"] == "" and lib_empty["cron_incr"] == "")
+
+    # ---- 保存时校验 ----
+    reset_store()
+    ok, msg = ltx_store.save_ltx_config(
+        base_cfg(LIBRARIES=[lib(id="L1", name="有码", cron_full="0 3 * *")])
+    )
+    check("K29 非法 cron 拒绝保存", ok is False and "cron 无效" in str(msg), str(msg))
+    check("K30 拒绝时给出写法示例", "0 3 * * *" in str(msg))
+
+    ok, saved = ltx_store.save_ltx_config(
+        base_cfg(LIBRARIES=[lib(id="L1", name="有码", cron_full="0 3 * * *")])
+    )
+    check("K31 合法 cron 保存成功", ok is True and isinstance(saved, dict))
+
+    client = create_app().test_client()
+    res = client.post(
+        "/api/ltx/config",
+        json={"LIBRARIES": [{"id": "L9", "name": "写错", "cron_full": "0 25 * * *"}]},
+    )
+    check("K32 接口返回 400", res.status_code == 400, str(res.status_code))
+    check("K33 接口说明原因", "cron 无效" in (res.get_json() or {}).get("error", ""))
+
+    # ---- 调度触发 ----
+    reset_store()
+    fake_st = time.struct_time((2026, 1, 5, 3, 0, 0, 0, 5, -1))
+    ltx_store._cfg = ltx_store.normalize_ltx_config(
+        base_cfg(
+            LIBRARIES=[
+                lib(id="L1", name="有码", cron_full="0 3 * * *", cron_incr="0 3 * * *"),
+                lib(id="L2", name="停用", enabled=False, cron_full="0 3 * * *"),
+                lib(id="L3", name="别的点", cron_full="0 4 * * *"),
+            ]
+        )
+    )
+    ltx_store._state = None
+
+    fired = []
+
+    def _rec(lib, mode, expr):
+        fired.append((lib["id"], mode, expr))
+
+    real_time = ltx_store.time
+    real_fire = ltx_store._sched_fire
+    ltx_store.time = _FakeTime(fake_st)
+    ltx_store._sched_fire = _rec
+    try:
+        ltx_store._sched_tick()
+        time.sleep(0.1)
+        check(
+            "K34 命中的库按两种模式触发",
+            [f[:2] for f in fired] == [("L1", "full"), ("L1", "incr")],
+            str(fired),
+        )
+        ltx_store._sched_tick()
+        time.sleep(0.1)
+        check("K35 同一分钟只触发一次", len(fired) == 2, str(len(fired)))
+        slots = [k for k in (ltx_store.load_state().get("sched") or {}) if k.startswith("L1|")]
+        check(
+            "K36 触发记录已落盘",
+            len(slots) == 2 and all(k.endswith("2026-01-05T03:00") for k in slots),
+            str(slots),
+        )
+    finally:
+        ltx_store.time = real_time
+        ltx_store._sched_fire = real_fire
+
+    status = ltx_store.scheduler_status()
+    check(
+        "K37 状态给出下次时间",
+        len(status["next"]) >= 1 and status["next"][0]["cron"] == "0 3 * * *",
+        str(status["next"][:1]),
+    )
+    check("K38 状态标明全量/增量", status["next"][0]["mode_label"] in ("全量", "增量"))
+    check("K39 状态含可读时间", bool(status["next"][0]["time"]))
+
+    reset_store()
+    ltx_store._cfg = ltx_store.normalize_ltx_config(
+        base_cfg(
+            LIBRARIES=[
+                lib(id="L1", name="正常", cron_full="0 3 * * *"),
+                lib(id="L2", name="写错", cron_full="0 99 * * *"),
+            ]
+        )
+    )
+    status = ltx_store.scheduler_status()
+    check(
+        "K40 非法表达式排最前",
+        bool(status["next"]) and status["next"][0]["library_id"] == "L2",
+        str(status["next"][:1]),
+    )
+    check(
+        "K41 非法表达式带错误原因",
+        bool(status["next"]) and status["next"][0]["valid"] is False and status["next"][0]["error"],
+    )
+
+    # ---- 全量 / 增量 ----
+    check(
+        "K42 模式归一（增量）",
+        ltx_api._norm_mode("增量") == "incr" and ltx_api._norm_mode("INCR") == "incr",
+    )
+    check(
+        "K43 模式默认全量",
+        ltx_api._norm_mode("") == "full" and ltx_api._norm_mode(None) == "full",
+    )
+
+    reset_store()
+    ltx_store._cfg = ltx_store.normalize_ltx_config(base_cfg(LIBRARIES=[lib(id="L1", name="有码")]))
+    ltx_store._state = None
+    # 前面的段落已经往状态文件里写过条目，这里必须先清空再验增量
+    ltx_store.clear_state()
+    FAKE.reset()
+    FAKE.add(
+        "GET",
+        "/Library/MediaFolders",
+        lambda u, kw: Resp(200, {"Items": [{"Id": "L1", "Name": "有码"}]}),
+    )
+    FAKE.add(
+        "GET",
+        "/Items",
+        lambda u, kw: Resp(
+            200,
+            {
+                "Items": [
+                    {"Id": "a", "Name": "ABP-001", "Path": "/m/ABP-001.mp4"},
+                    {"Id": "b", "Name": "ABP-002", "Path": "/m/ABP-002.mp4"},
+                ]
+            },
+        ),
+    )
+    FAKE.add("POST", "/api/v1/articles/search", lambda u, kw: Resp(200, {"data": []}))
+    ltx_store.upsert_item("ABP-001", fanhao="ABP-001", is_ltx=True)
+
+    res = ltx.run_library_task("L1", trigger="manual", dry_run=True, mode="incr")
+    check("K44 增量跳过已记录", res.get("mode") == "incr" and res.get("skipped") == 1, str(res.get("skipped")))
+    check("K45 增量只处理新条目", res.get("scanned") == 1, str(res.get("scanned")))
+
+    res = ltx.run_library_task("L1", trigger="manual", dry_run=True, mode="full")
+    check("K46 全量重扫整库", res.get("mode") == "full" and res.get("scanned") == 2, str(res.get("scanned")))
+
+    # ---- 前端与启动横幅 ----
+    html = open(os.path.join(BASE, "app", "templates", "index.html"), encoding="utf-8").read()
+    js = open(os.path.join(BASE, "app", "static", "js", "app.js"), encoding="utf-8").read()
+    css = open(os.path.join(BASE, "app", "static", "css", "app.css"), encoding="utf-8").read()
+    fac = open(os.path.join(BASE, "app", "factory.py"), encoding="utf-8").read()
+
+    check(
+        "K47 两个扫描按钮",
+        'id="ltx-scan-full-btn"' in html and 'id="ltx-scan-incr-btn"' in html,
+    )
+    check("K48 cron 输入框", 'class="l-cron-full"' in js and 'class="l-cron-incr"' in js)
+    check("K49 cron 写法提示", "ltx-cron-hint" in js and "cron 5 段" in js)
+    check("K50 提示样式", ".ltx-cron-hint" in css)
+    check("K51 按钮绑定模式", 'scanAllLtx("full")' in js and 'scanAllLtx("incr")' in js)
+    check("K52 收集 cron 字段", "cron_full:" in js and "cron_incr:" in js)
+    check("K53 横幅按规则组统计", "规则组=" in fac and "dcfg.get('RULES', [])" not in fac)
+    check("K54 横幅统计子规则", "child_total" in fac)
+
 def main():
     try:
         section_a()
@@ -772,6 +1034,7 @@ def main():
         section_h()
         section_i()
         section_j()
+        section_k()
     finally:
         ltx.requests = _REAL_REQUESTS
         shutil.rmtree(TMP, ignore_errors=True)
