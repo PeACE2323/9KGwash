@@ -232,6 +232,12 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: python -m tests.test_ltx
 
+      - name: 运行扫描进度条测试
+        working-directory: backend
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python -m tests.test_progress
+
   # ---------- 构建并推送 GHCR ----------
   build:
     needs: test

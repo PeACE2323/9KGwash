@@ -14,7 +14,7 @@ import os
 
 from .. import config
 from ..logging_setup import categorized
-from ..services import fs, history
+from ..services import fs, history, progress
 from ..services.fanhao import (
     LOCAL_MEDIA_EXTS,
     MOVIE_AUX_DIRS,
@@ -130,28 +130,40 @@ def scan_duplicates(paths: list[str] | None = None) -> dict:
         logger.warning(
             "🔍 [全库查重] 未发现有效的扫描目录！请检查「影片查重」页设置的扫描路径。"
         )
+        progress.finish("dedup", ok=False, message="未发现有效的扫描目录")
         return {"success": True, "duplicates": [], "scan_paths": []}
 
     logger.info("🔍 [全库查重] 本次扫描目录: " + ", ".join(scan_paths))
+    progress.begin("dedup", 0, phase="预检目录")
 
-    def count_target_folders(base_path):
+    def count_target_folders(base_path, base_count=0):
         count = 0
         for root, dirs, _files in os.walk(base_path):
             if os.path.basename(root).lower() in _aux_dirs():
                 continue
             dirs[:] = [d for d in dirs if d.lower() not in _aux_dirs()]
             count += 1
+            # 预检阶段还不知道总数，只报「已发现多少个目录」
+            if count % 200 == 0:
+                progress.update(
+                    "dedup",
+                    current=base_count + count,
+                    phase="预检目录",
+                    detail=f"已发现 {base_count + count} 个目录",
+                )
         return count
 
     total_folders = 0
     for p in scan_paths:
-        total_folders += count_target_folders(p)
+        total_folders += count_target_folders(p, total_folders)
 
     if total_folders == 0:
         logger.info("🔍 [全库查重] 本地目录为空，未发现任何可检查节点。")
+        progress.finish("dedup", ok=True, message="扫描目录下没有任何节点")
         return {"success": True, "duplicates": [], "scan_paths": scan_paths}
 
     logger.info(f"🔍 [全库查重] 本地预检完毕！共锁定 {total_folders} 个目录节点，正式开始查重与聚类...")
+    progress.update("dedup", total=total_folders, current=0, phase="扫描本地目录", detail="")
     scanned_count = 0
     total_files_indexed = 0
     fanhao_groups: dict[str, list] = {}
@@ -169,6 +181,11 @@ def scan_duplicates(paths: list[str] | None = None) -> dict:
                     logger.info(
                         f"🔍 [全库查重] 本地扫描进度: {percent}% ({scanned_count}/{total_folders}) | "
                         f"累计索引 {total_files_indexed} 部媒体，归类 {len(fanhao_groups)} 个番号组"
+                    )
+                    progress.update(
+                        "dedup",
+                        current=scanned_count,
+                        detail=f"累计索引 {total_files_indexed} 部媒体，归类 {len(fanhao_groups)} 个番号组",
                     )
 
                 for f in files:
@@ -206,6 +223,13 @@ def scan_duplicates(paths: list[str] | None = None) -> dict:
                             )
 
         logger.info(f"🔍 [全库查重] 目录遍历完成，正比对 {len(fanhao_groups)} 组番号的多版本画质阵列...")
+        progress.update(
+            "dedup",
+            current=scanned_count,
+            total=total_folders,
+            phase="比对重复番号",
+            detail=f"共 {len(fanhao_groups)} 个番号组待比对",
+        )
         duplicates_result = []
         for canonical, files in fanhao_groups.items():
             version_groups: dict[str, list] = {}
@@ -233,9 +257,17 @@ def scan_duplicates(paths: list[str] | None = None) -> dict:
         logger.info(
             f"🔍 [全库查重] 查重比对圆满完成！共检索 {total_files_indexed} 部本地媒体，锁定 {len(duplicates_result)} 组重复影片。"
         )
+        progress.finish(
+            "dedup",
+            ok=True,
+            message=f"检索 {total_files_indexed} 部媒体，锁定 {len(duplicates_result)} 组重复影片",
+            current=scanned_count,
+            total=total_folders,
+        )
         return {"success": True, "duplicates": duplicates_result, "scan_paths": scan_paths}
     except Exception as e:  # noqa: BLE001
         logger.error(f"🔍 [全库查重] 扫描异常中断: {e}")
+        progress.finish("dedup", ok=False, message=str(e))
         return {"success": False, "error": str(e)}
 
 
@@ -367,7 +399,7 @@ def scan_empty_folders(paths: list[str] | None = None) -> dict:
                 return True
         return False
 
-    def count_target_folders(base_path):
+    def count_target_folders(base_path, base_count=0):
         count = 0
         for root, dirs, files in os.walk(base_path):
             if os.path.basename(root).lower() in aux:
@@ -376,6 +408,13 @@ def scan_empty_folders(paths: list[str] | None = None) -> dict:
             if dir_has_content(root, files):
                 dirs.clear()
             count += 1
+            if count % 200 == 0:
+                progress.update(
+                    "hound",
+                    current=base_count + count,
+                    phase="预检目录",
+                    detail=f"已发现 {base_count + count} 个目录",
+                )
         return count
 
     try:
@@ -384,16 +423,18 @@ def scan_empty_folders(paths: list[str] | None = None) -> dict:
         else:
             candidates = [p for p in paths if p]
 
+        progress.begin("hound", 0, phase="预检目录")
         meta_paths = []
         for meta_path in candidates:
             if meta_path and os.path.isdir(meta_path) and meta_path not in meta_paths:
                 meta_paths.append(meta_path)
-                total_folders += count_target_folders(meta_path)
+                total_folders += count_target_folders(meta_path, total_folders)
 
         if not meta_paths:
             logger.warning(
                 "🧽 [空间猎犬] 未发现有效的扫描目录！请检查「空间猎犬」页设置的扫描路径。"
             )
+            progress.finish("hound", ok=False, message="未发现有效的扫描目录")
             return {
                 "success": True,
                 "empty_mount": [],
@@ -409,6 +450,7 @@ def scan_empty_folders(paths: list[str] | None = None) -> dict:
 
         if total_folders == 0:
             logger.info("🧽 [空间猎犬] 预检完毕，扫描目录下没有任何节点。")
+            progress.finish("hound", ok=True, message="扫描目录下没有任何节点")
             return {
                 "success": True,
                 "empty_mount": [],
@@ -420,6 +462,7 @@ def scan_empty_folders(paths: list[str] | None = None) -> dict:
             }
 
         logger.info(f"🧽 [空间猎犬] 预检完成！共计 {total_folders} 个本地目录节点，正式开始查杀排雷...")
+        progress.update("hound", total=total_folders, current=0, phase="扫描本地目录", detail="")
         scanned_count = 0
         empty_dirs: list[str] = []
 
@@ -440,6 +483,11 @@ def scan_empty_folders(paths: list[str] | None = None) -> dict:
                     logger.info(
                         f"🧽 [空间猎犬] 本地扫描进度: {percent}% ({scanned_count}/{total_folders}) | "
                         f"累计揪出 {len(empty_dirs)} 个空壳"
+                    )
+                    progress.update(
+                        "hound",
+                        current=scanned_count,
+                        detail=f"累计揪出 {len(empty_dirs)} 个空壳目录",
                     )
 
                 if not dirs and root != meta_path and not has_content:
@@ -481,10 +529,26 @@ def scan_empty_folders(paths: list[str] | None = None) -> dict:
 
         items: list[dict] = []
         if empty_dirs:
+            # 前半段是本地目录遍历，后半段是网盘侧并发检查：进度条按空壳数重算
+            progress.update(
+                "hound",
+                total=len(empty_dirs),
+                current=0,
+                phase="检查网盘侧",
+                detail=f"{len(empty_dirs)} 个空壳目录待确认",
+            )
             workers = min(8, max(1, len(empty_dirs)))
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                for item in pool.map(check_one, empty_dirs):
+                for idx, item in enumerate(pool.map(check_one, empty_dirs), 1):
                     items.append(item)
+                    if idx % 5 == 0 or idx == len(empty_dirs):
+                        progress.update(
+                            "hound",
+                            current=idx,
+                            detail=f"已确认 {idx}/{len(empty_dirs)} 个空壳目录",
+                        )
+        else:
+            progress.update("hound", current=scanned_count, detail="没有发现空壳目录")
 
         mapped = [i for i in items if i["mapped"]]
         unmapped = [i for i in items if not i["mapped"]]
@@ -510,6 +574,13 @@ def scan_empty_folders(paths: list[str] | None = None) -> dict:
         logger.info(
             f"🧽 [空间猎犬] 扫描圆满结束！最终锁定 {len(items)} 个空壳目录。"
         )
+        progress.finish(
+            "hound",
+            ok=True,
+            message=f"锁定 {len(items)} 个空壳目录（本地 {len(both_empty)} 个网盘也为空）",
+            current=len(empty_dirs) if empty_dirs else scanned_count,
+            total=len(empty_dirs) if empty_dirs else total_folders,
+        )
         return {
             "success": True,
             # 兼容旧字段：只返回可安全处理的本地路径
@@ -530,6 +601,7 @@ def scan_empty_folders(paths: list[str] | None = None) -> dict:
         }
     except Exception as e:  # noqa: BLE001
         logger.error(f"🧽 [空间猎犬] 扫描过程遭遇异常: {e}")
+        progress.finish("hound", ok=False, message=str(e))
         return {"success": False, "error": str(e)}
 
 

@@ -8,7 +8,7 @@ import time
 from flask import Blueprint, jsonify, request
 
 from ..logging_setup import categorized
-from ..services import ltx, ltx_store
+from ..services import ltx, ltx_store, progress
 
 bp = Blueprint("ltx_api", __name__, url_prefix="/api/ltx")
 
@@ -31,6 +31,14 @@ def _job_worker(lib_id: str, trigger: str, dry_run: bool | None, mode: str = "fu
     except Exception as e:  # noqa: BLE001
         logger.error(f"🧩 [LTX] 扫描任务异常: {e}")
         res = {"ok": False, "error": str(e), "library_id": lib_id}
+        progress.finish("ltx", ok=False, message=str(e))
+    # 兜底：任何分支漏了 finish 都不至于让进度条永远卡在 running
+    if progress.is_running("ltx"):
+        progress.finish(
+            "ltx",
+            ok=bool(res.get("ok")),
+            message=(res.get("error") or "") if res.get("ok") is False else "",
+        )
     with _job_lock:
         _job.update({"running": False, "result": res, "finished_at": time.time()})
 

@@ -194,7 +194,10 @@
       setTimeout(() => scrollLogToBottom(false), 60);
     }
     if (name === "deliver") loadDeliverConfig();
-    if (name === "ltx") loadLtx();
+    if (name === "ltx") {
+      loadLtx();
+      syncProgress("ltx");
+    }
     if (name === "washcfg") {
       // 洗版权重页：只需要权重档位
       loadWeights();
@@ -204,7 +207,11 @@
       loadStatus();
       loadBackupStatus();
     }
-    if (name === "hound" || name === "dedup") loadScanPaths(name);
+    if (name === "hound" || name === "dedup") {
+      loadScanPaths(name);
+      // 扫描可能是别的标签页 / 定时任务起的，进页面先同步一次进度
+      syncProgress(name);
+    }
     if (name === "hound") {
       initHoundExts();
       ensureHoundExts();
@@ -2281,6 +2288,7 @@
     btn.textContent = "⏳ 扫描中...";
     btn.disabled = true;
     try {
+      beginProgressWatch("hound");
       const data = await api("/api/scan_empty_folders");
       if (!data.success) {
         toast("扫描失败: " + (data.error || "未知错误"));
@@ -2447,6 +2455,7 @@
     btn.textContent = "⏳ 扫描中...";
     btn.disabled = true;
     try {
+      beginProgressWatch("dedup");
       const data = await api("/api/scan_duplicates");
       if (!data.success) {
         toast("查重失败: " + (data.error || "未知错误"));
@@ -3141,6 +3150,7 @@
         return;
       }
       ltxSetMsg("ltx-scan-msg", "扫描中…");
+      beginProgressWatch("ltx");
       startLtxPoll();
     } catch (e) {
       ltxSetMsg("ltx-scan-msg", "启动失败: " + e.message, "bad");
@@ -3159,6 +3169,7 @@
         return;
       }
       ltxSetMsg("ltx-scan-msg", m === "incr" ? "增量扫描中…" : "全量扫描中…");
+      beginProgressWatch("ltx");
       startLtxPoll();
     } catch (e) {
       ltxSetMsg("ltx-scan-msg", "启动失败: " + e.message, "bad");
@@ -3497,6 +3508,115 @@
       });
     }
     if ($("ltx-batch-btn")) $("ltx-batch-btn").addEventListener("click", startLtxBatch);
+  }
+
+  /* --------------------------- 扫描进度条 --------------------------- */
+  // 空间猎犬 / 影片查重 / LTX 洗版共用一套进度条。
+  // 后端把「一共多少个 / 已扫多少个 / 百分比」登记在 /api/progress，
+  // 这里只负责扫描期间轮询并画出来；扫描结束后保留最后一帧显示结果。
+  const PROGRESS_UNITS = { hound: "个目录", dedup: "个目录", ltx: "个条目" };
+  const progressWatch = new Set();
+  let progressTimer = null;
+
+  function progressNodes(kind) {
+    const root = document.querySelector(`.progress[data-progress="${kind}"]`);
+    if (!root) return null;
+    return {
+      root,
+      phase: root.querySelector(".progress-phase"),
+      pct: root.querySelector(".progress-pct"),
+      fill: root.querySelector(".progress-fill"),
+      num: root.querySelector(".progress-num"),
+      detail: root.querySelector(".progress-detail"),
+    };
+  }
+
+  function paintProgress(kind, snap) {
+    const el = progressNodes(kind);
+    if (!el) return;
+    // 从没跑过：连进度条都不显示
+    if (!snap || (!snap.running && !snap.started_at)) {
+      el.root.hidden = true;
+      return;
+    }
+
+    const total = snap.total || 0;
+    const current = snap.current || 0;
+    const unit = snap.unit || PROGRESS_UNITS[kind] || "";
+    // 未跑完时最多显示 99%，避免「100% 但还在转」的困惑
+    const percent = snap.running
+      ? Math.max(0, Math.min(99, snap.percent || 0))
+      : snap.ok === false
+        ? Math.max(0, Math.min(100, snap.percent || 0))
+        : 100;
+
+    el.root.hidden = false;
+    el.root.classList.toggle("is-done", !snap.running && snap.ok !== false);
+    el.root.classList.toggle("is-error", !snap.running && snap.ok === false);
+
+    el.phase.textContent = snap.running
+      ? snap.phase || "扫描中"
+      : snap.ok === false
+        ? "扫描失败"
+        : "扫描完成";
+    el.pct.textContent = percent + "%";
+    el.fill.style.width = percent + "%";
+    el.num.textContent = total
+      ? `已扫描 ${current} / 共 ${total} ${unit}`
+      : current
+        ? `已扫描 ${current} ${unit}`
+        : "";
+    el.detail.textContent = snap.running
+      ? snap.detail || ""
+      : snap.message || snap.detail || "";
+    el.root.title = snap.running ? "" : snap.message || "";
+  }
+
+  async function progressTick() {
+    progressTimer = null;
+    if (!progressWatch.size) return;
+    try {
+      const res = await api("/api/progress");
+      const items = (res && res.items) || {};
+      for (const kind of Array.from(progressWatch)) {
+        const snap = items[kind];
+        paintProgress(kind, snap);
+        // 这一类已经跑完：保留最后一帧，不再轮询
+        if (!snap || !snap.running) progressWatch.delete(kind);
+      }
+    } catch (e) {
+      // 进度条拿不到不影响扫描本身，跳过这一拍
+    }
+    if (progressWatch.size) {
+      progressTimer = setTimeout(progressTick, 800);
+    }
+  }
+
+  function beginProgressWatch(kind) {
+    progressWatch.add(kind);
+    const el = progressNodes(kind);
+    if (el) {
+      el.root.hidden = false;
+      el.root.classList.remove("is-done", "is-error");
+      el.phase.textContent = "准备中…";
+      el.pct.textContent = "0%";
+      el.fill.style.width = "0%";
+      el.num.textContent = "";
+      el.detail.textContent = "";
+    }
+    if (!progressTimer) progressTimer = setTimeout(progressTick, 250);
+  }
+
+  // 进入页面时同步一次：扫描可能是别的标签页或定时任务起的
+  async function syncProgress(kind) {
+    try {
+      const res = await api(`/api/progress?kind=${encodeURIComponent(kind)}`);
+      const snap = res && res.item;
+      paintProgress(kind, snap);
+      if (snap && snap.running) beginProgressWatch(kind);
+    } catch (e) {
+      /* 静默：进度是锦上添花，失败不影响页面 */
+    }
   }
 
   /* ----------------------------- 启动 ----------------------------- */

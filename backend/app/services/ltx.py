@@ -22,7 +22,7 @@ import time
 import requests
 
 from ..logging_setup import categorized
-from . import fanhao, ltx_store, naming
+from . import fanhao, ltx_store, naming, progress
 
 logger = categorized("ltx")
 
@@ -637,16 +637,25 @@ def run_library_task(
         f"🧩 [LTX] [{tag}·{mode_label}] 开始扫描媒体库「{lib_name}」"
         f"{'（模拟运行）' if dry_run else ''}..."
     )
+    progress.begin("ltx", 0, phase=f"读取媒体库「{lib_name}」")
 
     items, err = emby_items(cfg, lib_id)
     if err:
         logger.error(f"🧩 [LTX] [{tag}] 媒体库「{lib_name}」读取失败: {err}")
+        progress.finish("ltx", ok=False, message=f"读取媒体库失败：{err}")
         ltx_store.set_scan_result(lib_id, ok=False, error=err, trigger=trigger, scanned=0, candidates=0, submitted=0)
         ltx_store.save_state()
         return {"ok": False, "error": err, "library_id": lib_id, "library_name": lib_name}
 
     # 增量：只处理状态里还没出现过的番号，已记录的一律跳过
     total_items = len(items)
+    progress.update(
+        "ltx",
+        total=total_items,
+        current=0,
+        phase="判定是否已是 LTX",
+        detail=f"媒体库「{lib_name}」共 {total_items} 个条目",
+    )
     skipped_known = 0
     if mode == "incr":
         known = {str(k).upper() for k in (ltx_store.all_items() or {})}
@@ -682,6 +691,13 @@ def run_library_task(
                 details=[],
             )
             ltx_store.save_state()
+            progress.finish(
+                "ltx",
+                ok=True,
+                message=f"没有新增条目（全库 {total_items} 个，跳过已记录 {skipped_known} 个）",
+                current=total_items,
+                total=total_items,
+            )
             return {
                 "ok": True,
                 "library_id": lib_id,
@@ -722,7 +738,7 @@ def run_library_task(
         logger.warning(f"🧩 [LTX] avdb 未就绪（{tok_err}），本次只用路径/标签判定。")
 
     judged: list[dict] = []
-    for it in items:
+    for idx, it in enumerate(items, 1):
         info = judge_item(cfg, lib, it, status_map)
         judged.append(info)
         if info["key"]:
@@ -737,6 +753,13 @@ def run_library_task(
                 is_ltx=info["is_ltx"],
                 judge_hits=info["hits"],
                 tags=info["tags"][:12],
+            )
+        if idx % 25 == 0 or idx == len(items):
+            already_n = sum(1 for j in judged if j["is_ltx"])
+            progress.update(
+                "ltx",
+                current=idx,
+                detail=f"已判定 {idx}/{len(items)} 个条目 · 已是 LTX {already_n} 个",
             )
 
     already = [j for j in judged if j["is_ltx"]]
@@ -768,6 +791,7 @@ def run_library_task(
                 submitted=0,
             )
             ltx_store.save_state()
+            progress.finish("ltx", ok=False, message=f"avdb 不可用：{tok_err}")
             return {
                 "ok": False,
                 "error": tok_err,
@@ -777,8 +801,24 @@ def run_library_task(
                 "candidates": len(candidates),
             }
 
-    for cand in candidates:
+    progress.update(
+        "ltx",
+        total=len(candidates),
+        current=0,
+        phase="查 avdb 资源",
+        detail=f"{len(candidates)} 个待补番号要去 avdb 找 LTX 资源",
+    )
+
+    for idx, cand in enumerate(candidates, 1):
         key = cand["key"]
+        progress.update(
+            "ltx",
+            current=idx - 1,
+            detail=(
+                f"正在查「{key}」（{idx}/{len(candidates)}）"
+                f" · 已找到 {found} · 已提交 {submitted}"
+            ),
+        )
         rows, err = avdb_search(cfg, search_token, key, lib)
         time.sleep(AVDB_GAP)
         if err:
@@ -839,6 +879,7 @@ def run_library_task(
             details.append({"fanhao": key, "title": cand["title"], "state": "提交失败", "note": note})
 
     elapsed = round(time.time() - started, 1)
+    progress.update("ltx", current=len(candidates), detail=f"已查完 {len(candidates)} 个番号")
     logger.info(
         f"🧩 [LTX] [{tag}·{mode_label}] 媒体库「{lib_name}」扫描结束："
         f"处理 {len(items)} 个条目，找到资源 {found} 个，提交下载 {submitted} 个，用时 {elapsed}s。"
@@ -861,6 +902,16 @@ def run_library_task(
         details=details[:200],
     )
     ltx_store.save_state()
+    progress.finish(
+        "ltx",
+        ok=True,
+        message=(
+            f"「{lib_name}」处理 {len(items)} 个条目：已是 LTX {len(already)} 个，"
+            f"待补 {len(candidates)} 个，找到资源 {found} 个，提交 {submitted} 个"
+        ),
+        current=len(candidates),
+        total=len(candidates),
+    )
     return {
         "ok": True,
         "library_id": lib_id,

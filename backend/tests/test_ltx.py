@@ -618,7 +618,7 @@ def section_h():
     check("H10 问号说明", "模拟运行" in html and 'class="help-dot"' in html)
 
     check("H11 VIEW_META", 'ltx: { title: "LTX 洗版"' in js)
-    check("H12 路由分支", 'if (name === "ltx") loadLtx();' in js)
+    check("H12 路由分支", 'if (name === "ltx") {' in js and 'syncProgress("ltx");' in js)
     check("H13 加载函数", "async function loadLtx()" in js)
     check("H14 渲染库", "function renderLtxLibs()" in js)
     check("H15 渲染候选", "function renderLtxItems(" in js)

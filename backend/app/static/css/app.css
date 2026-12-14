@@ -2943,3 +2943,90 @@ html[data-theme="light"] .subnav-item:hover {
   color: var(--text-dim);
   word-break: break-all;
 }
+
+/* ==========================================================================
+   扫描进度条（空间猎犬 / 影片查重 / LTX 洗版共用）
+   结构：.progress > .progress-head(phase + pct) + .progress-track > .progress-fill
+                 + .progress-foot(num + detail)
+   ========================================================================== */
+.progress {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px 11px;
+  margin: 10px 0 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: rgba(148, 163, 184, 0.07);
+}
+.progress[hidden] {
+  display: none;
+}
+
+.progress-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12.5px;
+}
+.progress-phase {
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.progress-pct {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.progress-track {
+  position: relative;
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(148, 163, 184, 0.2);
+}
+.progress-fill {
+  height: 100%;
+  width: 0;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--pink), #a855f7);
+  transition: width 0.35s ease;
+}
+
+/* 跑完变绿、出错变红，颜色本身也能说明状态 */
+.progress.is-done .progress-fill {
+  background: linear-gradient(90deg, #10b981, var(--green));
+}
+.progress.is-error .progress-fill {
+  background: linear-gradient(90deg, #ef4444, #f97316);
+}
+.progress.is-error .progress-pct {
+  color: var(--red-text);
+}
+
+.progress-foot {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
+.progress-num {
+  flex: 0 0 auto;
+  font-variant-numeric: tabular-nums;
+}
+.progress-detail {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

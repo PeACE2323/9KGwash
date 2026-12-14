@@ -14,6 +14,7 @@
     GET  /api/status                控制台状态（版本/模式/路径/计数）
     GET  /api/fanhao?text=          主番号提取（前端一键复制）
     GET  /api/history               洗板档案
+    GET  /api/progress              三类扫描的实时进度（进度条数据源）
     GET  /healthz                   容器健康检查
 """
 
@@ -25,7 +26,7 @@ from flask import Blueprint, jsonify, render_template, request
 
 from .. import __version__, cache_key, config, version_full
 from ..logging_setup import logger
-from ..services import history, library, meta_backup, webhooks
+from ..services import history, library, meta_backup, progress, webhooks
 from ..services.fanhao import main_fanhao
 
 bp = Blueprint("main", __name__)
@@ -765,6 +766,39 @@ def api_delete_empty():
 # ---------------------------------------------------------------------------
 # 新增辅助接口
 # ---------------------------------------------------------------------------
+@bp.route("/api/progress")
+def api_progress():
+    """三类耗时扫描的实时进度（空间猎犬 / 影片查重 / LTX 洗版）。
+
+    - 不传 ``kind``：返回三类的快照 + 是否有任意一类在跑
+    - ``?kind=hound|dedup|ltx``：只返回这一类
+
+    数据只存在进程内存里，从未跑过时返回空态（``running=False, total=0``）。
+    """
+    kind = (request.args.get("kind") or "").strip().lower()
+    if kind:
+        if kind not in progress.KINDS:
+            return (
+                jsonify({"ok": False, "error": f"未知的进度类型: {kind}"}),
+                400,
+            )
+        return jsonify(
+            {
+                "ok": True,
+                "item": progress.snapshot(kind),
+                "running": progress.is_running(kind),
+            }
+        )
+    return jsonify(
+        {
+            "ok": True,
+            "items": progress.all_snapshots(),
+            "kinds": list(progress.KINDS),
+            "running": progress.any_running(),
+        }
+    )
+
+
 @bp.route("/api/status")
 def api_status():
     cfg = config.current_config()
