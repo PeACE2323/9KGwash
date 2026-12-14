@@ -96,22 +96,22 @@
         <!-- ---------- 视图：运行概览 ---------- -->
         <section class="view active" id="view-overview">
           <div class="stat-grid">
-            <div class="card stat">
+            <div class="card stat stat-accent-mode">
               <div class="stat-label">运行模式</div>
               <div class="stat-value" id="stat-mode">-</div>
               <div class="stat-hint" id="stat-mode-hint">网页可随时热切换</div>
             </div>
-            <div class="card stat">
+            <div class="card stat stat-accent-watched">
               <div class="stat-label">监听目录</div>
               <div class="stat-value" id="stat-watched">-</div>
               <div class="stat-hint">WATCHED_DIRS</div>
             </div>
-            <div class="card stat">
+            <div class="card stat stat-accent-mount">
               <div class="stat-label">网盘挂载</div>
               <div class="stat-value" id="stat-mount">-</div>
               <div class="stat-hint" id="stat-mount-path">-</div>
             </div>
-            <div class="card stat">
+            <div class="card stat stat-accent-meta">
               <div class="stat-label">元数据目录</div>
               <div class="stat-value" id="stat-meta">-</div>
               <div class="stat-hint" id="stat-meta-path">-</div>
@@ -127,11 +127,56 @@
 
           <div class="card">
             <div class="card-head"><h2>⚡ 快捷操作</h2></div>
-            <div class="action-row">
-              <button class="btn btn-ghost" data-goto="hound">🧽 去扫描空壳目录</button>
-              <button class="btn btn-ghost" data-goto="dedup">🔍 去做影片查重</button>
-              <button class="btn btn-ghost" data-goto="config">⚙️ 去修改配置</button>
-              <button class="btn btn-ghost" data-goto="logs">📡 查看实时日志</button>
+            <div class="quick-grid">
+              <button type="button" class="quick-tile" data-goto="hound">
+                <span class="quick-icon">🧽</span>
+                <span class="quick-text">
+                  <span class="quick-title">空间猎犬</span>
+                  <span class="quick-sub">扫描清理本地空壳目录</span>
+                </span>
+              </button>
+              <button type="button" class="quick-tile" data-goto="dedup">
+                <span class="quick-icon">🔍</span>
+                <span class="quick-text">
+                  <span class="quick-title">影片查重</span>
+                  <span class="quick-sub">全库番号比对与一键洗板</span>
+                </span>
+              </button>
+              <button type="button" class="quick-tile" data-goto="deliver">
+                <span class="quick-icon">📦</span>
+                <span class="quick-text">
+                  <span class="quick-title">文件投递</span>
+                  <span class="quick-sub">关键字改名与规则分发</span>
+                </span>
+              </button>
+              <button type="button" class="quick-tile" data-goto="ltx">
+                <span class="quick-icon">🧩</span>
+                <span class="quick-text">
+                  <span class="quick-title">LTX 洗版</span>
+                  <span class="quick-sub">筛选非 LTX 并从 avdb 补源</span>
+                </span>
+              </button>
+              <button type="button" class="quick-tile" data-goto="washcfg">
+                <span class="quick-icon">⚖️</span>
+                <span class="quick-text">
+                  <span class="quick-title">洗版权重</span>
+                  <span class="quick-sub">组合优先级与自定义标签</span>
+                </span>
+              </button>
+              <button type="button" class="quick-tile" data-goto="config">
+                <span class="quick-icon">⚙️</span>
+                <span class="quick-text">
+                  <span class="quick-title">运行配置</span>
+                  <span class="quick-sub">Webhook、路径与元数据备份</span>
+                </span>
+              </button>
+              <button type="button" class="quick-tile" data-goto="logs">
+                <span class="quick-icon">📡</span>
+                <span class="quick-text">
+                  <span class="quick-title">活动日志</span>
+                  <span class="quick-sub">分模块实时输出与检索</span>
+                </span>
+              </button>
             </div>
           </div>
         </section>
@@ -151,24 +196,26 @@
               扫描进度会实时输出到活动日志。
             </p>
 
-            <div class="scan-path-panel">
-              <div class="scan-path-head">
-                <span class="scan-path-title">扫描路径</span>
-                <button type="button" class="btn btn-ghost btn-xs scan-path-add" data-kind="hound">➕ 添加</button>
+            <div class="hound-config-grid">
+              <div class="scan-path-panel">
+                <div class="scan-path-head">
+                  <span class="scan-path-title">扫描路径</span>
+                  <button type="button" class="btn btn-ghost btn-xs scan-path-add" data-kind="hound">➕ 添加</button>
+                </div>
+                <div class="scan-path-list" id="hound-path-list"></div>
+                <small class="field-hint" id="hound-paths-hint"></small>
               </div>
-              <div class="scan-path-list" id="hound-path-list"></div>
-              <small class="field-hint" id="hound-paths-hint"></small>
-            </div>
 
-            <div class="scan-path-panel">
-              <div class="scan-path-head">
-                <span class="scan-path-title">内容后缀（含这些后缀的文件视为「有内容」）</span>
-                <span class="scan-path-head-actions">
-                  <button type="button" class="btn btn-ghost btn-xs" id="hound-exts-reset">恢复默认</button>
-                </span>
+              <div class="scan-path-panel">
+                <div class="scan-path-head">
+                  <span class="scan-path-title">内容后缀（含这些后缀的文件视为「有内容」）</span>
+                  <span class="scan-path-head-actions">
+                    <button type="button" class="btn btn-ghost btn-xs" id="hound-exts-reset">恢复默认</button>
+                  </span>
+                </div>
+                <div class="kw-input" id="hound-exts-list" data-placeholder="输入后缀后回车，如 .strm"></div>
+                <small class="field-hint" id="hound-exts-hint"></small>
               </div>
-              <div class="kw-input" id="hound-exts-list" data-placeholder="输入后缀后回车，如 .strm"></div>
-              <small class="field-hint" id="hound-exts-hint"></small>
             </div>
 
             <div class="progress" data-progress="hound" hidden>
@@ -300,15 +347,17 @@
               </label>
             </div>
 
-            <div class="action-row" style="margin-top:14px">
-              <button class="btn btn-ghost" id="deliver-preview-btn">👁️ 预览（Dry Run）</button>
-              <button class="btn btn-danger" id="deliver-run-btn">🚀 立即执行投递</button>
-              <span class="hint-inline" id="deliver-status-text"></span>
+            <div class="deliver-action-bar">
+              <div class="action-row">
+                <button class="btn btn-ghost" id="deliver-preview-btn">👁️ 预览（Dry Run）</button>
+                <button class="btn btn-danger" id="deliver-run-btn">🚀 立即执行投递</button>
+                <span class="hint-inline" id="deliver-status-text"></span>
+              </div>
+              <p class="view-tip deliver-log-tip">
+                执行结果与每个文件的处理详情见
+                <a href="#logs" class="link-inline" data-goto="logs">📡 活动日志 → 文件投递</a>
+              </p>
             </div>
-            <p class="view-tip" style="margin:10px 0 0">
-              执行结果与每个文件的处理详情见
-              <a href="#logs" class="link-inline" data-goto="logs">📡 活动日志 → 文件投递</a>
-            </p>
           </div>
 
           <!-- 规则分组列表 -->
@@ -355,6 +404,7 @@
               凭据只保存在容器内的 <code>/config/ltx.json</code>，不会回传到浏览器。
             </p>
 
+            <div class="form-subhead">Emby 与 avdb 连接凭据</div>
             <div class="form-grid">
               <label class="field">
                 <span>Emby 地址</span>
@@ -382,6 +432,7 @@
               </label>
             </div>
 
+            <div class="form-subhead">判据与资源站策略</div>
             <div class="form-grid">
               <label class="field">
                 <span>「已是 LTX」关键字（逗号分隔）</span>
@@ -471,9 +522,12 @@
                 <option value="already">已是 LTX</option>
               </select>
               <input type="text" id="ltx-search" class="ltx-search" placeholder="搜索番号 / 片名">
-              <span class="ltx-counts" id="ltx-counts"></span>
+              <span class="ltx-toolbar-spacer"></span>
               <button class="btn btn-ghost btn-sm" id="ltx-batch-btn">⬇️ 批量下载当前筛选</button>
               <span class="status-msg" id="ltx-batch-msg"></span>
+            </div>
+            <div class="ltx-metrics-bar">
+              <span class="ltx-counts" id="ltx-counts"></span>
             </div>
             <div class="ltx-pager" id="ltx-pager" hidden></div>
             <div class="progress" data-progress="ltx" hidden>
@@ -552,41 +606,47 @@
               <h2>⚙️ 运行时动态配置</h2>
               <span id="status-msg" class="status-msg"></span>
             </div>
-            <form id="config-form" class="form" autocomplete="off">
-              <label class="field">
-                <span>DB 目标 Webhook 地址 (POST)</span>
-                <input type="text" id="db_webhook" value="{{ db_webhook }}" placeholder="http://192.168.x.x:port/webhook">
-              </label>
-              <label class="field">
-                <span>STRM 软件唤醒 Webhook (GET)</span>
-                <input type="text" id="strm_webhook" value="{{ strm_webhook }}" placeholder="http://192.168.x.x:port/api/trigger">
-              </label>
-              <label class="field">
-                <span>自动洗板总开关</span>
-                <select id="wash_enabled">
-                  <option value="true" {% if wash_enabled %}selected{% endif %}>✅ 开启 (CD2 推送新文件后自动触发洗板对决)</option>
-                  <option value="false" {% if not wash_enabled %}selected{% endif %}>⏸️ 关闭 (只接收通知并记日志，不洗板、不删任何文件)</option>
-                </select>
-                <small class="field-hint">
-                  关闭后仅停用 <strong>CD2 自动触发</strong>的洗板；「影片查重」页的
-                  <strong>一键洗板清理</strong>仍可手动执行。
-                </small>
-              </label>
-              <label class="field">
-                <span>运行模式 (DRY RUN / 实弹)</span>
-                <select id="dry_run">
-                  <option value="true" {% if dry_run %}selected{% endif %}>🟡 DRY RUN (仅日志模拟，不真删文件)</option>
-                  <option value="false" {% if not dry_run %}selected{% endif %}>🔴 实弹武装 (删除文件与元数据)</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>去除番号前置数字 (双向匹配通吃)</span>
-                <select id="ignore_digits">
-                  <option value="false" {% if not ignore_digits %}selected{% endif %}>❌ 关闭 (精准匹配原名)</option>
-                  <option value="true" {% if ignore_digits %}selected{% endif %}>✅ 开启 (前置数字与标准番号双向互洗，且转发去除前缀)</option>
-                </select>
-              </label>
-              <button type="submit" class="btn btn-primary btn-block">💾 保存修改 (实时生效)</button>
+            <form id="config-form" class="form config-form-wide" autocomplete="off">
+              <div class="form-grid config-grid">
+                <label class="field">
+                  <span>DB 目标 Webhook 地址 (POST)</span>
+                  <input type="text" id="db_webhook" value="{{ db_webhook }}" placeholder="http://192.168.x.x:port/webhook">
+                </label>
+                <label class="field">
+                  <span>STRM 软件唤醒 Webhook (GET)</span>
+                  <input type="text" id="strm_webhook" value="{{ strm_webhook }}" placeholder="http://192.168.x.x:port/api/trigger">
+                </label>
+              </div>
+              <div class="form-grid config-grid config-grid-3">
+                <label class="field">
+                  <span>自动洗板总开关</span>
+                  <select id="wash_enabled">
+                    <option value="true" {% if wash_enabled %}selected{% endif %}>✅ 开启 (CD2 推送新文件后自动触发洗板对决)</option>
+                    <option value="false" {% if not wash_enabled %}selected{% endif %}>⏸️ 关闭 (只接收通知并记日志，不洗板、不删任何文件)</option>
+                  </select>
+                  <small class="field-hint">
+                    关闭后仅停用 <strong>CD2 自动触发</strong>的洗板；「影片查重」页的
+                    <strong>一键洗板清理</strong>仍可手动执行。
+                  </small>
+                </label>
+                <label class="field">
+                  <span>运行模式 (DRY RUN / 实弹)</span>
+                  <select id="dry_run">
+                    <option value="true" {% if dry_run %}selected{% endif %}>🟡 DRY RUN (仅日志模拟，不真删文件)</option>
+                    <option value="false" {% if not dry_run %}selected{% endif %}>🔴 实弹武装 (删除文件与元数据)</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>去除番号前置数字 (双向匹配通吃)</span>
+                  <select id="ignore_digits">
+                    <option value="false" {% if not ignore_digits %}selected{% endif %}>❌ 关闭 (精准匹配原名)</option>
+                    <option value="true" {% if ignore_digits %}selected{% endif %}>✅ 开启 (前置数字与标准番号双向互洗，且转发去除前缀)</option>
+                  </select>
+                </label>
+              </div>
+              <div class="config-submit-row">
+                <button type="submit" class="btn btn-primary">💾 保存修改 (实时生效)</button>
+              </div>
             </form>
           </div>
 
@@ -600,33 +660,32 @@
             </div>
             <p class="view-tip">
               这两个是<strong>容器内的挂载目录</strong>，由 Docker 的 <code>-v</code> 映射决定，不是宿主机路径。
-              <br>
-              <strong>网盘根目录</strong>：真实的视频文件所在（115 网盘挂载），洗板对决在这里进行。<br>
-              <strong>元数据根目录</strong>：nfo / poster / strm 等元数据所在，查重与空目录清理在这里进行。
-              <br>
-              <strong>没有特殊需求不用改</strong>；改完立即生效，无需重启容器。
+              <strong>网盘根目录</strong>存放真实视频（洗板对决在此进行）；<strong>元数据根目录</strong>存放 nfo / poster / strm（查重与空目录清理在此进行）。
+              <strong>没有特殊需求不用改</strong>，改完立即生效。
             </p>
 
             <div class="path-form">
-              <label class="field">
-                <span>网盘根目录</span>
-                <div class="path-input-row">
-                  <input type="text" id="cfg-mount" class="path-input"
-                         placeholder="/media/115open" autocomplete="off">
-                  <button type="button" class="btn btn-ghost btn-sm path-browse" data-target="cfg-mount">浏览</button>
-                </div>
-                <small class="field-hint" id="cfg-mount-hint"></small>
-              </label>
+              <div class="form-grid path-grid">
+                <label class="field">
+                  <span>网盘根目录</span>
+                  <div class="path-input-row">
+                    <input type="text" id="cfg-mount" class="path-input"
+                           placeholder="/media/115open" autocomplete="off">
+                    <button type="button" class="btn btn-ghost btn-sm path-browse" data-target="cfg-mount">浏览</button>
+                  </div>
+                  <small class="field-hint" id="cfg-mount-hint"></small>
+                </label>
 
-              <label class="field">
-                <span>元数据根目录</span>
-                <div class="path-input-row">
-                  <input type="text" id="cfg-meta" class="path-input"
-                         placeholder="/metadata" autocomplete="off">
-                  <button type="button" class="btn btn-ghost btn-sm path-browse" data-target="cfg-meta">浏览</button>
-                </div>
-                <small class="field-hint" id="cfg-meta-hint"></small>
-              </label>
+                <label class="field">
+                  <span>元数据根目录</span>
+                  <div class="path-input-row">
+                    <input type="text" id="cfg-meta" class="path-input"
+                           placeholder="/metadata" autocomplete="off">
+                    <button type="button" class="btn btn-ghost btn-sm path-browse" data-target="cfg-meta">浏览</button>
+                  </div>
+                  <small class="field-hint" id="cfg-meta-hint"></small>
+                </label>
+              </div>
 
               <label class="field">
                 <span>元数据子路径（网盘侧与元数据侧层级不一致时填）</span>
@@ -638,9 +697,9 @@
               </label>
             </div>
 
-            <button class="btn btn-primary btn-block" id="path-save" style="margin-top:12px">
-              💾 保存存储路径
-            </button>
+            <div class="config-submit-row" style="margin-top:14px">
+              <button class="btn btn-primary" id="path-save">💾 保存存储路径</button>
+            </div>
           </div>
 
           <div class="card">
@@ -652,9 +711,7 @@
               </div>
             </div>
             <p class="view-tip">
-              刮削是<strong>先刮后洗</strong>，新版本落盘时会用自己的截图覆盖同目录的 <code>poster.jpg</code>。
-              如果新版本权重更低、随后被洗掉，旧版本的封面就回不来了。<br>
-              这里保存一份<strong>洗板前的元数据快照</strong>，洗板判定旧版本胜出时自动把海报/nfo/字幕还原回去。<br>
+              刮削是<strong>先刮后洗</strong>，低权新版可能先覆盖 <code>poster.jpg</code> 再被洗掉。保存一份元数据快照后，洗板判定旧版胜出时会自动还原海报/nfo/字幕。
               备份范围：<strong>图片 + nfo + json + 字幕</strong>（<strong>不含 .strm</strong>，strm 由 CMS 按网盘实际文件生成）。
             </p>
 
@@ -682,15 +739,26 @@
               <span class="bk-stat" id="bk-last">尚未同步</span>
             </div>
 
+            <div class="bk-flow">
+              <div class="bk-step">
+                <span class="bk-step-num">① 单版本写入</span>
+                <span class="bk-step-desc">无需洗板时，新影片元数据写入备份</span>
+              </div>
+              <div class="bk-step">
+                <span class="bk-step-num">② 新版胜出覆盖</span>
+                <span class="bk-step-desc">新版保留时，用当前元数据更新备份</span>
+              </div>
+              <div class="bk-step">
+                <span class="bk-step-num">③ 新版落败还原</span>
+                <span class="bk-step-desc">新版被删时，自动还原旧版海报/nfo</span>
+              </div>
+              <div class="bk-step">
+                <span class="bk-step-num">④ 真删同步清理</span>
+                <span class="bk-step-desc">Emby 手动删除后联动清理对应快照</span>
+              </div>
+            </div>
             <p class="view-tip bk-tip">
-              洗板结束后会自动维护快照：<br>
-              ① <strong>只有一个版本</strong>（无需洗板）→ 把新影片的元数据写入备份；<br>
-              ② <strong>新版本胜出</strong> → 把当前元数据覆盖到备份；<br>
-              ③ <strong>新版本落败被删</strong> → 用备份把旧版本的海报/nfo 还原回元数据目录。<br>
-              ④ <strong>影片被真正删除</strong>（例如在 Emby 里手动删除）→ 备份里对应的那份也一起删掉，
-              快照不会越积越多。停机期间发生的删除，点「清理孤儿备份」补齐。<br>
-              备份目录可以放在元数据根目录<strong>之外</strong>，也可以放在它<strong>内部</strong>
-              （放在内部时，空间猎犬扫描与「立即同步」都会自动跳过它，不会出现「备份的备份」）。
+              停机期间发生的删除可点「清理孤儿备份」补齐。备份目录可放在元数据根目录之外，也可放在其<strong>内部</strong>（空间猎犬与「立即同步」会自动跳过它）。
             </p>
           </div>
 

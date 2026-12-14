@@ -1,0 +1,226 @@
+"""前端 UI 视觉优化与配置无损迁移测试。
+
+覆盖：
+  A. CSS 缺陷修复：顶栏状态胶囊 .pill/.topbar-right、标签格子背景不再引用未定义 --bg-card
+  B. 新版排版结构：概览快捷磁贴（覆盖 7 个视图）、猎犬双栏配置、投递操作栏、LTX 分区/计数栏、运行配置多栏与备份流
+  C. 弹窗交互优化：Escape 关闭 weight-modal、点击遮罩关闭 modal/browser
+  D. JS 语法检查（node --check）
+  E. 原有配置无损迁移：升级后 config.json / deliver.json / ltx.json 无需重新输入即可直接回填
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, BASE)
+
+TMP = os.path.join(BASE, "tests", "_tmp_ui_polish")
+shutil.rmtree(TMP, ignore_errors=True)
+CFG_DIR = os.path.join(TMP, "cfg")
+os.makedirs(CFG_DIR, exist_ok=True)
+
+os.environ["XIBAN_CONFIG_DIR"] = CFG_DIR
+os.environ["XIBAN_PRINT_BANNER"] = "0"
+os.environ["XIBAN_DISABLE_WATCHER"] = "1"
+os.environ["XIBAN_DISABLE_LTX_SCHEDULER"] = "1"
+
+# 预置老版本用户的完整配置（config.json / deliver.json / ltx.json）
+with open(os.path.join(CFG_DIR, "config.json"), "w", encoding="utf-8") as f:
+    json.dump(
+        {
+            "MOUNT_BASE_PATH": "/clouddrive/115open",
+            "METADATA_BASE_PATH": "/media",
+            "WATCHED_DIRS": ["/9KG/STRM"],
+            "DRY_RUN": False,
+            "WASH_ENABLED": True,
+            "DB_ONLINE_WEBHOOK": "http://192.168.6.2:8096/hook",
+            "STRM_WEBHOOK": "http://192.168.6.2:19527/trigger",
+            "IGNORE_LEADING_DIGITS": True,
+            "HOUND_SCAN_PATHS": ["/media/STRM"],
+            "DEDUP_SCAN_PATHS": ["/media/STRM"],
+        },
+        f,
+        ensure_ascii=False,
+    )
+
+with open(os.path.join(CFG_DIR, "deliver.json"), "w", encoding="utf-8") as f:
+    json.dump(
+        {
+            "ENABLED": True,
+            "SCAN_DIR": "/clouddrive/115open/9KG/重命名",
+            "MIN_SIZE_MB": 150,
+            "WATCH_INTERVAL": 45,
+            "SETTLE_SECONDS": 15,
+            "RECURSIVE": True,
+            "REMOVE_EMPTY_DIRS": True,
+            "OVERWRITE": False,
+            "WESTERN_DATE_COMPLETE": True,
+            "GROUPS": [
+                {
+                    "id": "g-migrated",
+                    "name": "老配置规则组",
+                    "kind": "jav",
+                    "action": "move",
+                    "enabled": True,
+                    "target_dir": "/clouddrive/115open/9KG/交付",
+                    "keep_fanhao_only": True,
+                    "strip_before_fanhao": False,
+                    "children": [
+                        {
+                            "keywords": ["restored"],
+                            "mark": "-U",
+                            "mark_position": "after",
+                            "enabled": True,
+                        }
+                    ],
+                }
+            ],
+        },
+        f,
+        ensure_ascii=False,
+    )
+
+with open(os.path.join(CFG_DIR, "ltx.json"), "w", encoding="utf-8") as f:
+    json.dump(
+        {
+            "EMBY_BASE": "http://192.168.6.2:8096",
+            "EMBY_KEY": "secret-emby-key",
+            "AVDB_BASE": "http://192.168.6.2:8081",
+            "AVDB_USER": "alice",
+            "AVDB_PASS": "secret-pass",
+            "MARK_KEYWORDS": ["ltx", "ltxjav"],
+            "SOURCE_SITES": ["ltx", "ftav"],
+            "SITE_PRIORITY": ["ftav", "ltx"],
+            "MAX_PER_RUN": 25,
+            "DRY_RUN": False,
+            "LIBRARIES": [
+                {
+                    "id": "lib-01",
+                    "name": "日本有码",
+                    "enabled": True,
+                    "judge": "path+avdb",
+                    "sites": ["ltx"],
+                    "section": "LTX破解",
+                    "max_per_run": 10,
+                    "cron_full": "0 3 * * *",
+                    "cron_incr": "*/30 * * * *",
+                    "auto_download": True,
+                }
+            ],
+        },
+        f,
+        ensure_ascii=False,
+    )
+
+from app import BASE_VERSION, config  # noqa: E402
+from app.factory import create_app  # noqa: E402
+
+app = create_app()
+config.init_config()
+client = app.test_client()
+
+HTML = open(os.path.join(BASE, "app", "templates", "index.html"), encoding="utf-8").read()
+CSS = open(os.path.join(BASE, "app", "static", "css", "app.css"), encoding="utf-8").read()
+JS = open(os.path.join(BASE, "app", "static", "js", "app.js"), encoding="utf-8").read()
+
+PASS = FAIL = 0
+
+
+def check(name, cond, extra=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  ✅ {name}")
+    else:
+        FAIL += 1
+        print(f"  ❌ {name} {extra}")
+
+
+# ===========================================================================
+print("\n=== A. CSS 样式修复 ===")
+check("版本号已升至 9.29.0+", BASE_VERSION >= "9.29.0", BASE_VERSION)
+check("定义 .topbar-right 弹性对齐", ".topbar-right {" in CSS and "align-items: center;" in CSS)
+check("定义 .pill 状态胶囊基础样式", ".pill {" in CSS and ".pill::before {" in CSS)
+check("定义 .pill-warn 与 .pill-danger", ".pill-warn {" in CSS and ".pill-danger {" in CSS)
+check("浅色主题适配 .pill-warn/.pill-danger", 'html[data-theme="light"] .pill-warn' in CSS and 'html[data-theme="light"] .pill-danger' in CSS)
+check(".tag-check 不再引用未定义变量 --bg-card", "--bg-card" not in CSS)
+check(".tag-check 使用已定义的 --surface-2", "background: var(--surface-2);" in CSS)
+
+# ===========================================================================
+print("\n=== B. HTML & CSS 新版布局结构 ===")
+for cls in (
+    "quick-grid",
+    "hound-config-grid",
+    "deliver-action-bar",
+    "form-subhead",
+    "ltx-metrics-bar",
+    "config-grid",
+    "bk-flow",
+):
+    check(f"HTML 含 .{cls}", cls in HTML)
+    check(f"CSS 定义 .{cls}", f".{cls}" in CSS)
+
+overview_block = HTML[HTML.find('id="view-overview"') : HTML.find('id="view-hound"')]
+for target in ("hound", "dedup", "deliver", "ltx", "washcfg", "config", "logs"):
+    check(f"概览快捷操作包含 {target}", f'data-goto="{target}"' in overview_block)
+
+# ===========================================================================
+print("\n=== C. 弹窗快捷键与遮罩关闭 ===")
+check("Escape 支持关闭自定义标签弹窗", '!$("weight-modal").hidden' in JS and "closeTagModal()" in JS)
+check("点击 #browser 遮罩可关闭", 'e.target.id === "browser"' in JS)
+check("点击 #modal 遮罩可关闭", 'e.target.id === "modal"' in JS)
+
+# ===========================================================================
+print("\n=== D. JS 语法检查 ===")
+node = shutil.which("node") or r"C:\Users\zhang\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
+if os.path.exists(node) or shutil.which(node):
+    r = subprocess.run([node, "--check", os.path.join(BASE, "app", "static", "js", "app.js")], capture_output=True)
+    check("app.js 语法无错误", r.returncode == 0, r.stderr.decode(errors="ignore")[:200])
+else:
+    check("node 可用（跳过语法检查）", True)
+
+# ===========================================================================
+print("\n=== E. 原有配置无损迁移（零重填验证） ===")
+r_home = client.get("/")
+home_html = r_home.get_data(as_text=True)
+check("首页 200", r_home.status_code == 200)
+check("首页回填 DB_ONLINE_WEBHOOK", "http://192.168.6.2:8096/hook" in home_html)
+check("首页回填 STRM_WEBHOOK", "http://192.168.6.2:19527/trigger" in home_html)
+check("首页回填版本号", BASE_VERSION in home_html)
+
+r_status = client.get("/api/status")
+st = r_status.get_json()
+check("/api/status 200", r_status.status_code == 200 and st.get("success") is True)
+check("保留 MOUNT_BASE_PATH", st.get("mount_base_path") == "/clouddrive/115open", st)
+check("保留 METADATA_BASE_PATH", st.get("metadata_base_path") == "/media", st)
+check("保留 DRY_RUN=False", st.get("dry_run") is False, st)
+check("保留 IGNORE_LEADING_DIGITS=True", st.get("ignore_leading_digits") is True, st)
+check("保留 HOUND_SCAN_PATHS", st.get("hound_scan_paths") == ["/media/STRM"], st)
+
+r_deliv = client.get("/api/deliver/config")
+dv = (r_deliv.get_json() or {}).get("config", {})
+check("/api/deliver/config 200", r_deliv.status_code == 200)
+check("投递 SCAN_DIR 无损保留", dv.get("SCAN_DIR") == "/clouddrive/115open/9KG/重命名", dv)
+check("投递 WESTERN_DATE_COMPLETE 无损保留", dv.get("WESTERN_DATE_COMPLETE") is True, dv)
+check("投递 GROUPS 规则组无损保留", len(dv.get("GROUPS") or []) == 1 and dv["GROUPS"][0]["name"] == "老配置规则组", dv)
+
+r_ltx = client.get("/api/ltx/config")
+lx = (r_ltx.get_json() or {}).get("config", {})
+check("/api/ltx/config 200", r_ltx.status_code == 200)
+check("LTX EMBY_BASE 无损保留", lx.get("EMBY_BASE") == "http://192.168.6.2:8096", lx)
+check("LTX SITE_PRIORITY 无损保留", lx.get("SITE_PRIORITY") == ["ftav", "ltx"], lx)
+check("LTX LIBRARIES 策略无损保留", len(lx.get("LIBRARIES") or []) == 1 and lx["LIBRARIES"][0]["cron_full"] == "0 3 * * *", lx)
+
+r_weight = client.get("/api/weight")
+check("/api/weight 200", r_weight.status_code == 200 and (r_weight.get_json() or {}).get("success") is True)
+
+print("\n" + "=" * 50)
+print(f"结果: {PASS} 通过, {FAIL} 失败")
+print("=" * 50)
+shutil.rmtree(TMP, ignore_errors=True)
+sys.exit(1 if FAIL else 0)

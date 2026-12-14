@@ -238,6 +238,12 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: python -m tests.test_progress
 
+      - name: 运行前端界面优化测试
+        working-directory: backend
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python -m tests.test_ui_polish
+
   # ---------- 构建并推送 GHCR ----------
   build:
     needs: test

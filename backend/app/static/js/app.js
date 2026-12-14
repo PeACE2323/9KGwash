@@ -2735,6 +2735,12 @@
     $("browser-cancel").addEventListener("click", () => {
       $("browser").hidden = true;
     });
+    $("browser").addEventListener("click", (e) => {
+      if (e.target.id === "browser") $("browser").hidden = true;
+    });
+    $("modal").addEventListener("click", (e) => {
+      if (e.target.id === "modal") $("modal-cancel").click();
+    });
     $("browser-ok").addEventListener("click", () => {
       if (browserTargetId) {
         if (browserTargetId.tagName === "TEXTAREA") {
@@ -2841,7 +2847,9 @@
 
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
-        if (!$("browser").hidden) {
+        if (!$("weight-modal").hidden) {
+          closeTagModal();
+        } else if (!$("browser").hidden) {
           $("browser").hidden = true;
         } else if (!$("modal").hidden) {
           $("modal-cancel").click();
