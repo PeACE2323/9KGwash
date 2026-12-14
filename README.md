@@ -7,6 +7,8 @@
 - 兼容：`/webhook`、`/emby_webhook`、`/api/*` 全部沿用原路径与返回结构，**CD2 / Emby / CMS 的既有配置无需改动**
 - 原始单文件版本保留在 [`legacy/`](legacy/) 供对照
 
+> 接手开发请看 [`HANDOVER.md`](HANDOVER.md)：环境搭建、测试约定、发布流程、部署命令与已知坑。
+
 ```
 ghcr.io/peace2323/9kgwash:latest
 ```
