@@ -3298,7 +3298,14 @@
         btn.disabled = false;
         return;
       }
-      toast(`已开始批量补下载，共 ${res.total} 个番号`);
+      const why = [];
+      if (res.skipped_submitted) why.push(`已提交 ${res.skipped_submitted}`);
+      if (res.skipped_ltx) why.push(`已是 LTX ${res.skipped_ltx}`);
+      const skipNote = res.skipped
+        ? `，跳过 ${res.skipped} 个${why.length ? `（${why.join("、")}）` : ""}`
+        : "";
+      toast(`开始批量补下载：${res.total} 个${skipNote}`);
+      ltxBatchMsg(`批量下载中：0/${res.total}`, "busy");
       pollLtxBatch();
     } catch (e) {
       ltxBatchMsg("批量下载失败: " + e.message, "err");
@@ -3325,9 +3332,12 @@
       }
       if (btn) btn.disabled = false;
       if (b.total) {
-        ltxBatchMsg(`批量下载完成：成功 ${b.ok || 0}，失败 ${b.failed || 0}`, b.failed ? "err" : "ok");
-        toast(`批量下载完成：成功 ${b.ok || 0}，失败 ${b.failed || 0}`);
         await refreshLtxItems();
+        const ready = (state.ltxCounts && state.ltxCounts.ready) || 0;
+        const more = ready > 0 ? `，还有 ${ready} 个可补（单批上限 200，可再点一次）` : "";
+        const done = `批量下载完成：成功 ${b.ok || 0}，失败 ${b.failed || 0}${more}`;
+        ltxBatchMsg(done, b.failed ? "err" : "ok");
+        toast(done);
       }
     } catch (e) {
       if ($("ltx-batch-btn")) $("ltx-batch-btn").disabled = false;
@@ -3380,9 +3390,11 @@
     const c = (res && res.counts) || {};
     const cnt = $("ltx-counts");
     if (cnt) {
+      const dry = c.dry_run ? `（模拟 ${c.dry_run}）` : "";
       cnt.innerHTML =
-        `共 <b>${c.total || 0}</b> · 待补 <b>${c.pending || 0}</b> · 找到 <b>${c.found || 0}</b>` +
-        ` · 已提交 <b>${c.submitted || 0}</b> · 已是 LTX <b>${c.already || 0}</b>`;
+        `共 <b>${c.total || 0}</b> · 待补 <b>${c.pending || 0}</b>` +
+        ` · 可补 <b>${c.ready || 0}</b> · 找到 <b>${c.found || 0}</b>` +
+        ` · 已提交 <b>${c.submitted || 0}</b>${dry} · 已是 LTX <b>${c.already || 0}</b>`;
     }
     renderLtxPager(
       (res && res.page) || 1,

@@ -557,7 +557,20 @@ def section_g():
     b_already = c.get("/api/ltx/items?only=already").get_json()
     check("G27 筛选 already", b_already["total"] == 1)
     b_todo = c.get("/api/ltx/items?only=todo").get_json()
-    check("G28 筛选 todo", b_todo["total"] == 118)
+    check(
+        "G28 筛选 todo = 有资源且未提交",
+        b_todo["total"] == 1 and b_todo["items"][0]["fanhao"] == "ABP-001",
+        str(b_todo["total"]),
+    )
+    check(
+        "G28b 计数区分 dry_run 与可补",
+        b_all["counts"]["ready"] == 1 and b_all["counts"]["dry_run"] == 0,
+        str(b_all["counts"]),
+    )
+    check(
+        "G28c 无资源的不算可补",
+        all(x["source_state"] == "found" for x in b_todo["items"]),
+    )
     b_q = c.get("/api/ltx/items?q=ABP-007").get_json()
     check("G29 搜索番号", b_q["total"] == 1 and b_q["items"][0]["fanhao"] == "ABP-007")
     check("G30 筛选标记", b_q["filtered"] is True and b_all["filtered"] is False)
@@ -584,6 +597,30 @@ def section_g():
     check("G35 状态落库", ltx_store.get_item("ABP-005").get("download_state") == "dry_run")
     r = c.post("/api/ltx/download_batch", json={"fanhaos": ["ABP-000", "ABP-002"]})
     check("G36 跳过已是 LTX / 已提交", r.status_code == 400)
+    check(
+        "G36b 400 里说清为什么跳过",
+        "已提交" in (r.get_json().get("error") or "") and r.get_json().get("skipped_submitted") == 1,
+        str(r.get_json()),
+    )
+    check(
+        "G36c 模拟运行不算已完成",
+        ltx_api._eligible({"download_state": "dry_run"}) is True
+        and ltx_api._eligible({"download_state": "submitted"}) is False
+        and ltx_api._eligible({"is_ltx": True}) is False,
+    )
+    r = c.post("/api/ltx/download_batch", json={"fanhaos": ["ABP-005", "ABP-002"], "dry_run": True})
+    jb = r.get_json()
+    check(
+        "G36d 批量返回跳过明细",
+        r.status_code == 200 and jb.get("total") == 1 and jb.get("skipped") == 1
+        and jb.get("skipped_submitted") == 1,
+        str(jb),
+    )
+    for _ in range(300):
+        st = c.get("/api/ltx/batch").get_json()["batch"]
+        if not st["running"]:
+            break
+        time.sleep(0.02)
 
     r = c.post("/api/ltx/download_batch", json={"only": "found", "limit": 1, "dry_run": True})
     check("G37 按筛选批量", r.status_code == 200 and r.get_json()["total"] == 1)
@@ -709,6 +746,22 @@ def section_h():
     check(
         "H52 日志页有 LTX 分类页签",
         'data-cat="ltx"' in html and 'data-count="ltx"' in html,
+    )
+    check(
+        "H53 计数条有可补与模拟",
+        "可补 <b>" in js and "c.dry_run" in js,
+    )
+    check(
+        "H54 下拉说明可补含义",
+        "可补（有资源未提交）" in html,
+    )
+    check(
+        "H55 批量提示带跳过原因",
+        "skipped_submitted" in js and "skipped_ltx" in js,
+    )
+    check(
+        "H56 跑完提示还剩多少可补",
+        "可再点一次" in js and "state.ltxCounts.ready" in js,
     )
 
 

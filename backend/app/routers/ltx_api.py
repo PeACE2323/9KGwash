@@ -278,7 +278,11 @@ def _filter_rows(only: str, q: str, library_id: str) -> list[dict]:
             continue
         if only == "already" and not it.get("is_ltx"):
             continue
-        if only == "todo" and (it.get("is_ltx") or it.get("download_state") in ("submitted", "dry_run")):
+        if only == "todo" and (
+            it.get("is_ltx")
+            or it.get("download_state") == "submitted"
+            or it.get("source_state") != "found"
+        ):
             continue
         if only == "found" and it.get("source_state") != "found":
             continue
@@ -298,16 +302,19 @@ def _filter_rows(only: str, q: str, library_id: str) -> list[dict]:
 
 
 def _counts() -> dict:
-    total = pending = already = found = submitted = none = failed = todo = 0
+    total = pending = already = found = submitted = none = failed = todo = dry_run = 0
     for _key, it in ltx_store.all_items().items():
         total += 1
         if it.get("is_ltx"):
             already += 1
         else:
             pending += 1
-            if it.get("download_state") in ("submitted", "dry_run"):
+            if it.get("download_state") == "submitted":
                 submitted += 1
-            else:
+            elif it.get("download_state") == "dry_run":
+                dry_run += 1
+            # 「可补」= 有资源、还没真实提交过（模拟运行不算提交，关掉模拟后还能补）
+            if it.get("download_state") != "submitted" and it.get("source_state") == "found":
                 todo += 1
         if it.get("source_state") == "found":
             found += 1
@@ -322,8 +329,10 @@ def _counts() -> dict:
         "found": found,
         "none": none,
         "submitted": submitted,
+        "dry_run": dry_run,
         "failed": failed,
         "todo": todo,
+        "ready": todo,
     }
 
 
@@ -438,10 +447,14 @@ def _batch_snapshot() -> dict:
 
 
 def _eligible(row: dict) -> bool:
-    """是否还值得去补下载：已经是 LTX、或已经提交过的跳过。"""
+    """是否还值得去补下载：已经是 LTX、或已经**真实**提交过的跳过。
+
+    模拟运行留下的 ``dry_run`` 状态不算提交过——关掉模拟之后应当还能补下，
+    否则「模拟扫描一次」就会把这批番号永久标成已完成。
+    """
     if row.get("is_ltx"):
         return False
-    return row.get("download_state") not in ("submitted", "dry_run")
+    return row.get("download_state") != "submitted"
 
 
 @bp.route("/batch", methods=["GET"])
@@ -463,12 +476,18 @@ def download_batch():
             return jsonify({"ok": False, "error": "已有批量下载在运行"}), 409
 
     skipped = 0
+    skipped_submitted = 0
+    skipped_ltx = 0
     if isinstance(raw_list, list) and raw_list:
         wanted = [str(x or "").strip() for x in raw_list]
         wanted = [x for x in wanted if x][: MAX_BATCH * 4]
         rows = {x["fanhao"]: x for x in _filter_rows("", "", "") if x["fanhao"] in set(wanted)}
         fanhaos = [x for x in wanted if rows.get(x) and _eligible(rows[x])][:MAX_BATCH]
         skipped = len(wanted) - len(fanhaos)
+        skipped_submitted = sum(
+            1 for x in wanted if rows.get(x) and rows[x].get("download_state") == "submitted"
+        )
+        skipped_ltx = sum(1 for x in wanted if rows.get(x) and rows[x].get("is_ltx"))
     else:
         cfg = ltx_store.current_ltx_config()
         try:
@@ -484,9 +503,28 @@ def download_batch():
         pool = [r for r in rows if _eligible(r)]
         fanhaos = [r["fanhao"] for r in pool[:limit]]
         skipped = len(rows) - len(fanhaos)
+        skipped_submitted = sum(1 for r in rows if r.get("download_state") == "submitted")
+        skipped_ltx = sum(1 for r in rows if r.get("is_ltx"))
 
     if not fanhaos:
-        return jsonify({"ok": False, "error": "没有匹配到需要补下载的番号"}), 400
+        why = []
+        if skipped_submitted:
+            why.append(f"{skipped_submitted} 个已提交过")
+        if skipped_ltx:
+            why.append(f"{skipped_ltx} 个已是 LTX")
+        tail = f"（{'、'.join(why)}）" if why else ""
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "error": f"当前筛选里没有还需要补下载的番号{tail}",
+                    "skipped": skipped,
+                    "skipped_submitted": skipped_submitted,
+                    "skipped_ltx": skipped_ltx,
+                }
+            ),
+            400,
+        )
 
     with _batch_lock:
         if _job.get("running"):
@@ -508,11 +546,20 @@ def download_batch():
         )
 
     logger.info(
-        f"🧩 [LTX] 批量下载开始：共 {len(fanhaos)} 个番号（跳过 {skipped} 个已完成/已是 LTX）。"
+        f"🧩 [LTX] 批量下载开始：共 {len(fanhaos)} 个番号"
+        f"（跳过 {skipped} 个：已提交 {skipped_submitted}、已是 LTX {skipped_ltx}）。"
     )
     t = threading.Thread(target=_batch_worker, args=(fanhaos, dry_run), name="ltx-batch", daemon=True)
     t.start()
-    return jsonify({"ok": True, "total": len(fanhaos), "skipped": skipped})
+    return jsonify(
+        {
+            "ok": True,
+            "total": len(fanhaos),
+            "skipped": skipped,
+            "skipped_submitted": skipped_submitted,
+            "skipped_ltx": skipped_ltx,
+        }
+    )
 
 
 @bp.route("/reset", methods=["POST"])
