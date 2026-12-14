@@ -39,6 +39,7 @@ ghcr.io/peace2323/9kgwash:latest
 > 存储路径已归入「运行配置」；「洗版权重」页只负责权重档位。
 > 元数据备份也在「运行配置」里（见第 8 节）。
 > 空间猎犬 / 影片查重 / LTX 洗版三个扫描页都有实时进度条（见第 10 节）。
+> 猎犬 / 查重 / LTX / 日志这四页只有一张主卡片，卡片会撑满内容区剩余高度，列表在卡片内部滚动，不会出现「卡片只长到一半、下面空一大块」。
 
 ---
 
@@ -352,7 +353,7 @@ python -m tests.test_progress   # 扫描进度条 103 项断言
 python tests/compare_original.py  # 需要原 xiban_server.py（XIBAN_ORIG_SRC 可指定路径）
 ```
 
-全部 36 套、1838 项断言，`pytest` 不需要，直接 `python -m tests.<name>` 逐个跑（CI 就是按这套跑的）。
+全部 36 套、1843 项断言，`pytest` 不需要，直接 `python -m tests.<name>` 逐个跑（CI 就是按这套跑的）。
 
 覆盖：番号解析、权重、洗板三策略、Dry Run、猎犬、安全锁、查重扫描与洗板、
 CD2 通关、Emby 五种判定分支、去前缀转发、配置热更新、日志接口、静态资源；

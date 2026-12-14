@@ -684,6 +684,33 @@ def section_h():
         all(ch not in from_app.cache_key() for ch in ' \t\n·'),
     )
 
+    css = open(os.path.join(BASE, "app", "static", "css", "app.css"), encoding="utf-8").read()
+    check(
+        "H48 撑满型页面不再留白",
+        "#view-ltx.active," in css
+        and ".card.card-fill {" in css
+        and "flex: 1 1 auto;" in css,
+    )
+    check(
+        "H49 结果区撑满卡片",
+        ".card-fill > .result-box {" in css and "max-height: none;" in css,
+    )
+    check(
+        "H50 日志滚动区也撑满",
+        ".card-fill > .log-box {" in css and "height: auto;" in css,
+    )
+    check(
+        "H51 四个撑满页面都在选择器里",
+        all(
+            f"#view-{name}.active," in css or f"#view-{name}.active {{" in css
+            for name in ("hound", "dedup", "ltx", "logs")
+        ),
+    )
+    check(
+        "H52 日志页有 LTX 分类页签",
+        'data-cat="ltx"' in html and 'data-count="ltx"' in html,
+    )
+
 
 # ---------------------------------------------------------------------------
 # I. 日志分类

@@ -3030,3 +3030,33 @@ html[data-theme="light"] .subnav-item:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* ---------------- 撑满型页面 ----------------
+   猎犬 / 查重 / LTX / 日志这四页只有一张主卡片，卡片应当吃掉内容区的剩余高度，
+   让列表在卡片内部滚动，而不是卡片只长到 52vh、下面留一大片空白。 */
+#view-hound.active,
+#view-dedup.active,
+#view-ltx.active,
+#view-logs.active {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.card.card-fill {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* 结果区不再固定 max-height，改为撑满卡片剩下的空间（内部仍自己滚动） */
+.card-fill > .result-box {
+  flex: 1 1 auto;
+  min-height: 180px;
+  max-height: none;
+}
+
+/* 活动日志的滚动区同理（原来是写死的 58vh） */
+.card-fill > .log-box {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 240px;
+}
