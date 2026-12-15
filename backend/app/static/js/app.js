@@ -2838,10 +2838,11 @@
       const hr = host
         ? host.getBoundingClientRect()
         : { left: 0, right: window.innerWidth, top: 0 };
-      const half = Math.min(320, window.innerWidth * 0.72) / 2;
+      const z = parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
+      const half = Math.min(320 * z, window.innerWidth * 0.72) / 2;
       if (r.left - half < hr.left + 6) dot.classList.add("tip-right");
       else if (r.right + half > hr.right - 6) dot.classList.add("tip-left");
-      if (r.top - 96 < hr.top + 6) dot.classList.add("tip-below");
+      if (r.top - 96 * z < hr.top + 6) dot.classList.add("tip-below");
     };
     document.addEventListener("mouseover", (e) => {
       const dot = e.target.closest && e.target.closest(".help-dot");

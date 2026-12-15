@@ -221,7 +221,7 @@ check("/api/weight 200", r_weight.status_code == 200 and (r_weight.get_json() or
 
 # ===========================================================================
 print("\n=== F. 防缓存响应头与构建日期时区 ===")
-check("版本号已升至 9.29.1", BASE_VERSION == "9.29.1", BASE_VERSION)
+check("版本号已升至 9.29.2", BASE_VERSION == "9.29.2", BASE_VERSION)
 
 cc_home = r_home.headers.get("Cache-Control", "")
 check("首页响应含 no-store 与 no-cache", "no-store" in cc_home and "no-cache" in cc_home, cc_home)
@@ -249,6 +249,38 @@ finally:
             os.environ.pop(k, None)
         else:
             os.environ[k] = v
+
+# ===========================================================================
+print("\n=== G. 深浅主题元素一致性与高分辨率自适应缩放 ===")
+import re  # noqa: E402
+
+light_sel = re.search(r'html\[data-theme="light"\]\s+select,\s*html\[data-theme="light"\]\s+textarea\s*\{([^}]+)\}', CSS, re.S)
+check("浅色 select 使用 background-color 保留下拉箭头",
+      bool(light_sel) and "background-color:" in light_sel.group(1) and "\n  background:" not in light_sel.group(1),
+      light_sel.group(1) if light_sel else "not found")
+
+mark_pos = re.search(r'\.child-item\s+\.child-mark-pos\s*\{([^}]+)\}', CSS, re.S)
+check("子规则标记位置 select 保留下拉箭头与右内边距",
+      bool(mark_pos) and "background-color:" in mark_pos.group(1) and "28px" in mark_pos.group(1),
+      mark_pos.group(1) if mark_pos else "not found")
+
+for sel in (
+    'html[data-theme="light"] .group-toggle:hover',
+    'html[data-theme="light"] .child-add:hover',
+    'html[data-theme="light"] .browser-entry:hover',
+    'html[data-theme="light"] .log-tab:hover:not(.active)',
+    'html[data-theme="light"] .link-inline:hover',
+    'html[data-theme="light"] .kw-chip:hover',
+    'html[data-theme="light"] .log-hit',
+    'html[data-theme="light"] .weight-item.is-top',
+):
+    check(f"浅色主题对齐 {sel}", sel in CSS)
+
+check("定义 --ui-scale 变量", "--ui-scale: 1;" in CSS)
+check("html 应用 zoom 自适应缩放", "zoom: var(--ui-scale, 1);" in CSS)
+check("含 1080p/2K/4K 多档分辨率缩放媒体查询",
+      "@media (min-width: 1850px)" in CSS and "@media (min-width: 2400px)" in CSS and "@media (min-width: 3500px)" in CSS)
+check("placeHelpTip 补偿 root zoom", "getComputedStyle(document.documentElement).zoom" in JS)
 
 print("\n" + "=" * 50)
 print(f"结果: {PASS} 通过, {FAIL} 失败")
