@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 
-from flask import Flask
+from flask import Flask, request
 
 from . import config
 from .logging_setup import setup_logging
@@ -84,6 +84,18 @@ def create_app() -> Flask:
 
     app = Flask(__name__, static_folder="static", template_folder="templates")
     app.json.ensure_ascii = False
+
+    @app.after_request
+    def _no_stale_cache(resp):
+        if request.path.startswith("/static/"):
+            resp.headers["Cache-Control"] = "no-cache, must-revalidate, max-age=0"
+        else:
+            resp.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            resp.headers["CDN-Cache-Control"] = "no-store"
+            resp.headers["Surrogate-Control"] = "no-store"
+            resp.headers["Pragma"] = "no-cache"
+            resp.headers["Expires"] = "0"
+        return resp
 
     app.register_blueprint(bp)
     app.register_blueprint(deliver_bp)

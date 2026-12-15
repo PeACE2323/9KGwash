@@ -84,7 +84,7 @@
   }
 
   async function api(url, options) {
-    const res = await fetch(url, options);
+    const res = await fetch(url, Object.assign({ cache: "no-store" }, options || {}));
     return res.json();
   }
 
@@ -1949,6 +1949,21 @@
       const foot = $("foot-mode");
       foot.textContent = st.dry_run ? "DRY RUN 模拟" : "实弹武装";
       foot.classList.toggle("danger", !st.dry_run);
+
+      const footVer = document.querySelector(".foot-version");
+      if (footVer && st.version_full) footVer.textContent = st.version_full;
+
+      // 若页面 HTML 来自浏览器/代理旧缓存导致版本不一致，自动破缓存重载一次
+      const htmlVer = document.documentElement.getAttribute("data-app-version");
+      if (htmlVer && st.version_full && htmlVer !== st.version_full) {
+        try {
+          if (sessionStorage.getItem("9kgwash-ver-bust") !== st.version_full) {
+            sessionStorage.setItem("9kgwash-ver-bust", st.version_full);
+            location.replace(location.pathname + "?_v=" + encodeURIComponent(st.version || Date.now()) + location.hash);
+            return;
+          }
+        } catch (e) {}
+      }
 
       state.loaded.overview = true;
     } catch (e) {

@@ -1,9 +1,10 @@
 """9KGwash —— 9KG 媒体库自动洗板网关（容器化版本）。"""
 
+from datetime import datetime, timedelta, timezone
 import os
 
 # 基础语义版本号：功能有迭代时手动递增
-BASE_VERSION = "9.29.0"
+BASE_VERSION = "9.29.1"
 
 __version__ = BASE_VERSION
 
@@ -22,6 +23,30 @@ def _build_info() -> dict:
     }
 
 
+def _build_date(btime: str) -> str:
+    """将 ISO-8601 构建时间转换为当前时区（默认 Asia/Shanghai）的 YYYY-MM-DD。"""
+    raw = (btime or "").strip()
+    if not raw:
+        return ""
+    try:
+        iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is not None:
+            tz_name = (os.environ.get("TZ") or "Asia/Shanghai").strip()
+            target_tz = None
+            try:
+                from zoneinfo import ZoneInfo
+
+                target_tz = ZoneInfo(tz_name)
+            except Exception:
+                if tz_name in ("Asia/Shanghai", "Asia/Chongqing", "Asia/Hong_Kong", "Asia/Taipei", "PRC"):
+                    target_tz = timezone(timedelta(hours=8))
+            dt = dt.astimezone(target_tz) if target_tz is not None else dt.astimezone()
+        return dt.strftime("%Y-%m-%d")
+    except ValueError:
+        return raw[:10]
+
+
 def version_full() -> str:
     """完整版本字符串，用于界面右下角展示。
 
@@ -36,8 +61,8 @@ def version_full() -> str:
     if commit:
         ver += f"+{commit[:7]}"
 
-    # 构建时间只取日期部分，避免太长
-    date = btime[:10] if btime else ""
+    # 构建时间按本地/TZ 时区取日期部分
+    date = _build_date(btime)
     if date:
         return f"{ver} · {date}"
     return ver

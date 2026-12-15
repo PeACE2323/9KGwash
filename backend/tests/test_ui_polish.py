@@ -117,7 +117,7 @@ with open(os.path.join(CFG_DIR, "ltx.json"), "w", encoding="utf-8") as f:
         ensure_ascii=False,
     )
 
-from app import BASE_VERSION, config  # noqa: E402
+from app import BASE_VERSION, config, version_full  # noqa: E402
 from app.factory import create_app  # noqa: E402
 
 app = create_app()
@@ -218,6 +218,37 @@ check("LTX LIBRARIES 策略无损保留", len(lx.get("LIBRARIES") or []) == 1 an
 
 r_weight = client.get("/api/weight")
 check("/api/weight 200", r_weight.status_code == 200 and (r_weight.get_json() or {}).get("success") is True)
+
+# ===========================================================================
+print("\n=== F. 防缓存响应头与构建日期时区 ===")
+check("版本号已升至 9.29.1", BASE_VERSION == "9.29.1", BASE_VERSION)
+
+cc_home = r_home.headers.get("Cache-Control", "")
+check("首页响应含 no-store 与 no-cache", "no-store" in cc_home and "no-cache" in cc_home, cc_home)
+check("首页响应含 CDN-Cache-Control: no-store", r_home.headers.get("CDN-Cache-Control") == "no-store")
+check("首页响应含 Pragma: no-cache", r_home.headers.get("Pragma") == "no-cache")
+
+r_css = client.get("/static/css/app.css")
+cc_css = r_css.headers.get("Cache-Control", "")
+check("静态 CSS 响应含 no-cache 与 must-revalidate", "no-cache" in cc_css and "must-revalidate" in cc_css, cc_css)
+
+check("HTML 带 data-app-version", 'data-app-version="{{ version }}"' in HTML)
+check("HTML 含 Service Worker 清理", "serviceWorker" in HTML and "unregister" in HTML)
+check("JS 含版本不一致自动破缓存逻辑", "9kgwash-ver-bust" in JS and ".foot-version" in JS)
+
+old_env = {k: os.environ.get(k) for k in ("XIBAN_BUILD_COMMIT", "XIBAN_BUILD_TIME", "TZ")}
+try:
+    os.environ["XIBAN_BUILD_COMMIT"] = "f480cb41c01cae56740d45f20e73210ae955bf38"
+    os.environ["XIBAN_BUILD_TIME"] = "2026-12-14T23:29:40Z"
+    os.environ["TZ"] = "Asia/Shanghai"
+    vf = version_full()
+    check("UTC 23:29 按东八区显示为次日 2026-12-15", "2026-12-15" in vf, vf)
+finally:
+    for k, v in old_env.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
 
 print("\n" + "=" * 50)
 print(f"结果: {PASS} 通过, {FAIL} 失败")

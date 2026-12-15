@@ -45,7 +45,7 @@ _DEFAULT_TAG_IDS = {str(t["id"]) for t in config.DEFAULT_WEIGHT_TAGS}
 def dashboard():
     return render_template(
         "index.html",
-        version=VERSION_LABEL,
+        version=version_full(),
         asset_ver=cache_key(),
         db_webhook=config.get_db_webhook(),
         strm_webhook=config.get_strm_webhook(),

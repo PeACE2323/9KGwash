@@ -1,18 +1,33 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-app-version="{{ version }}">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+  <meta http-equiv="Pragma" content="no-cache">
+  <meta http-equiv="Expires" content="0">
   <title>9KGwash · 自动洗板控制台</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🌸</text></svg>">
   <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}?v={{ asset_ver }}">
   <script>
-    /* 在样式生效前恢复主题，避免刷新时闪一下深色 */
+    /* 在样式生效前恢复主题，避免刷新时闪一下深色；同时清理可能残留的同域 Service Worker */
     (function () {
       try {
         var t = localStorage.getItem("9kgwash-theme");
         if (t === "light" || t === "dark") {
           document.documentElement.setAttribute("data-theme", t);
+        }
+        if ("serviceWorker" in navigator) {
+          navigator.serviceWorker.getRegistrations().then(function (regs) {
+            if (regs && regs.length) {
+              Promise.all(regs.map(function (r) { return r.unregister(); })).then(function () {
+                if (window.caches && caches.keys) {
+                  caches.keys().then(function (ks) { ks.forEach(function (k) { caches.delete(k); }); });
+                }
+                location.reload();
+              });
+            }
+          }).catch(function () {});
         }
       } catch (e) {}
     })();
