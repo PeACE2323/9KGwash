@@ -182,7 +182,7 @@
                 <span class="quick-icon">⚙️</span>
                 <span class="quick-text">
                   <span class="quick-title">运行配置</span>
-                  <span class="quick-sub">Webhook、路径与元数据备份</span>
+                  <span class="quick-sub">Webhook、连接设置、路径与备份</span>
                 </span>
               </button>
               <button type="button" class="quick-tile" data-goto="logs">
@@ -401,7 +401,7 @@
           <div class="ltx-head-bar">
             <div class="subnav" id="ltx-subnav" role="tablist" aria-label="LTX 洗版子页">
               <button type="button" class="subnav-item is-active" data-ltx-tab="task" role="tab" aria-selected="true">🎯 扫描与候选</button>
-              <button type="button" class="subnav-item" data-ltx-tab="settings" role="tab" aria-selected="false">⚙️ 连接与策略</button>
+              <button type="button" class="subnav-item" data-ltx-tab="settings" role="tab" aria-selected="false">⚙️ 媒体库策略</button>
             </div>
 
             <div class="ltx-toolbar" id="ltx-task-toolbar">
@@ -433,86 +433,6 @@
           </div>
 
           <div class="ltx-pane" data-ltx-pane="settings" hidden>
-          <!-- 连接设置 -->
-          <div class="card">
-            <div class="card-head">
-              <h2>🔌 连接设置</h2>
-              <div class="head-tools">
-                <span class="status-msg" id="ltx-msg"></span>
-                <button class="btn btn-ghost btn-sm" id="ltx-test-btn">🧪 连接自检</button>
-                <button class="btn btn-primary btn-sm" id="ltx-save-btn">💾 保存</button>
-              </div>
-            </div>
-            <p class="view-tip">
-              连接 Emby 读取媒体库 → 判断哪些影片还不是 LTX 破解版 → 到 avdb 找 LTX 资源 → 让 avdb 用它已配好的 CloudDrive2 下载器拉取。
-              凭据只保存在容器内的 <code>/config/ltx.json</code>，不会回传到浏览器。
-            </p>
-
-            <div class="form-subhead">Emby 与 avdb 连接凭据</div>
-            <div class="form-grid">
-              <label class="field">
-                <span>Emby 地址</span>
-                <input type="text" id="ltx-emby-base" placeholder="http://192.168.6.2:9096">
-              </label>
-              <label class="field">
-                <span>Emby API Key</span>
-                <input type="password" id="ltx-emby-key" placeholder="Emby 控制台 → 高级 → API 密钥">
-              </label>
-              <label class="field">
-                <span>avdb 地址</span>
-                <input type="text" id="ltx-avdb-base" placeholder="http://192.168.6.2:8081">
-              </label>
-              <label class="field">
-                <span>avdb 访问令牌 / JWT</span>
-                <input type="password" id="ltx-avdb-token" placeholder="有限权限；搜库需要 JWT">
-              </label>
-              <label class="field">
-                <span>avdb 账号（推荐）</span>
-                <input type="text" id="ltx-avdb-user" placeholder="填账号密码才能搜库下载">
-              </label>
-              <label class="field">
-                <span>avdb 密码</span>
-                <input type="password" id="ltx-avdb-pass" placeholder="留空则只能用令牌">
-              </label>
-            </div>
-
-            <div class="form-subhead">判据与资源站策略</div>
-            <div class="form-grid">
-              <label class="field">
-                <span>「已是 LTX」关键字（逗号分隔）</span>
-                <input type="text" id="ltx-mark-keywords" placeholder="ltx">
-                <small class="field-hint">出现在文件名或 Emby 标签里就认为已经是 LTX 版，不分大小写。</small>
-              </label>
-              <label class="field">
-                <span>avdb 资源站（逗号分隔）</span>
-                <input type="text" id="ltx-source-sites" placeholder="ltx, ltxjav, ftav">
-                <small class="field-hint">avdb 的 <code>website</code> 只有 3 个资源来源站：<code>ltx</code> / <code>ftav</code> / <code>ltxjav</code>；<code>javdb</code>、<code>sehuatang</code>、<code>x1080x</code> 是论坛站，不算资源来源。板块（如「LTX破解」）是另一个维度，填在每个媒体库的「板块」里。</small>
-              </label>
-              <label class="field">
-                <span>资源站优先级（逗号分隔，靠前优先）</span>
-                <input type="text" id="ltx-site-priority" placeholder="ltx, ltxjav, ftav">
-                <small class="field-hint">同一个番号在多个资源站都有资源时，按这个顺序挑一个去下载；不在列表里的站点排最后。</small>
-              </label>
-              <label class="field">
-                <span>单次最多提交下载数</span>
-                <input type="text" id="ltx-max-per-run" placeholder="30">
-              </label>
-            </div>
-
-            <div class="switch-row">
-              <label class="switch-item">
-                <input type="checkbox" id="ltx-dry-run">
-                <span>模拟运行</span>
-                <span class="help-dot" tabindex="0" role="note" aria-label="模拟运行说明"
-                      data-tip="勾选后只做匹配和写日志，不会向 avdb 提交任何下载指令。确认判据和资源站都对了再关掉。">?</span>
-              </label>
-            </div>
-
-            <div class="result-box" id="ltx-test-box" hidden>
-              <div class="empty-hint">点「连接自检」验证 Emby 与 avdb。</div>
-            </div>
-          </div>
-
           <!-- 媒体库策略 -->
           <div class="card">
             <div class="card-head">
@@ -524,9 +444,10 @@
               </div>
             </div>
             <p class="view-tip">
-              每个媒体库一套独立策略：用哪几级判据、去哪些资源站找、要不要自动下载、什么时候定时跑。
-              定时用标准 <strong>cron</strong> 表达式（5 段：分 时 日 月 周），留空 = 不启用；
-              到点后如果 <strong>自动下载</strong> 是开的，就直接提交，无需人工确认。
+              每个媒体库一套独立策略：用哪几级判据、去哪些资源站找、什么时候定时补全。
+              所有手动扫描都<strong>只扫描、不自动下载</strong>（手动下载请点卡片「下载」或顶栏「批量下载」）。
+              <strong>全量补全 / 增量补全</strong>使用标准 <strong>cron</strong> 表达式（5 段：分 时 日 月 周）：
+              填写则按计划自动扫描并提交下载，留空 = 关闭。
             </p>
             <div id="ltx-lib-list" class="ltx-lib-list">
               <div class="empty-hint">还没有媒体库。点右上角「从 Emby 读取媒体库」。</div>
@@ -661,6 +582,103 @@
                 <button type="submit" class="btn btn-primary">💾 保存修改 (实时生效)</button>
               </div>
             </form>
+          </div>
+
+          <!-- LTX 洗版连接设置（从 LTX 洗版迁来，含 Emby 定时刷新计划） -->
+          <div class="card">
+            <div class="card-head">
+              <h2>🔌 连接设置</h2>
+              <div class="head-tools">
+                <span class="status-msg" id="ltx-msg"></span>
+                <button class="btn btn-ghost btn-sm" id="ltx-test-btn">🧪 连接自检</button>
+                <button class="btn btn-primary btn-sm" id="ltx-save-btn">💾 保存</button>
+              </div>
+            </div>
+            <p class="view-tip">
+              连接 Emby 读取媒体库 → 判断哪些影片还不是 LTX 破解版 → 到 avdb 找 LTX 资源 → 让 avdb 用它已配好的 CloudDrive2 下载器拉取。
+              凭据只保存在容器内的 <code>/config/ltx.json</code>，不会回传到浏览器。
+            </p>
+
+            <div class="form-subhead">Emby 连接与定时刷新计划</div>
+            <div class="form-grid">
+              <label class="field">
+                <span>Emby 地址</span>
+                <input type="text" id="ltx-emby-base" placeholder="http://192.168.6.2:9096">
+              </label>
+              <label class="field">
+                <span>Emby API Key</span>
+                <input type="password" id="ltx-emby-key" placeholder="Emby 控制台 → 高级 → API 密钥">
+              </label>
+              <label class="field">
+                <span>Emby 定时刷新计划（cron）</span>
+                <input type="text" id="ltx-emby-refresh-cron" placeholder="留空 = 关闭；例 0 4 * * * 每天 04:00">
+                <small class="field-hint">按 cron 5 段表达式定时同步 Emby 媒体库条目与海报缓存（不查 avdb、不触发下载），留空则关闭。</small>
+              </label>
+              <div class="field">
+                <span>手动刷新媒体库与海报缓存</span>
+                <div class="ltx-refresh-row">
+                  <button type="button" class="btn btn-ghost btn-sm" id="ltx-refresh-emby-btn">🔄 立即刷新 Emby</button>
+                  <span class="status-msg" id="ltx-refresh-msg"></span>
+                </div>
+                <small class="field-hint">增量缓存海报到容器 <code>/config/ltx_covers/</code>，不读取网盘挂载目录。</small>
+              </div>
+            </div>
+
+            <div class="form-subhead">avdb 连接凭据</div>
+            <div class="form-grid">
+              <label class="field">
+                <span>avdb 地址</span>
+                <input type="text" id="ltx-avdb-base" placeholder="http://192.168.6.2:8081">
+              </label>
+              <label class="field">
+                <span>avdb 访问令牌 / JWT</span>
+                <input type="password" id="ltx-avdb-token" placeholder="有限权限；搜库需要 JWT">
+              </label>
+              <label class="field">
+                <span>avdb 账号（推荐）</span>
+                <input type="text" id="ltx-avdb-user" placeholder="填账号密码才能搜库下载">
+              </label>
+              <label class="field">
+                <span>avdb 密码</span>
+                <input type="password" id="ltx-avdb-pass" placeholder="留空则只能用令牌">
+              </label>
+            </div>
+
+            <div class="form-subhead">判据与资源站策略</div>
+            <div class="form-grid">
+              <label class="field">
+                <span>「已是 LTX」关键字（逗号分隔）</span>
+                <input type="text" id="ltx-mark-keywords" placeholder="ltx">
+                <small class="field-hint">出现在文件名或 Emby 标签里就认为已经是 LTX 版，不分大小写。</small>
+              </label>
+              <label class="field">
+                <span>avdb 资源站（逗号分隔）</span>
+                <input type="text" id="ltx-source-sites" placeholder="ltx, ltxjav, ftav">
+                <small class="field-hint">avdb 的 <code>website</code> 只有 3 个资源来源站：<code>ltx</code> / <code>ftav</code> / <code>ltxjav</code>；<code>javdb</code>、<code>sehuatang</code>、<code>x1080x</code> 是论坛站，不算资源来源。板块（如「LTX破解」）是另一个维度，填在每个媒体库的「板块」里。</small>
+              </label>
+              <label class="field">
+                <span>资源站优先级（逗号分隔，靠前优先）</span>
+                <input type="text" id="ltx-site-priority" placeholder="ltx, ltxjav, ftav">
+                <small class="field-hint">同一个番号在多个资源站都有资源时，按这个顺序挑一个去下载；不在列表里的站点排最后。</small>
+              </label>
+              <label class="field">
+                <span>单次最多提交下载数</span>
+                <input type="text" id="ltx-max-per-run" placeholder="30">
+              </label>
+            </div>
+
+            <div class="switch-row">
+              <label class="switch-item">
+                <input type="checkbox" id="ltx-dry-run">
+                <span>模拟运行</span>
+                <span class="help-dot" tabindex="0" role="note" aria-label="模拟运行说明"
+                      data-tip="勾选后，定时补全与下载只会做匹配和写日志，不会向 avdb 提交任何下载指令。确认判据和资源站都对了再关掉。">?</span>
+              </label>
+            </div>
+
+            <div class="result-box" id="ltx-test-box" hidden>
+              <div class="empty-hint">点「连接自检」验证 Emby 与 avdb。</div>
+            </div>
           </div>
 
           <div class="card">

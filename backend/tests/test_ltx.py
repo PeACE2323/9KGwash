@@ -42,9 +42,11 @@ def check(name, cond, detail=""):
 # 假 HTTP 层
 # ---------------------------------------------------------------------------
 class Resp:
-    def __init__(self, status=200, payload=None):
+    def __init__(self, status=200, payload=None, headers=None, content=b""):
         self.status_code = status
         self._p = payload
+        self.headers = headers or {}
+        self.content = content
 
     def json(self):
         if self._p is None:
@@ -367,6 +369,7 @@ EMBY_ITEMS = [
 
 def prepare_scan_cfg(dry_run=True, max_per_run=30, auto=True, judge="path"):
     reset_store()
+    ltx_store.clear_state()
     libs = [dict(lib(judge=judge, auto_download=auto))]
     cfg = base_cfg(DRY_RUN=dry_run, MAX_PER_RUN=max_per_run, LIBRARIES=libs)
     ltx_store.save_ltx_config(cfg)
@@ -378,41 +381,52 @@ def prepare_scan_cfg(dry_run=True, max_per_run=30, auto=True, judge="path"):
 
 
 def section_e():
-    print("[E] 扫描主流程")
+    print("[E] 扫描主流程与定时补全")
 
-    # 模拟运行
+    # 手动扫描（即使关闭模拟运行、关闭或无 auto_download）都只扫描不自动下载
     prepare_scan_cfg(dry_run=True)
-    res = ltx.run_library_task("lib1")
-    check("E1 扫描成功", res["ok"] is True, str(res.get("error")))
+    res = ltx.run_library_task("lib1", trigger="manual")
+    check("E1 手动扫描成功", res["ok"] is True, str(res.get("error")))
     check("E2 条目总数", res["scanned"] == 4, str(res.get("scanned")))
     check("E3 已是 LTX", res["already"] == 1)
     check("E4 待补数", res["candidates"] == 2)
     check("E5 认不出", res["unrecognized"] == 1)
     check("E6 找到资源", res["found"] == 2)
-    check("E7 模拟不提交", res["submitted"] == 0)
+    check("E7 手动扫描不提交", res["submitted"] == 0 and res.get("auto_submit") is False)
     check("E8 未调用下载接口", FAKE.count("GET", "/articles/download") == 0)
     check("E9 已是 LTX 不搜索", all("ABP-001" not in (c.get("json") or {}).get("number", "") for c in FAKE.calls))
-    check("E10 详情有模拟", any(d["state"] == "模拟提交" for d in res["details"]), str(res["details"][:2]))
+    check("E10 详情提示仅扫描不自动下载", any("仅扫描" in d["state"] for d in res["details"]), str(res["details"][:2]))
     check("E11 扫描结果落盘", ltx_store.scan_result("lib1").get("scanned") == 4)
-    check("E12 状态记录", ltx_store.get_item("ABP-002").get("source_state") == "found")
+    check("E12 状态记录且不改写下载状态", ltx_store.get_item("ABP-002").get("source_state") == "found" and not ltx_store.get_item("ABP-002").get("download_state"))
 
-    # 关自动下载
-    prepare_scan_cfg(dry_run=False, auto=False)
-    res2 = ltx.run_library_task("lib1")
-    check("E13 不自动下载", res2["submitted"] == 0)
-    check("E14 提示未下载", any("未自动下载" in d["state"] for d in res2["details"]))
+    # 手动扫描（实弹模式下也绝不自动下载）
+    prepare_scan_cfg(dry_run=False, auto=True)
+    res2 = ltx.run_library_task("lib1", trigger="manual")
+    check("E13 手动实弹也不自动下载", res2["submitted"] == 0)
+    check("E14 提示仅扫描不下载", any("仅扫描" in d["state"] for d in res2["details"]))
     check("E15 仍未调用下载", FAKE.count("GET", "/articles/download") == 0)
 
-    # 实弹
-    prepare_scan_cfg(dry_run=False, auto=True)
-    res3 = ltx.run_library_task("lib1")
-    check("E16 实弹提交", res3["submitted"] == 2, str(res3["submitted"]))
+    # 定时补全（模拟运行）
+    prepare_scan_cfg(dry_run=True)
+    res_sd = ltx.run_library_task("lib1", trigger="schedule")
+    check("E15b 定时模拟不真实提交", res_sd["submitted"] == 0 and res_sd.get("auto_submit") is True)
+    check("E15c 定时模拟写入 dry_run", ltx_store.get_item("ABP-002").get("download_state") == "dry_run")
+    check("E15d 定时模拟详情有模拟提交", any(d["state"] == "模拟提交" for d in res_sd["details"]), str(res_sd["details"][:2]))
+
+    # 定时补全（实弹）
+    prepare_scan_cfg(dry_run=False)
+    res3 = ltx.run_library_task("lib1", trigger="schedule")
+    check("E16 定时实弹提交", res3["submitted"] == 2, str(res3["submitted"]))
     check("E17 调用了下载", FAKE.count("GET", "/articles/download") == 2)
     check("E18 下载状态", ltx_store.get_item("ABP-003").get("download_state") == "submitted")
 
-    # 单次上限
-    prepare_scan_cfg(dry_run=False, auto=True, max_per_run=1)
-    res4 = ltx.run_library_task("lib1")
+    # 再次定时全量补全跳过已提交番号
+    res3b = ltx.run_library_task("lib1", trigger="schedule")
+    check("E18b 已提交不重复下载", res3b["submitted"] == 0 and FAKE.count("GET", "/articles/download") == 2)
+
+    # 单次上限（定时补全）
+    prepare_scan_cfg(dry_run=False, max_per_run=1)
+    res4 = ltx.run_library_task("lib1", trigger="schedule")
     check("E19 上限生效", res4["submitted"] == 1, str(res4["submitted"]))
     check("E20 超限提示", any("超出单次上限" in d["state"] for d in res4["details"]))
 
@@ -656,7 +670,7 @@ def section_h():
 
     check("H11 VIEW_META", 'ltx: { title: "LTX 洗版"' in js)
     check("H12 路由分支", 'if (name === "ltx") {' in js and 'syncProgress("ltx");' in js)
-    check("H13 加载函数", "async function loadLtx()" in js)
+    check("H13 加载函数", "async function loadLtx()" in js and "async function loadLtxConfig()" in js)
     check("H14 渲染库", "function renderLtxLibs()" in js)
     check("H15 渲染候选", "function renderLtxItems(" in js)
     check("H16 判据标签", "LTX_JUDGE_LABELS" in js)
@@ -692,7 +706,16 @@ def section_h():
     check("H37 分页样式", ".ltx-pager" in css and ".ltx-page-cur" in css)
     check("H38 分页状态字段", "ltxPageSize" in js and "ltxOnly" in js)
     check("H39 站点优先级输入", 'id="ltx-site-priority"' in html and 'SITE_PRIORITY' in js)
-    # 二级目录：设置性质的卡片收进「连接与策略」，扫描与候选单独一页
+    # 二级目录：连接设置已迁入「运行配置」，LTX 二级页签改为「媒体库策略」
+    i_cfg = html.find('id="view-config"')
+    cfg_block = html[i_cfg : html.find("</section>", i_cfg)]
+    i_ltx = html.find('id="view-ltx"')
+    ltx_block = html[i_ltx : html.find("</section>", i_ltx)]
+    check("H39b 连接设置已移到运行配置页", 'id="ltx-emby-base"' in cfg_block and 'id="ltx-emby-key"' in cfg_block)
+    check("H39c Emby 定时刷新计划与 Emby 配置在一起", 'id="ltx-emby-refresh-cron"' in cfg_block and 'id="ltx-refresh-emby-btn"' in cfg_block)
+    check("H39d LTX 视图不再包含连接设置凭据输入框", 'id="ltx-emby-base"' not in ltx_block and 'id="ltx-avdb-base"' not in ltx_block)
+    check("H39e 移除自动下载复选框，改为全量补全/增量补全", 'class="l-auto"' not in js and "全量补全" in js and "增量补全" in js)
+    check("H39f 进入运行配置页时联动加载 LTX 连接设置", 'if (name === "config") {' in js and "loadLtxConfig();" in js)
     check("H40 二级目录容器", 'id="ltx-subnav"' in html and 'class="subnav"' in html)
     check(
         "H41 两个子页签",
@@ -1017,7 +1040,7 @@ def section_k():
         len(status["next"]) >= 1 and status["next"][0]["cron"] == "0 3 * * *",
         str(status["next"][:1]),
     )
-    check("K38 状态标明全量/增量", status["next"][0]["mode_label"] in ("全量", "增量"))
+    check("K38 状态标明补全/刷新", status["next"][0]["mode_label"] in ("全量补全", "增量补全", "Emby 刷新"))
     check("K39 状态含可读时间", bool(status["next"][0]["time"]))
 
     reset_store()
@@ -1102,6 +1125,130 @@ def section_k():
     check("K53 横幅按规则组统计", "规则组=" in fac and "dcfg.get('RULES', [])" not in fac)
     check("K54 横幅统计子规则", "child_total" in fac)
 
+def section_l():
+    print("[L] >3000 条保留、Emby 定时刷新、海报缓存与保存隔离")
+
+    # ---- L1: 解除 3000 条截断 Bug ----
+    reset_store()
+    ltx_store.clear_state()
+    ltx_store.save_ltx_config(base_cfg(LIBRARIES=[lib(id="L1", name="大媒体库")]))
+    check("L1 MAX_STATE_ITEMS 远大于 3000", ltx_store.MAX_STATE_ITEMS >= 100000, ltx_store.MAX_STATE_ITEMS)
+    for i in range(1, 3106):
+        ltx_store.upsert_item(f"BIG-{i:04d}", title=f"影片{i}", library_id="L1", library_name="大媒体库", is_ltx=(i % 2 == 0))
+    ltx_store.save_state()
+    ltx_store._state = None
+    reloaded = ltx_store.all_items()
+    check("L2 落盘重读保留全部 3105 条（不卡 3000）", len(reloaded) == 3105, str(len(reloaded)))
+    client = create_app().test_client()
+    r_big = client.get("/api/ltx/items?page=1&page_size=20")
+    d_big = r_big.get_json() or {}
+    check("L3 /api/ltx/items 统计全部 3105 条", (d_big.get("counts") or {}).get("total") == 3105, d_big.get("counts"))
+
+    # ---- L2: EMBY_REFRESH_CRON 校验、保存隔离与调度 ----
+    reset_store()
+    ltx_store.save_ltx_config(base_cfg(EMBY_BASE="http://emby.test", EMBY_KEY="k1", LIBRARIES=[lib(id="L1", name="有码")]))
+    r_bad = client.post("/api/ltx/config", json={"EMBY_REFRESH_CRON": "bad cron"})
+    check("L4 非法 Emby 刷新 cron 返回 400", r_bad.status_code == 400, r_bad.status_code)
+    r_conn = client.post("/api/ltx/config", json={"EMBY_REFRESH_CRON": "0 4 * * *", "EMBY_BASE": "http://emby2.test"})
+    check("L5 合法 Emby 刷新 cron 保存成功", r_conn.status_code == 200)
+    cfg_after_conn = ltx_store.current_ltx_config()
+    check("L6 只保存连接设置时保留 LIBRARIES", len(cfg_after_conn.get("LIBRARIES") or []) == 1 and cfg_after_conn["LIBRARIES"][0]["id"] == "L1")
+    r_libs = client.post("/api/ltx/config", json={"LIBRARIES": [lib(id="L1", name="有码", cron_full="0 3 * * *"), lib(id="L2", name="欧美")]})
+    check("L7 只保存策略成功", r_libs.status_code == 200)
+    cfg_after_libs = ltx_store.current_ltx_config()
+    check("L8 只保存策略时保留连接与刷新 cron", cfg_after_libs["EMBY_BASE"] == "http://emby2.test" and cfg_after_libs["EMBY_REFRESH_CRON"] == "0 4 * * *")
+
+    st_sched = ltx_store.scheduler_status()
+    check("L9 scheduler_status 包含 Emby 刷新", any(x["mode"] == "refresh" and x["mode_label"] == "Emby 刷新" for x in st_sched["next"]), st_sched["next"])
+
+    fake_4am = time.struct_time((2026, 1, 5, 4, 0, 0, 0, 5, -1))
+    ref_fired = []
+    real_time = ltx_store.time
+    real_fire_ref = ltx_store._sched_fire_refresh
+    ltx_store.time = _FakeTime(fake_4am)
+    ltx_store._sched_fire_refresh = lambda expr: ref_fired.append(expr)
+    try:
+        ltx_store._sched_tick()
+        time.sleep(0.1)
+        ltx_store._sched_tick()
+        time.sleep(0.1)
+        check("L10 Emby 刷新 cron 到点只触发一次", ref_fired == ["0 4 * * *"], str(ref_fired))
+    finally:
+        ltx_store.time = real_time
+        ltx_store._sched_fire_refresh = real_fire_ref
+
+    # ---- L3: refresh_emby 同步、保留 avdb 判定、删旧、跨库移动与海报缓存 ----
+    reset_store()
+    ltx_store.clear_state()
+    ltx.clear_cover_cache()
+    ltx_store.save_ltx_config(
+        base_cfg(
+            EMBY_BASE="http://emby.test",
+            EMBY_KEY="k1",
+            LIBRARIES=[
+                lib(id="L1", name="有码", judge="path+avdb"),
+                lib(id="L2", name="欧美", judge="path"),
+            ],
+        )
+    )
+    # 预置：ABP-001 已被 avdb 判定为 LTX；ABP-999 已从 Emby 删除；ABP-333 从 L1 移到 L2
+    ltx_store.upsert_item("ABP-001", title="旧片名", emby_id="e1", library_id="L1", library_name="有码", is_ltx=True, judge_hits=["avdb:ltx"])
+    ltx_store.upsert_item("ABP-999", title="已删", emby_id="e_del", library_id="L1", library_name="有码", is_ltx=False)
+    ltx_store.upsert_item("ABP-333", title="移动", emby_id="e_mv", library_id="L1", library_name="有码", is_ltx=False)
+    fake_jpg = b"\xff\xd8\xff\xe0FAKECOVER"
+
+    def _fake_items(u, kw):
+        pid = (kw.get("params") or {}).get("ParentId")
+        if pid == "L1":
+            return Resp(
+                200,
+                {
+                    "Items": [
+                        {"Id": "e1", "Name": "ABP-001 新标题", "Path": "/m/ABP-001.mp4", "BackdropImageTags": ["tag1"]},
+                        {"Id": "e2", "Name": "ABP-002", "Path": "/m/ABP-002-ltx.mp4", "ImageTags": {"Primary": "p2"}},
+                    ]
+                },
+            )
+        return Resp(
+            200,
+            {
+                "Items": [
+                    {"Id": "e_mv", "Name": "ABP-333", "Path": "/m2/ABP-333.mp4", "ImageTags": {"Thumb": "t3"}},
+                ]
+            },
+        )
+
+    def _fake_img(u, kw):
+        return Resp(200, None, headers={"Content-Type": "image/jpeg"}, content=fake_jpg)
+
+    FAKE.reset()
+    FAKE.add("GET", "/Items/", _fake_img)
+    FAKE.add("GET", "/Items", _fake_items)
+    res_ref = ltx.refresh_emby(trigger="manual")
+    check("L11 refresh_emby 成功", res_ref.get("ok") is True, str(res_ref))
+    check("L12 同步条目数=3、缓存海报=3、移除=1", res_ref.get("items") == 3 and res_ref.get("covers_updated") == 3 and res_ref.get("removed") == 1, str(res_ref))
+    i1 = ltx_store.get_item("ABP-001")
+    check("L13 保留原有 avdb:* LTX 判定并更新片名", i1.get("is_ltx") is True and "avdb:ltx" in (i1.get("judge_hits") or []) and i1.get("title") == "ABP-001 新标题", str(i1))
+    i2 = ltx_store.get_item("ABP-002")
+    check("L14 路径含 ltx 自动判定为已是 LTX", i2.get("is_ltx") is True, str(i2))
+    check("L15 已从 Emby 删除的条目被移除", not ltx_store.get_item("ABP-999"))
+    imv = ltx_store.get_item("ABP-333")
+    check("L16 从 L1 移到 L2 的条目不被误删", imv.get("library_id") == "L2", str(imv))
+
+    # 读缓存不再打 Emby 网络
+    before_calls = len([c for c in FAKE.calls if "/Images/" in c["url"]])
+    got = ltx.fetch_cover("ABP-001")
+    after_calls = len([c for c in FAKE.calls if "/Images/" in c["url"]])
+    check("L17 fetch_cover 命中本地缓存不请求 Emby", got is not None and got[0] == fake_jpg and before_calls == after_calls, (before_calls, after_calls))
+
+    # 某个库读取失败时不误删该库条目
+    FAKE.reset()
+    FAKE.add("GET", "/Items", lambda u, kw: Resp(500, {"error": "boom"}) if (kw.get("params") or {}).get("ParentId") == "L1" else Resp(200, {"Items": [{"Id": "e_mv", "Name": "ABP-333", "Path": "/m2/ABP-333.mp4"}]}))
+    res_err = ltx.refresh_emby(trigger="manual")
+    check("L18 某个库失败返回 ok=False", res_err.get("ok") is False)
+    check("L19 失败库条目不会被误删", bool(ltx_store.get_item("ABP-001")) and bool(ltx_store.get_item("ABP-002")))
+
+
 def main():
     try:
         section_a()
@@ -1115,6 +1262,7 @@ def main():
         section_i()
         section_j()
         section_k()
+        section_l()
     finally:
         ltx.requests = _REAL_REQUESTS
         shutil.rmtree(TMP, ignore_errors=True)

@@ -276,6 +276,7 @@ check("F10 JS 三类都有入口", js.count('beginProgressWatch("hound")') >= 1 
 check("F11 JS 单位兜底", 'hound: "个目录"' in js and 'ltx: "个条目"' in js)
 check("F12 JS 最多 99% 防误导", "Math.min(99" in js)
 check("F13 进页面同步进度", 'syncProgress("ltx")' in js and 'syncProgress(name)' in js)
+check("F13b 刷新页面后仅在 running 时显示进度条", "if (snap && snap.running) {" in js and "el.root.hidden = true;" in js)
 check("F14 CSS 有轨道与填充", ".progress-track {" in css and ".progress-fill {" in css)
 check("F15 CSS 完成/失败态", ".progress.is-done .progress-fill" in css and ".progress.is-error .progress-fill" in css)
 check("F16 CSS 有过渡动画", "transition: width" in css)

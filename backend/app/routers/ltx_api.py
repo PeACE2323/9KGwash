@@ -25,9 +25,17 @@ def _norm_mode(raw) -> str:
     return "incr" if text in ("incr", "incremental", "delta", "增量") else "full"
 
 
-def _job_worker(lib_id: str, trigger: str, dry_run: bool | None, mode: str = "full") -> None:
+def _job_worker(
+    lib_id: str,
+    trigger: str,
+    dry_run: bool | None,
+    mode: str = "full",
+    auto_submit: bool | None = None,
+) -> None:
     try:
-        res = ltx.run_library_task(lib_id, trigger=trigger, dry_run=dry_run, mode=mode)
+        res = ltx.run_library_task(
+            lib_id, trigger=trigger, dry_run=dry_run, mode=mode, auto_submit=auto_submit
+        )
     except Exception as e:  # noqa: BLE001
         logger.error(f"🧩 [LTX] 扫描任务异常: {e}")
         res = {"ok": False, "error": str(e), "library_id": lib_id}
@@ -43,7 +51,13 @@ def _job_worker(lib_id: str, trigger: str, dry_run: bool | None, mode: str = "fu
         _job.update({"running": False, "result": res, "finished_at": time.time()})
 
 
-def _start_job(lib_id: str, trigger: str, dry_run: bool | None, mode: str = "full") -> tuple[bool, str]:
+def _start_job(
+    lib_id: str,
+    trigger: str,
+    dry_run: bool | None,
+    mode: str = "full",
+    auto_submit: bool | None = None,
+) -> tuple[bool, str]:
     with _job_lock:
         if _job.get("running"):
             return False, "已有扫描任务正在运行"
@@ -64,7 +78,7 @@ def _start_job(lib_id: str, trigger: str, dry_run: bool | None, mode: str = "ful
         )
     t = threading.Thread(
         target=_job_worker,
-        args=(lib_id, trigger, dry_run, mode),
+        args=(lib_id, trigger, dry_run, mode, auto_submit),
         name="ltx-scan",
         daemon=True,
     )
@@ -98,6 +112,7 @@ def get_config():
             },
             "has_token": bool(cfg.get("AVDB_TOKEN")),
             "has_key": bool(cfg.get("EMBY_KEY")),
+            "refresh": ltx_store.refresh_result(),
         }
     )
 
@@ -118,7 +133,7 @@ def save_config():
             if key in ("EMBY_KEY", "AVDB_TOKEN", "AVDB_PASS") and (raw == "" or raw.startswith("*")):
                 continue  # 保留旧值
             merged[key] = raw
-    for key in ("MARK_KEYWORDS", "SOURCE_SITES", "SITE_PRIORITY", "MAX_PER_RUN", "DRY_RUN", "LIBRARIES"):
+    for key in ("MARK_KEYWORDS", "SOURCE_SITES", "SITE_PRIORITY", "MAX_PER_RUN", "DRY_RUN", "EMBY_REFRESH_CRON", "LIBRARIES"):
         if key in data:
             merged[key] = data[key]
 
@@ -179,6 +194,7 @@ def libraries():
 # ---------------------------------------------------------------------------
 @bp.route("/scan", methods=["POST"])
 def scan():
+    """手动扫描单个媒体库：只扫描、不自动下载（下载走卡片「下载」或「批量下载」）。"""
     data = request.get_json(silent=True) or {}
     lib_id = str(data.get("library_id") or "").strip()
     if not lib_id:
@@ -187,7 +203,7 @@ def scan():
     if dry_run is not None:
         dry_run = bool(dry_run)
     mode = _norm_mode(data.get("mode"))
-    ok, err = _start_job(lib_id, "manual", dry_run, mode)
+    ok, err = _start_job(lib_id, "manual", dry_run, mode, auto_submit=False)
     if not ok:
         return jsonify({"ok": False, "error": err}), 409
     return jsonify({"ok": True, "job": _job_snapshot()})
@@ -195,7 +211,7 @@ def scan():
 
 @bp.route("/scan_all", methods=["POST"])
 def scan_all():
-    """把所有启用的媒体库依次排进任务（全量或增量）。"""
+    """把所有启用的媒体库依次排进任务（全量或增量），只扫描、不自动下载。"""
     data = request.get_json(silent=True) or {}
     mode = _norm_mode(data.get("mode"))
     mode_label = "全量" if mode == "full" else "增量"
@@ -208,13 +224,16 @@ def scan_all():
         dry_run = bool(dry_run)
 
     def worker():
+        last_res = None
         for lib in targets:
             try:
-                ltx.run_library_task(lib["id"], trigger="manual", dry_run=dry_run, mode=mode)
+                last_res = ltx.run_library_task(
+                    lib["id"], trigger="manual", dry_run=dry_run, mode=mode, auto_submit=False
+                )
             except Exception as e:  # noqa: BLE001
                 logger.error(f"🧩 [LTX] 媒体库「{lib.get('name') or lib['id']}」失败: {e}")
         with _job_lock:
-            _job.update({"running": False, "finished_at": time.time()})
+            _job.update({"running": False, "result": last_res, "finished_at": time.time()})
 
     with _job_lock:
         if _job.get("running"):
@@ -238,6 +257,49 @@ def scan_all():
 def _job_snapshot() -> dict:
     with _job_lock:
         return dict(_job)
+
+
+@bp.route("/refresh_emby", methods=["POST"])
+def refresh_emby_now():
+    """手动立即执行一次 Emby 刷新（同步资源 + 海报缓存，不查 avdb、不下载）。"""
+    cfg = ltx_store.current_ltx_config()
+    if not [lib for lib in cfg.get("LIBRARIES") or [] if lib.get("enabled")]:
+        return jsonify({"ok": False, "error": "没有启用的媒体库"}), 400
+
+    with _job_lock:
+        if _job.get("running"):
+            return jsonify({"ok": False, "error": "已有扫描或刷新任务正在运行"}), 409
+        _job.update(
+            {
+                "running": True,
+                "library_id": "__emby__",
+                "library_name": "Emby 媒体库刷新",
+                "started_at": time.time(),
+                "finished_at": 0,
+                "trigger": "manual",
+                "mode": "refresh",
+                "result": None,
+            }
+        )
+
+    def worker():
+        try:
+            res = ltx.refresh_emby(trigger="manual")
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"🧩 [LTX] Emby 刷新异常: {e}")
+            res = {"ok": False, "error": str(e)}
+            progress.finish("ltx", ok=False, message=str(e))
+        if progress.is_running("ltx"):
+            progress.finish(
+                "ltx",
+                ok=bool(res.get("ok")),
+                message=(res.get("error") or "") if res.get("ok") is False else "",
+            )
+        with _job_lock:
+            _job.update({"running": False, "result": res, "finished_at": time.time()})
+
+    threading.Thread(target=worker, name="ltx-refresh-emby", daemon=True).start()
+    return jsonify({"ok": True, "job": _job_snapshot()})
 
 
 @bp.route("/job", methods=["GET"])
@@ -265,6 +327,7 @@ def _row_of(key: str, it: dict) -> dict:
         "source_note": it.get("source_note", ""),
         "download_state": it.get("download_state", ""),
         "has_cover": bool(it.get("emby_id") or it.get("path")),
+        "cover_sig": it.get("cover_sig", ""),
         "updated_at": it.get("updated_at", 0),
     }
 
@@ -584,9 +647,10 @@ def download_batch():
 
 @bp.route("/reset", methods=["POST"])
 def reset():
-    """清空候选状态（不动配置）。"""
+    """清空候选状态与本地海报缓存（不动配置）。"""
     ltx_store.clear_state()
-    logger.info("🧩 [LTX] 候选状态已清空。")
+    ltx.clear_cover_cache()
+    logger.info("🧩 [LTX] 候选状态与海报缓存已清空。")
     return jsonify({"ok": True})
 
 
@@ -597,6 +661,7 @@ def state():
             "ok": True,
             "job": _job_snapshot(),
             "scheduler": ltx_store.scheduler_status(),
+            "refresh": ltx_store.refresh_result(),
             "scans": {
                 lib["id"]: ltx_store.scan_result(lib["id"])
                 for lib in ltx_store.current_ltx_config().get("LIBRARIES") or []

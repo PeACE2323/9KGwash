@@ -15,7 +15,7 @@
     deliver: { title: "文件投递", desc: "关键字改名 + 按规则投递到指定目录" },
     ltx: { title: "LTX 洗版", desc: "找出非 LTX 破解影片并从 avdb 补源" },
     washcfg: { title: "洗版权重", desc: "洗板对决的档位优先级与自定义关键字" },
-    config: { title: "运行配置", desc: "Webhook、运行模式与存储路径" },
+    config: { title: "运行配置", desc: "Webhook、Emby/avdb 连接、存储路径与备份" },
     logs: { title: "活动日志", desc: "洗板全过程实时输出" },
   };
 
@@ -204,8 +204,9 @@
       loadWeights();
     }
     if (name === "config") {
-      // 运行配置页：Webhook 状态 + 存储路径表单（需要 /api/status 回填）
+      // 运行配置页：Webhook 状态 + LTX 连接设置 + 存储路径表单 + 备份状态
       loadStatus();
+      loadLtxConfig();
       loadBackupStatus();
     }
     if (name === "hound" || name === "dedup") {
@@ -2905,7 +2906,7 @@
     if (kind) el.classList.add(kind);
   }
 
-  async function loadLtx() {
+  async function loadLtxConfig() {
     try {
       const cfgRes = await api("/api/ltx/config");
       if (cfgRes && cfgRes.config) {
@@ -2917,12 +2918,42 @@
         syncLtxLibFilter();
         updateLtxNavDot(cfgRes.config);
       }
+      renderLtxRefreshStatus(cfgRes && cfgRes.refresh);
+      return cfgRes;
+    } catch (e) {
+      ltxSetMsg("ltx-msg", "加载失败: " + e.message, "bad");
+      return null;
+    }
+  }
+
+  async function loadLtx() {
+    try {
+      await loadLtxConfig();
       await refreshLtxItems(1);
       // 若有任务在跑，接上轮询
       const st = await api("/api/ltx/state");
       if (st && st.job && st.job.running) startLtxPoll();
     } catch (e) {
       ltxSetMsg("ltx-msg", "加载失败: " + e.message, "bad");
+    }
+  }
+
+  function renderLtxRefreshStatus(info) {
+    const el = $("ltx-refresh-msg");
+    if (!el) return;
+    if (!info || !info.at) {
+      ltxSetMsg("ltx-refresh-msg", "尚未刷新", "");
+      return;
+    }
+    const when = new Date(info.at * 1000).toLocaleString();
+    if (info.ok === false) {
+      ltxSetMsg("ltx-refresh-msg", `上次刷新失败（${when}）：${info.error || ""}`, "bad");
+    } else {
+      ltxSetMsg(
+        "ltx-refresh-msg",
+        `上次刷新：${when} · 同步 ${info.items || 0} 部 · 更新海报 ${info.covers_updated || 0} 张 · 移除 ${info.removed || 0}`,
+        "ok"
+      );
     }
   }
 
@@ -2934,6 +2965,7 @@
     };
     set("ltx-emby-base", cfg.EMBY_BASE);
     set("ltx-emby-key", cfg.EMBY_KEY);
+    set("ltx-emby-refresh-cron", cfg.EMBY_REFRESH_CRON);
     set("ltx-avdb-base", cfg.AVDB_BASE);
     set("ltx-avdb-token", cfg.AVDB_TOKEN);
     set("ltx-avdb-user", cfg.AVDB_USER);
@@ -2945,10 +2977,11 @@
     if ($("ltx-dry-run")) $("ltx-dry-run").checked = cfg.DRY_RUN !== false;
   }
 
-  function collectLtxConfig() {
+  function collectLtxConnectionConfig() {
     return {
       EMBY_BASE: $("ltx-emby-base").value.trim(),
       EMBY_KEY: $("ltx-emby-key").value.trim(),
+      EMBY_REFRESH_CRON: $("ltx-emby-refresh-cron") ? $("ltx-emby-refresh-cron").value.trim() : "",
       AVDB_BASE: $("ltx-avdb-base").value.trim(),
       AVDB_TOKEN: $("ltx-avdb-token").value.trim(),
       AVDB_USER: $("ltx-avdb-user").value.trim(),
@@ -2958,14 +2991,13 @@
       SITE_PRIORITY: $("ltx-site-priority").value.trim(),
       MAX_PER_RUN: $("ltx-max-per-run").value.trim(),
       DRY_RUN: $("ltx-dry-run").checked,
-      LIBRARIES: collectLtxLibs(),
     };
   }
 
   async function saveLtx() {
     ltxSetMsg("ltx-msg", "保存中…");
     try {
-      const res = await apiPost("/api/ltx/config", collectLtxConfig());
+      const res = await apiPost("/api/ltx/config", collectLtxConnectionConfig());
       if (!res.ok) {
         ltxSetMsg("ltx-msg", res.error || "保存失败", "bad");
         return;
@@ -2977,7 +3009,7 @@
       syncLtxLibFilter();
       updateLtxNavDot(res.config);
       ltxSetMsg("ltx-msg", "已保存", "ok");
-      toast("LTX 配置已保存");
+      toast("连接设置已保存");
     } catch (e) {
       ltxSetMsg("ltx-msg", "保存失败: " + e.message, "bad");
     }
@@ -2986,8 +3018,9 @@
   function updateLtxNavDot(cfg) {
     const dot = $("nav-ltx-dot");
     if (!dot) return;
-    const any = (cfg.LIBRARIES || []).some((l) => l.enabled && ((l.cron_full || "").trim() || (l.cron_incr || "").trim()));
-    dot.style.display = any ? "" : "none";
+    const anyLib = (cfg.LIBRARIES || []).some((l) => l.enabled && ((l.cron_full || "").trim() || (l.cron_incr || "").trim()));
+    const anyRefresh = !!((cfg.EMBY_REFRESH_CRON || "").trim());
+    dot.style.display = anyLib || anyRefresh ? "" : "none";
   }
 
   async function ltxSelftest() {
@@ -2996,7 +3029,7 @@
     box.hidden = false;
     box.innerHTML = '<div class="empty-hint">正在连接 Emby 与 avdb…</div>';
     try {
-      const res = await apiPost("/api/ltx/selftest", collectLtxConfig());
+      const res = await apiPost("/api/ltx/selftest", collectLtxConnectionConfig());
       const r = (res && res.result) || {};
       const emby = r.emby || {};
       const avdb = r.avdb || {};
@@ -3054,7 +3087,6 @@
             judge: "path+avdb",
             sites: ltxSitesText(state.ltxCfg && state.ltxCfg.SOURCE_SITES) || "ltx, ltxjav",
             section: "",
-            auto_download: true,
             max_per_run: 0,
             cron_full: "",
             cron_incr: "",
@@ -3109,12 +3141,11 @@
           <label class="field"><span>资源站</span><input type="text" class="l-sites" value="${escapeHtml(ltxSitesText(lib.sites))}" placeholder="ltx, ltxjav"></label>
           <label class="field"><span>板块（可选）</span><input type="text" class="l-section" value="${escapeHtml(lib.section || "")}" placeholder="如 LTX破解；留空 = 不限板块"></label>
           <label class="field"><span>单次上限</span><input type="text" class="l-max" value="${lib.max_per_run || ""}" placeholder="0 = 用全局值"></label>
-          <label class="field"><span>全量 cron</span><input type="text" class="l-cron-full" value="${escapeHtml(lib.cron_full || "")}" placeholder="0 3 * * *"></label>
-          <label class="field"><span>增量 cron</span><input type="text" class="l-cron-incr" value="${escapeHtml(lib.cron_incr || "")}" placeholder="*/30 * * * *"></label>
+          <label class="field"><span>全量补全</span><input type="text" class="l-cron-full" value="${escapeHtml(lib.cron_full || "")}" placeholder="0 3 * * *"></label>
+          <label class="field"><span>增量补全</span><input type="text" class="l-cron-incr" value="${escapeHtml(lib.cron_incr || "")}" placeholder="*/30 * * * *"></label>
         </div>
         <div class="switch-row ltx-lib-switches">
-          <label class="switch-item"><input type="checkbox" class="l-auto"${lib.auto_download ? " checked" : ""}><span>自动下载</span></label>
-          <span class="ltx-dim ltx-cron-hint">cron 5 段：分 时 日 月 周，留空 = 不启用；例 <code>0 3 * * *</code> 每天 03:00、<code>*/30 * * * *</code> 每 30 分钟、<code>0 4 * * 1</code> 每周一 04:00</span>
+          <span class="ltx-dim ltx-cron-hint">cron 5 段（分 时 日 月 周）：填写则按计划自动扫描并提交补全下载，留空 = 关闭；例 <code>0 3 * * *</code> 每天 03:00、<code>*/30 * * * *</code> 每 30 分钟、<code>0 4 * * 1</code> 每周一 04:00</span>
         </div>`;
       row.querySelector(".l-del").addEventListener("click", () => {
         state.ltxLibs.splice(idx, 1);
@@ -3141,7 +3172,6 @@
         max_per_run: row.querySelector(".l-max").value.trim(),
         cron_full: row.querySelector(".l-cron-full").value.trim(),
         cron_incr: row.querySelector(".l-cron-incr").value.trim(),
-        auto_download: row.querySelector(".l-auto").checked,
       });
     });
     return out;
@@ -3150,7 +3180,7 @@
   async function saveLtxLibs() {
     ltxSetMsg("ltx-lib-msg", "保存中…");
     try {
-      const res = await apiPost("/api/ltx/config", collectLtxConfig());
+      const res = await apiPost("/api/ltx/config", { LIBRARIES: collectLtxLibs() });
       if (!res.ok) {
         ltxSetMsg("ltx-lib-msg", res.error || "保存失败", "bad");
         return;
@@ -3204,25 +3234,66 @@
     }
   }
 
+  async function triggerEmbyRefresh() {
+    const btn = $("ltx-refresh-emby-btn");
+    if (btn) btn.disabled = true;
+    ltxSetMsg("ltx-refresh-msg", "正在启动 Emby 刷新…", "");
+    try {
+      const res = await apiPost("/api/ltx/refresh_emby", {});
+      if (!res.ok) {
+        ltxSetMsg("ltx-refresh-msg", res.error || "刷新失败", "bad");
+        if (btn) btn.disabled = false;
+        return;
+      }
+      ltxSetMsg("ltx-refresh-msg", "Emby 刷新中…", "");
+      startLtxPoll();
+    } catch (e) {
+      ltxSetMsg("ltx-refresh-msg", "刷新失败: " + e.message, "bad");
+      if (btn) btn.disabled = false;
+    }
+  }
+
   function startLtxPoll() {
     if (state.ltxTimer) clearTimeout(state.ltxTimer);
     const tick = async () => {
       try {
         const res = await api("/api/ltx/state");
         const job = (res && res.job) || {};
+        const refreshBtn = $("ltx-refresh-emby-btn");
         if (job.running) {
           const secs = Math.max(0, Math.round(Date.now() / 1000 - (job.started_at || 0)));
-          ltxSetMsg("ltx-scan-msg", `扫描中：${job.library_name || ""}（${secs}s）`);
+          const label = job.mode === "refresh" ? "Emby 刷新中" : `扫描中：${job.library_name || ""}`;
+          ltxSetMsg("ltx-scan-msg", `${label}（${secs}s）`);
+          if (job.mode === "refresh") {
+            ltxSetMsg("ltx-refresh-msg", `Emby 刷新中（${secs}s）…`, "");
+            if (refreshBtn) refreshBtn.disabled = true;
+          }
           state.ltxTimer = setTimeout(tick, 2500);
           return;
         }
+        if (refreshBtn) refreshBtn.disabled = false;
+        if (res && res.refresh) renderLtxRefreshStatus(res.refresh);
         const r = job.result || {};
-        if (r && r.ok === false) {
+        if (job.mode === "refresh") {
+          if (r && r.ok === false) {
+            ltxSetMsg("ltx-scan-msg", "Emby 刷新失败：" + (r.error || ""), "bad");
+          } else if (r && r.ok) {
+            ltxSetMsg(
+              "ltx-scan-msg",
+              `Emby 刷新完成：同步 ${r.items || 0} 部 · 更新海报 ${r.covers_updated || 0} 张 · 移除 ${r.removed || 0}`,
+              "ok"
+            );
+            toast(`Emby 刷新完成：同步 ${r.items || 0} 部`);
+          } else {
+            ltxSetMsg("ltx-scan-msg", "");
+          }
+        } else if (r && r.ok === false) {
           ltxSetMsg("ltx-scan-msg", "扫描失败：" + (r.error || ""), "bad");
         } else if (r && r.ok) {
+          const tail = r.auto_submit ? ` · 提交 ${r.submitted}` : "";
           ltxSetMsg(
             "ltx-scan-msg",
-            `完成：扫描 ${r.scanned} · 已是 ${r.already} · 待补 ${r.candidates} · 找到 ${r.found} · 提交 ${r.submitted}`,
+            `扫描完成：处理 ${r.scanned} · 已是 ${r.already} · 待补 ${r.candidates} · 找到 ${r.found}${tail}`,
             "ok"
           );
         } else {
@@ -3230,6 +3301,7 @@
         }
         await refreshLtxItems();
       } catch (e) {
+        if ($("ltx-refresh-emby-btn")) $("ltx-refresh-emby-btn").disabled = false;
         ltxSetMsg("ltx-scan-msg", "轮询失败: " + e.message, "bad");
       }
     };
@@ -3513,7 +3585,7 @@
         const libName = it.library_name || "媒体库";
         const tagTail = it.is_ltx ? "LTX" : (it.source_site || "");
         const coverTag = tagTail ? `${libName} · ${tagTail}` : libName;
-        const coverUrl = `/api/ltx/cover/${encodeURIComponent(it.fanhao)}?v=${encodeURIComponent(it.emby_id || "1")}`;
+        const coverUrl = `/api/ltx/cover/${encodeURIComponent(it.fanhao)}?v=${encodeURIComponent(it.cover_sig || it.emby_id || "1")}`;
         const coverImg = it.has_cover
           ? `<img class="ltx-cover-img" src="${coverUrl}" alt="${fh}" loading="lazy" decoding="async">`
           : "";
@@ -3620,6 +3692,7 @@
     switchLtxTab(savedTab);
     if ($("ltx-save-btn")) $("ltx-save-btn").addEventListener("click", saveLtx);
     if ($("ltx-test-btn")) $("ltx-test-btn").addEventListener("click", ltxSelftest);
+    if ($("ltx-refresh-emby-btn")) $("ltx-refresh-emby-btn").addEventListener("click", triggerEmbyRefresh);
     if ($("ltx-fetch-libs-btn")) $("ltx-fetch-libs-btn").addEventListener("click", fetchLtxLibs);
     if ($("ltx-save-libs-btn")) $("ltx-save-libs-btn").addEventListener("click", saveLtxLibs);
     if ($("ltx-scan-full-btn")) $("ltx-scan-full-btn").addEventListener("click", () => scanAllLtx("full"));
@@ -3747,13 +3820,19 @@
     if (!progressTimer) progressTimer = setTimeout(progressTick, 250);
   }
 
-  // 进入页面时同步一次：扫描可能是别的标签页或定时任务起的
+  // 进入页面时同步一次：仅在后台任务仍在运行时显示实时进度条；
+  // 已结束（完成或失败）的历史快照在刷新网页后不再回显，自动保持隐藏。
   async function syncProgress(kind) {
     try {
       const res = await api(`/api/progress?kind=${encodeURIComponent(kind)}`);
       const snap = res && res.item;
-      paintProgress(kind, snap);
-      if (snap && snap.running) beginProgressWatch(kind);
+      if (snap && snap.running) {
+        paintProgress(kind, snap);
+        beginProgressWatch(kind);
+      } else if (!progressWatch.has(kind)) {
+        const el = progressNodes(kind);
+        if (el) el.root.hidden = true;
+      }
     } catch (e) {
       /* 静默：进度是锦上添花，失败不影响页面 */
     }

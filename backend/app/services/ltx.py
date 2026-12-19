@@ -15,8 +15,10 @@ avdb 的响应体在 OpenAPI 里全部声明为 ``{}``，所以这里所有解�
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import threading
 import time
 
 import requests
@@ -34,7 +36,7 @@ AVDB_GAP = 0.25
 # Emby 分页大小
 EMBY_PAGE = 200
 # 单个媒体库最多扫描多少个条目（防跑飞）
-MAX_SCAN_ITEMS = 20000
+MAX_SCAN_ITEMS = 100000
 
 # Emby 条目里代表「文件路径」的字段
 _PATH_KEYS = ("Path", "path")
@@ -609,19 +611,35 @@ def judge_item(cfg: dict, lib: dict, item: dict, status_map: dict | None = None)
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
+# 扫描 / 补全 / Emby 刷新都会改写同一份状态、共用同一条进度条，串行执行
+_task_lock = threading.RLock()
+
+
 def run_library_task(
     lib_id: str,
     trigger: str = "manual",
     dry_run: bool | None = None,
     mode: str = "full",
+    auto_submit: bool | None = None,
 ) -> dict:
-    """扫描一个媒体库：判定 → 查 avdb → 提交下载。
+    """扫描一个媒体库：判定 → 查 avdb →（仅补全任务）提交下载。
 
     ``mode``：``full`` 全量（重扫整库）或 ``incr`` 增量（只看状态里还没记录过的
     新条目，已记录过的直接跳过，适合高频定时）。
 
+    ``auto_submit``：是否自动提交下载。留空时按触发来源决定——
+    手动扫描（``manual``）只扫描不下载；定时补全（``schedule``）自动下载，
+    仍受「模拟运行」与「单次上限」约束。
+
     返回摘要 dict，异常情况放在 ``error`` 里，不抛给调用方。
     """
+    if auto_submit is None:
+        auto_submit = trigger == "schedule"
+    with _task_lock:
+        return _run_library_task(lib_id, trigger, dry_run, mode, bool(auto_submit))
+
+
+def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str, auto: bool) -> dict:
     mode = "incr" if str(mode or "").lower() in ("incr", "incremental", "delta") else "full"
     started = time.time()
     lib = ltx_store.find_library(lib_id)
@@ -634,9 +652,11 @@ def run_library_task(
         dry_run = bool(cfg.get("DRY_RUN", True))
     tag = "定时" if trigger == "schedule" else "手动"
     mode_label = "全量" if mode == "full" else "增量"
+    action_label = "补全" if auto else "扫描"
+    dry_hint = "（模拟运行）" if (auto and dry_run) else ""
     logger.info(
-        f"🧩 [LTX] [{tag}·{mode_label}] 开始扫描媒体库「{lib_name}」"
-        f"{'（模拟运行）' if dry_run else ''}..."
+        f"🧩 [LTX] [{tag}·{mode_label}{action_label}] 开始处理媒体库「{lib_name}」"
+        f"{dry_hint}..."
     )
     progress.begin("ltx", 0, phase=f"读取媒体库「{lib_name}」")
 
@@ -773,7 +793,6 @@ def run_library_task(
 
     # 查 avdb 是否有 LTX 资源
     per_run = int(lib.get("max_per_run") or 0) or int(cfg.get("MAX_PER_RUN") or 30)
-    auto = bool(lib.get("auto_download", True))
     submitted = 0
     found = 0
     details: list[dict] = []
@@ -858,7 +877,10 @@ def run_library_task(
             )
 
         if not auto:
-            details.append({"fanhao": key, "title": cand["title"], "state": "找到资源（未自动下载）", "note": title})
+            details.append({"fanhao": key, "title": cand["title"], "state": "找到资源（仅扫描，不自动下载）", "note": title})
+            continue
+        if not dry_run and (ltx_store.get_item(key).get("download_state") == "submitted"):
+            details.append({"fanhao": key, "title": cand["title"], "state": "已提交过（跳过）", "note": title})
             continue
         if submitted >= per_run:
             details.append({"fanhao": key, "title": cand["title"], "state": "找到资源（超出单次上限）", "note": title})
@@ -884,7 +906,7 @@ def run_library_task(
     elapsed = round(time.time() - started, 1)
     progress.update("ltx", current=len(candidates), detail=f"已查完 {len(candidates)} 个番号")
     logger.info(
-        f"🧩 [LTX] [{tag}·{mode_label}] 媒体库「{lib_name}」扫描结束："
+        f"🧩 [LTX] [{tag}·{mode_label}{action_label}] 媒体库「{lib_name}」结束："
         f"处理 {len(items)} 个条目，找到资源 {found} 个，提交下载 {submitted} 个，用时 {elapsed}s。"
     )
     ltx_store.set_scan_result(
@@ -893,6 +915,7 @@ def run_library_task(
         error="",
         trigger=trigger,
         mode=mode,
+        auto_submit=auto,
         scanned=len(items),
         total=total_items,
         skipped=skipped_known,
@@ -905,12 +928,13 @@ def run_library_task(
         details=details[:200],
     )
     ltx_store.save_state()
+    tail_msg = f"，提交 {submitted} 个" if auto else ""
     progress.finish(
         "ltx",
         ok=True,
         message=(
             f"「{lib_name}」处理 {len(items)} 个条目：已是 LTX {len(already)} 个，"
-            f"待补 {len(candidates)} 个，找到资源 {found} 个，提交 {submitted} 个"
+            f"待补 {len(candidates)} 个，找到资源 {found} 个{tail_msg}"
         ),
         current=len(candidates),
         total=len(candidates),
@@ -920,6 +944,7 @@ def run_library_task(
         "library_id": lib_id,
         "library_name": lib_name,
         "mode": mode,
+        "auto_submit": auto,
         "scanned": len(items),
         "total": total_items,
         "skipped": skipped_known,
@@ -942,7 +967,6 @@ def _default_lib(cfg: dict) -> dict:
         "judge": ltx_store.DEFAULT_JUDGE,
         "sites": list(cfg.get("SOURCE_SITES") or []),
         "section": "",
-        "auto_download": True,
         "max_per_run": 0,
         "cron_full": "",
         "cron_incr": "",
@@ -1083,40 +1107,331 @@ def _read_local_meta_cover(item_path: str) -> tuple[bytes, str] | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# 海报本地缓存（/config/ltx_covers/，只缓存 Emby 图片；绝不读写网盘挂载目录）
+# ---------------------------------------------------------------------------
+def cover_cache_dir() -> str:
+    return os.path.join(config.CONFIG_DIR, "ltx_covers")
+
+
+def cover_cache_path(key: str) -> str:
+    """番号 → 缓存文件名：可读前缀 + 短哈希，避免特殊字符与大小写冲突。"""
+    k = str(key or "").strip().upper()
+    safe = re.sub(r"[^A-Z0-9._-]", "_", k)[:80] or "X"
+    digest = hashlib.md5(k.encode("utf-8")).hexdigest()[:8]
+    return os.path.join(cover_cache_dir(), f"{safe}-{digest}.img")
+
+
+def _sniff_mime(data: bytes) -> str:
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[:4] == b"GIF8":
+        return "image/gif"
+    return "image/jpeg"
+
+
+def _read_cover_cache(key: str) -> tuple[bytes, str] | None:
+    fp = cover_cache_path(key)
+    try:
+        if not os.path.isfile(fp):
+            return None
+        size = os.path.getsize(fp)
+        if size <= 0 or size > _COVER_MAX_BYTES:
+            return None
+        with open(fp, "rb") as f:
+            data = f.read()
+        return data, _sniff_mime(data)
+    except OSError:
+        return None
+
+
+def _write_cover_cache(key: str, data: bytes) -> bool:
+    if not data or len(data) > _COVER_MAX_BYTES:
+        return False
+    fp = cover_cache_path(key)
+    tmp = fp + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(fp), exist_ok=True)
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, fp)
+        return True
+    except OSError:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def _remove_cover_cache(key: str) -> bool:
+    fp = cover_cache_path(key)
+    try:
+        if os.path.isfile(fp):
+            os.remove(fp)
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def clear_cover_cache() -> int:
+    """清空 /config/ltx_covers/ 下的全部缓存图片。"""
+    cdir = cover_cache_dir()
+    if not os.path.isdir(cdir):
+        return 0
+    removed = 0
+    try:
+        for name in os.listdir(cdir):
+            if not name.endswith(".img"):
+                continue
+            try:
+                os.remove(os.path.join(cdir, name))
+                removed += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return removed
+
+
+def _cover_sig(item: dict) -> str:
+    """根据 Emby 图片标签生成轻量签名，用于增量判断是否需要重新拉取海报。"""
+    emby_id = str(_first(item, "Id", "id", default="") or "").strip()
+    if not emby_id:
+        return ""
+    parts = [emby_id]
+    btags = _first(item, "BackdropImageTags", "backdrop_image_tags")
+    if isinstance(btags, list) and btags:
+        parts.append(f"b:{btags[0]}")
+    itags = _first(item, "ImageTags", "image_tags")
+    if isinstance(itags, dict):
+        for k in ("Thumb", "Primary"):
+            v = itags.get(k)
+            if v:
+                parts.append(f"{k[0].lower()}:{v}")
+    return hashlib.md5("|".join(parts).encode("utf-8")).hexdigest()[:12]
+
+
+def _download_emby_cover(cfg: dict, emby_id: str) -> tuple[bytes, str] | None:
+    base = str(cfg.get("EMBY_BASE") or "").rstrip("/")
+    emby_key = str(cfg.get("EMBY_KEY") or "").strip()
+    if not (base and emby_key and _EMBY_ID_RE.match(str(emby_id or ""))):
+        return None
+    headers = {"X-Emby-Token": emby_key}
+    endpoints = (
+        f"{base}/Items/{emby_id}/Images/Backdrop/0?maxWidth=640&quality=82",
+        f"{base}/Items/{emby_id}/Images/Thumb/0?maxWidth=640&quality=82",
+        f"{base}/Items/{emby_id}/Images/Primary?maxWidth=640&quality=82",
+    )
+    for url in endpoints:
+        try:
+            r = requests.get(url, headers=headers, timeout=6)
+        except Exception:  # noqa: BLE001
+            break
+        if r.status_code != 200 or not r.content:
+            continue
+        ctype = (r.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if not ctype.startswith("image/"):
+            continue
+        return r.content, ctype
+    return None
+
+
 def fetch_cover(fanhao_key: str) -> tuple[bytes, str] | None:
-    """代理获取影片封面（优先 Emby 横图/海报，回退本地元数据目录）。"""
+    """获取影片封面：优先读本地缓存 → Emby 代理并落盘缓存 → 本地元数据目录。"""
     key = str(fanhao_key or "").strip()
     if not key:
         return None
     item = ltx_store.get_item(key) or ltx_store.get_item(key.upper())
     if not item:
         return None
+    canon_key = str(item.get("fanhao") or key).strip().upper()
+
+    cached = _read_cover_cache(canon_key)
+    if cached is not None:
+        return cached
 
     cfg = ltx_store.current_ltx_config()
     emby_id = str(item.get("emby_id") or "").strip()
-    base = str(cfg.get("EMBY_BASE") or "").rstrip("/")
-    emby_key = str(cfg.get("EMBY_KEY") or "").strip()
-
-    if base and emby_key and _EMBY_ID_RE.match(emby_id):
-        headers = {"X-Emby-Token": emby_key}
-        endpoints = (
-            f"{base}/Items/{emby_id}/Images/Backdrop/0?maxWidth=640&quality=82",
-            f"{base}/Items/{emby_id}/Images/Thumb/0?maxWidth=640&quality=82",
-            f"{base}/Items/{emby_id}/Images/Primary?maxWidth=640&quality=82",
-        )
-        for url in endpoints:
-            try:
-                r = requests.get(url, headers=headers, timeout=6)
-            except Exception:  # noqa: BLE001
-                break
-            if r.status_code != 200 or not r.content:
-                continue
-            ctype = (r.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-            if not ctype.startswith("image/"):
-                continue
-            return r.content, ctype
+    got = _download_emby_cover(cfg, emby_id)
+    if got is not None:
+        _write_cover_cache(canon_key, got[0])
+        return got
 
     return _read_local_meta_cover(str(item.get("path") or ""))
+
+
+# ---------------------------------------------------------------------------
+# Emby 媒体库同步 + 海报缓存刷新（不查 avdb、不触发下载）
+# ---------------------------------------------------------------------------
+def refresh_emby(trigger: str = "manual") -> dict:
+    """同步所有启用媒体库的条目与海报缓存（绝不读取网盘挂载目录）。"""
+    with _task_lock:
+        return _refresh_emby(trigger)
+
+
+def _refresh_emby(trigger: str) -> dict:
+    started = time.time()
+    tag = "定时" if trigger == "schedule" else "手动"
+    cfg = ltx_store.current_ltx_config()
+    targets = [lib for lib in cfg.get("LIBRARIES") or [] if lib.get("enabled")]
+    if not targets:
+        err = "没有启用的媒体库"
+        logger.warning(f"🧩 [LTX] [{tag}·Emby 刷新] 跳过：{err}。")
+        ltx_store.set_refresh_result(ok=False, error=err, trigger=trigger, items=0, covers_updated=0, removed=0)
+        ltx_store.save_state()
+        progress.finish("ltx", ok=False, message=err)
+        return {"ok": False, "error": err, "libraries": 0, "items": 0, "covers_updated": 0, "removed": 0}
+
+    logger.info(f"🧩 [LTX] [{tag}·Emby 刷新] 开始同步 {len(targets)} 个媒体库的条目与海报缓存...")
+    progress.begin("ltx", 0, phase="Emby 刷新：读取媒体库")
+
+    existing = ltx_store.all_items()
+    seen_all: set[str] = set()
+    ok_libs: list[tuple[str, str]] = []
+    errors: list[str] = []
+    all_libs_ok = True
+    summary = {
+        "libraries": len(targets),
+        "items": 0,
+        "covers_updated": 0,
+        "covers_cached": 0,
+        "removed": 0,
+    }
+
+    for lib_idx, lib in enumerate(targets, 1):
+        lib_id = lib["id"]
+        lib_name = lib.get("name") or lib_id
+        emby_list, err = emby_items(cfg, lib_id)
+        if err:
+            all_libs_ok = False
+            errors.append(f"「{lib_name}」{err}")
+            logger.error(f"🧩 [LTX] [{tag}·Emby 刷新] 读取媒体库「{lib_name}」失败: {err}")
+            continue
+
+        progress.update(
+            "ltx",
+            total=len(emby_list),
+            current=0,
+            phase=f"Emby 刷新「{lib_name}」（{lib_idx}/{len(targets)}）",
+            detail=f"共 {len(emby_list)} 个条目，同步条目与海报缓存…",
+        )
+        # 刷新时不调用 avdb，用 path+tags 重新判定本地特征，并保留已有 avdb:* 结论
+        eval_lib = dict(lib)
+        if eval_lib.get("judge") in ("path+avdb", "all"):
+            eval_lib["judge"] = "all" if eval_lib.get("judge") == "all" else "path"
+        seen_lib: set[str] = set()
+        for idx, it in enumerate(emby_list, 1):
+            info = judge_item(cfg, eval_lib, it, status_map=None)
+            key = info["key"]
+            if not key:
+                continue
+            seen_lib.add(key)
+            old = existing.get(key) or ltx_store.get_item(key)
+            old_hits = [str(h) for h in (old.get("judge_hits") or [])]
+            kept_avdb = [h for h in old_hits if h.lower().startswith("avdb:")]
+            merged_hits: list[str] = []
+            for h in list(info["hits"]) + kept_avdb:
+                if h and h not in merged_hits:
+                    merged_hits.append(h)
+
+            sig = _cover_sig(it)
+            old_sig = str(old.get("cover_sig") or "")
+            ltx_store.upsert_item(
+                key,
+                title=info["title"],
+                path=info["path"],
+                kind=info["kind"],
+                emby_id=info["emby_id"],
+                library_id=lib_id,
+                library_name=lib_name,
+                is_ltx=bool(merged_hits),
+                judge_hits=merged_hits,
+                tags=info["tags"][:12],
+                cover_sig=sig,
+            )
+
+            # 海报缓存增量同步：仅当本地缓存不存在或 Emby 图片签名变化时重新拉取
+            emby_id = info["emby_id"]
+            if emby_id and _EMBY_ID_RE.match(emby_id):
+                cache_exists = os.path.isfile(cover_cache_path(key))
+                if not cache_exists or (sig and sig != old_sig):
+                    got = _download_emby_cover(cfg, emby_id)
+                    if got is not None and _write_cover_cache(key, got[0]):
+                        summary["covers_updated"] += 1
+                elif cache_exists:
+                    summary["covers_cached"] += 1
+
+            if idx % 25 == 0 or idx == len(emby_list):
+                progress.update(
+                    "ltx",
+                    current=idx,
+                    detail=(
+                        f"「{lib_name}」已同步 {idx}/{len(emby_list)}"
+                        f" · 新缓存海报 {summary['covers_updated']} 张"
+                    ),
+                )
+
+        summary["items"] += len(seen_lib)
+        seen_all.update(seen_lib)
+        ok_libs.append((lib_id, lib_name))
+
+    # 读取成功的库里、Emby 已经没有的番号：从候选里移除，连同封面缓存。
+    # 统一放在所有库读完之后做，避免番号从 A 库挪到 B 库时被误删。
+    current = ltx_store.all_items()
+    for lib_id, lib_name in ok_libs:
+        gone = [k for k, v in current.items() if v.get("library_id") == lib_id and k not in seen_all]
+        if gone:
+            summary["removed"] += ltx_store.remove_items(gone)
+            for k in gone:
+                _remove_cover_cache(k)
+            logger.info(
+                f"🧩 [LTX] [{tag}·Emby 刷新] 媒体库「{lib_name}」移除 {len(gone)} 个已不在 Emby 的番号。"
+            )
+
+    # 所有启用库都读取成功时，顺手清理残留的孤儿海报缓存文件
+    if all_libs_ok:
+        cdir = cover_cache_dir()
+        if os.path.isdir(cdir):
+            valid_files = {os.path.basename(cover_cache_path(k)) for k in ltx_store.all_items()}
+            try:
+                for name in os.listdir(cdir):
+                    if name.endswith(".img") and name not in valid_files:
+                        try:
+                            os.remove(os.path.join(cdir, name))
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+
+    elapsed = round(time.time() - started, 1)
+    err_text = "；".join(errors)
+    ltx_store.set_refresh_result(
+        ok=all_libs_ok,
+        error=err_text,
+        trigger=trigger,
+        elapsed=elapsed,
+        **summary,
+    )
+    ltx_store.save_state()
+
+    msg = (
+        f"Emby 刷新完成：同步 {summary['items']} 个条目，"
+        f"更新海报 {summary['covers_updated']} 张，"
+        f"移除已删 {summary['removed']} 个"
+        f"（{elapsed}s）"
+    )
+    if not all_libs_ok:
+        msg = f"Emby 刷新部分失败：{err_text}（已同步 {summary['items']} 个条目）"
+    logger.info(f"🧩 [LTX] [{tag}·Emby 刷新] {msg}")
+    progress.finish("ltx", ok=all_libs_ok, message=msg)
+    return {"ok": all_libs_ok, "error": err_text, "elapsed": elapsed, **summary}
 
 
 # ---------------------------------------------------------------------------

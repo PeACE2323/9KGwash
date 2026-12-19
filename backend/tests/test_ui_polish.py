@@ -221,7 +221,7 @@ check("/api/weight 200", r_weight.status_code == 200 and (r_weight.get_json() or
 
 # ===========================================================================
 print("\n=== F. 防缓存响应头与构建日期时区 ===")
-check("版本号已升至 9.30.0", BASE_VERSION == "9.30.0", BASE_VERSION)
+check("版本号已升至 9.31.0", BASE_VERSION == "9.31.0", BASE_VERSION)
 
 cc_home = r_home.headers.get("Cache-Control", "")
 check("首页响应含 no-store 与 no-cache", "no-store" in cc_home and "no-cache" in cc_home, cc_home)

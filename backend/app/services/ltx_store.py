@@ -22,8 +22,17 @@ logger = categorized("ltx")
 LTX_CONFIG_FILE = os.path.join(app_config.CONFIG_DIR, "ltx.json")
 LTX_STATE_FILE = os.path.join(app_config.CONFIG_DIR, "ltx_state.json")
 
-# 状态文件最多保留多少条番号记录（超出按 updated_at 淘汰）
-MAX_STATE_ITEMS = 3000
+# 状态文件最多保留多少条番号记录（超出按 updated_at 淘汰）。
+# 只是防失控的安全阀：曾经设成 3000，媒体库超过 3000 部时会把多出来的
+# 番号悄悄淘汰掉（候选「全部」卡在 3000，增量扫描还会反复把它们当新条目）。
+# 已从 Emby 删除的条目由「Emby 定时刷新」负责清理，不靠这里淘汰。
+MAX_STATE_ITEMS = 200000
+
+MODE_LABELS = {
+    "full": "全量补全",
+    "incr": "增量补全",
+    "refresh": "Emby 刷新",
+}
 
 # 判定策略（决定「这个条目已经是 LTX 版了吗」用哪几级判据）
 JUDGE_MODES = ("path", "path+tags", "path+avdb", "all")
@@ -48,6 +57,8 @@ DEFAULT_LTX_CONFIG = {
     "MAX_PER_RUN": 30,
     # 模拟运行：只扫描匹配、不真正提交下载
     "DRY_RUN": True,
+    # Emby 定时刷新计划（cron，空 = 关闭）：同步媒体库条目 + 海报缓存，不查 avdb、不下载
+    "EMBY_REFRESH_CRON": "",
     # 每个媒体库一条策略
     "LIBRARIES": [],
 }
@@ -358,9 +369,10 @@ def normalize_library(raw: dict, idx: int = 0) -> dict | None:
         "judge": judge,
         "sites": _norm_sites(raw.get("sites")),
         "section": str(raw.get("section") or "").strip(),
-        "auto_download": bool(raw.get("auto_download", True)),
         "max_per_run": max_per_run,
-        # 全量 / 增量 各自的 cron（空 = 不启用该模式）
+        # 全量补全 / 增量补全 各自的 cron（空 = 关闭该补全任务）。
+        # 字段名沿用旧的 cron_full / cron_incr，老配置原样迁移；
+        # 旧的 auto_download 开关已移除：手动扫描只扫不下，补全任务到点自动下载。
         "cron_full": cron_full,
         "cron_incr": cron_incr,
     }
@@ -386,6 +398,7 @@ def normalize_ltx_config(raw: dict) -> dict:
     except (TypeError, ValueError):
         out["MAX_PER_RUN"] = 30
     out["DRY_RUN"] = bool(out.get("DRY_RUN", True))
+    out["EMBY_REFRESH_CRON"] = str(out.get("EMBY_REFRESH_CRON") or "").strip()
 
     libs: list[dict] = []
     seen: set[str] = set()
@@ -416,8 +429,16 @@ def save_ltx_config(raw: dict) -> tuple[bool, dict | str]:
     with _lock:
         cfg = normalize_ltx_config(raw)
         # cron 写错就整体拒绝：存进去只会让定时静默失效，不如当场报错
+        refresh_expr = cfg.get("EMBY_REFRESH_CRON") or ""
+        if refresh_expr:
+            ok, err = cron_valid(refresh_expr)
+            if not ok:
+                return False, (
+                    f"Emby 定时刷新计划 cron 无效：{err}"
+                    f"（写法示例：0 4 * * * 表示每天 04:00）"
+                )
         for lib in cfg.get("LIBRARIES") or []:
-            for field, label in (("cron_full", "全量"), ("cron_incr", "增量")):
+            for field, label in (("cron_full", "全量补全"), ("cron_incr", "增量补全")):
                 expr = lib.get(field) or ""
                 if not expr:
                     continue
@@ -459,7 +480,7 @@ def masked_config() -> dict:
 # 状态（候选 / 历史 / 定时去重）
 # ---------------------------------------------------------------------------
 def _empty_state() -> dict:
-    return {"items": {}, "scans": {}, "sched": {}, "token": {"value": "", "at": 0}}
+    return {"items": {}, "scans": {}, "sched": {}, "token": {"value": "", "at": 0}, "refresh": {}}
 
 
 def load_state() -> dict:
@@ -530,6 +551,32 @@ def scan_result(lib_id: str) -> dict:
         return dict((load_state().get("scans") or {}).get(str(lib_id)) or {})
 
 
+def remove_items(keys: list[str]) -> int:
+    """从状态中移除指定番号，返回实际移除条数。"""
+    removed = 0
+    with _lock:
+        items = load_state().get("items") or {}
+        for k in keys:
+            kk = str(k or "").strip()
+            if kk and kk in items:
+                items.pop(kk, None)
+                removed += 1
+    return removed
+
+
+def set_refresh_result(**fields) -> None:
+    """记录最近一次 Emby 刷新的结果（前端展示「上次刷新」）。"""
+    with _lock:
+        cur = dict(fields)
+        cur["at"] = time.time()
+        load_state()["refresh"] = cur
+
+
+def refresh_result() -> dict:
+    with _lock:
+        return dict(load_state().get("refresh") or {})
+
+
 def clear_state() -> None:
     """清空候选与扫描结果，保留 Token 缓存与定时去重记录。"""
     with _lock:
@@ -587,10 +634,22 @@ def _sched_fire(lib: dict, mode: str, expr: str) -> None:
         logger.error(f"🧩 [LTX 定时] 媒体库「{name}」{label}扫描失败: {e}")
 
 
+def _sched_fire_refresh(expr: str) -> None:
+    """到点后在独立线程里同步 Emby 媒体库条目与海报缓存。"""
+    logger.info(f"🧩 [LTX 定时] 命中 Emby 刷新 cron「{expr}」，开始同步媒体库资源与海报缓存。")
+    try:
+        from . import ltx  # 惰性导入，避免循环依赖
+
+        ltx.refresh_emby(trigger="schedule")
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"🧩 [LTX 定时] Emby 定时刷新失败: {e}")
+
+
 def _sched_tick() -> None:
     cfg = load_ltx_config()
     libs = cfg.get("LIBRARIES") or []
-    if not libs:
+    refresh_expr = str(cfg.get("EMBY_REFRESH_CRON") or "").strip()
+    if not libs and not refresh_expr:
         return
     now = time.localtime()
     day = time.strftime("%Y-%m-%d", now)
@@ -604,9 +663,23 @@ def _sched_tick() -> None:
         sched.pop(k, None)
     dirty = bool(stale)
 
-    for lib in libs:
-        if not lib.get("enabled"):
-            continue
+    enabled_libs = [lib for lib in libs if lib.get("enabled")]
+    if refresh_expr and enabled_libs:
+        spec, _err = cron_parse(refresh_expr)
+        if spec and _spec_match(spec, now):
+            slot = f"__emby__|refresh|{minute_key}"
+            if not sched.get(slot):
+                sched[slot] = day
+                dirty = True
+                _sched_state["last_fire"] = f"Emby 刷新 @ {minute_key}"
+                threading.Thread(
+                    target=_sched_fire_refresh,
+                    args=(refresh_expr,),
+                    name="ltx-cron-refresh",
+                    daemon=True,
+                ).start()
+
+    for lib in enabled_libs:
         for mode, field in (("full", "cron_full"), ("incr", "cron_incr")):
             expr = str(lib.get(field) or "").strip()
             if not expr:
@@ -649,35 +722,41 @@ def stop_scheduler() -> None:
 
 def scheduler_status() -> dict:
     cfg = load_ltx_config()
-    nexts = []
-    now = time.time()
+    plans: list[tuple[str, str, str, str]] = []
+    refresh_expr = str(cfg.get("EMBY_REFRESH_CRON") or "").strip()
+    if refresh_expr:
+        plans.append(("__emby__", "Emby 媒体库", "refresh", refresh_expr))
     for lib in cfg.get("LIBRARIES") or []:
         if not lib.get("enabled"):
             continue
         for mode, field in (("full", "cron_full"), ("incr", "cron_incr")):
             expr = str(lib.get(field) or "").strip()
-            if not expr:
-                continue
-            ok, err = cron_valid(expr)
-            item = {
-                "library_id": lib["id"],
-                "library_name": lib.get("name") or lib["id"],
-                "mode": mode,
-                "mode_label": "全量" if mode == "full" else "增量",
-                "cron": expr,
-                "valid": ok,
-                "error": err,
-                "next_at": 0,
-                "time": "",
-                "in_minutes": 0,
-            }
-            if ok:
-                ts = cron_next(expr, now)
-                if ts:
-                    item["next_at"] = int(ts)
-                    item["time"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
-                    item["in_minutes"] = int(round((ts - now) / 60))
-            nexts.append(item)
+            if expr:
+                plans.append((lib["id"], lib.get("name") or lib["id"], mode, expr))
+
+    nexts = []
+    now = time.time()
+    for lib_id, lib_name, mode, expr in plans:
+        ok, err = cron_valid(expr)
+        item = {
+            "library_id": lib_id,
+            "library_name": lib_name,
+            "mode": mode,
+            "mode_label": MODE_LABELS.get(mode, mode),
+            "cron": expr,
+            "valid": ok,
+            "error": err,
+            "next_at": 0,
+            "time": "",
+            "in_minutes": 0,
+        }
+        if ok:
+            ts = cron_next(expr, now)
+            if ts:
+                item["next_at"] = int(ts)
+                item["time"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+                item["in_minutes"] = int(round((ts - now) / 60))
+        nexts.append(item)
     # 写错的表达式排在最前面，方便一眼看到
     nexts.sort(key=lambda x: (x["valid"], x["next_at"] or 10 ** 12))
     return {

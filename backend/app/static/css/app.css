@@ -3705,6 +3705,17 @@ html[data-theme="light"] .subnav-item:hover {
   gap: 10px;
   flex-wrap: wrap;
 }
+.ltx-refresh-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-height: 36px;
+}
+.ltx-refresh-row .status-msg {
+  font-size: 12.5px;
+  line-height: 1.4;
+}
 @media (max-width: 640px) {
   .config-submit-row .btn { width: 100%; }
   .ltx-toolbar-spacer { display: none; }
