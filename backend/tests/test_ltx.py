@@ -646,6 +646,34 @@ def section_g():
         time.sleep(0.02)
     check("G38 筛选批量完成", st.get("done") == 1 and st.get("ok") == 1)
 
+    # 预览校验 & 无资源跳过
+    r_pre = c.post(
+        "/api/ltx/download_batch",
+        json={"fanhaos": ["ABP-000", "ABP-002", "ABP-003", "ABP-006"], "preview": True, "dry_run": True},
+    )
+    jp = r_pre.get_json() or {}
+    check(
+        "G39 预览返回可下载数与跳过明细",
+        r_pre.status_code == 200
+        and jp.get("ok") is True
+        and jp.get("preview") is True
+        and jp.get("total") == 1
+        and jp.get("skipped") == 3
+        and jp.get("skipped_ltx") == 1
+        and jp.get("skipped_submitted") == 1
+        and jp.get("skipped_none") == 1,
+        str(jp),
+    )
+    st_after_pre = c.get("/api/ltx/batch").get_json()["batch"]
+    check("G40 预览不会启动批量任务", st_after_pre.get("running") is False and st_after_pre.get("done") == 1)
+    r_none = c.post("/api/ltx/download_batch", json={"fanhaos": ["ABP-003"], "preview": True})
+    jn = r_none.get_json() or {}
+    check(
+        "G41 无资源单独提交被拦截并返回 skipped_none",
+        r_none.status_code == 400 and jn.get("skipped_none") == 1 and "无资源" in (jn.get("error") or ""),
+        str(jn),
+    )
+
 
 # ---------------------------------------------------------------------------
 # H. 前端结构
@@ -717,7 +745,42 @@ def section_h():
     check("H39d LTX 视图不再包含连接设置凭据输入框", 'id="ltx-emby-base"' not in ltx_block and 'id="ltx-avdb-base"' not in ltx_block)
     check("H39e 移除自动下载复选框，改为全量补全/增量补全", 'class="l-auto"' not in js and "全量补全" in js and "增量补全" in js)
     check("H39f 进入运行配置页时联动加载 LTX 连接设置", 'if (name === "config") {' in js and "loadLtxConfig();" in js)
-    check("H40 二级目录容器", 'id="ltx-subnav"' in html and 'class="subnav"' in html)
+    check("H40 二级目录容器", 'id="ltx-subnav"' in html and 'nav-sub' in html)
+    i_nav = html.find('id="nav"')
+    nav_block = html[i_nav : html.find("</nav>", i_nav)]
+    check(
+        "H40b 二级目录已移入侧边栏且不再位于 LTX 视图内",
+        'id="ltx-subnav"' in nav_block and 'id="ltx-subnav"' not in ltx_block,
+    )
+    i_tb = ltx_block.find('id="ltx-task-toolbar"')
+    tb_block = ltx_block[i_tb : ltx_block.find("</div>\n\n          <div class=\"ltx-status-strip\"", i_tb)]
+    check(
+        "H40c 快捷筛选胶囊与搜索及操作按钮在同一工具栏内",
+        all(
+            tok in tb_block
+            for tok in (
+                'id="ltx-search"',
+                'id="ltx-counts"',
+                'id="ltx-refresh-btn"',
+                'id="ltx-scan-full-btn"',
+                'id="ltx-scan-incr-btn"',
+                'id="ltx-select-page-btn"',
+                'id="ltx-batch-btn"',
+            )
+        ),
+    )
+    p_incr = tb_block.find('id="ltx-scan-incr-btn"')
+    p_sel = tb_block.find('id="ltx-select-page-btn"')
+    p_batch = tb_block.find('id="ltx-batch-btn"')
+    check("H40d 全选本页按钮位于增量扫描与批量下载之间", 0 <= p_incr < p_sel < p_batch, (p_incr, p_sel, p_batch))
+    check("H40e LTX 页面不再写入 Emby 刷新完成消息", "Emby 刷新完成" not in js.split("function pollEmbyRefresh")[0] and 'ltxSetMsg("ltx-scan-msg", `Emby' not in js and 'ltxSetMsg(\n              "ltx-scan-msg",\n              `Emby' not in js)
+    check(
+        "H40f 前端包含全选本页与批量下载预览确认弹窗",
+        "function toggleLtxSelectPage(" in js
+        and "ltxSelected" in js
+        and "preview: true" in js
+        and 'confirmDialog("确认批量下载"' in js,
+    )
     check(
         "H41 两个子页签",
         'data-ltx-tab="task"' in html and 'data-ltx-tab="settings"' in html,

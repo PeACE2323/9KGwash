@@ -68,6 +68,14 @@
           <span class="nav-icon">🧩</span><span class="nav-label">LTX 洗版</span>
           <span class="nav-dot" id="nav-ltx-dot" title="定时扫描已开启" style="display:none"></span>
         </button>
+        <div class="nav-sub" id="ltx-subnav" role="tablist" aria-label="LTX 洗版子页">
+          <button type="button" class="nav-subitem subnav-item is-active" data-ltx-tab="task" role="tab" aria-selected="true">
+            <span class="nav-icon">🎯</span><span class="nav-label">扫描与候选</span>
+          </button>
+          <button type="button" class="nav-subitem subnav-item" data-ltx-tab="settings" role="tab" aria-selected="false">
+            <span class="nav-icon">⚙️</span><span class="nav-label">媒体库策略</span>
+          </button>
+        </div>
         <button class="nav-item" data-view="washcfg">
           <span class="nav-icon">⚖️</span><span class="nav-label">洗版权重</span>
         </button>
@@ -397,14 +405,9 @@
 
         <!-- ---------- 视图：LTX 洗版 ---------- -->
         <section class="view" id="view-ltx">
-          <!-- 顶栏：二级目录 + 任务工具栏 -->
-          <div class="ltx-head-bar">
-            <div class="subnav" id="ltx-subnav" role="tablist" aria-label="LTX 洗版子页">
-              <button type="button" class="subnav-item is-active" data-ltx-tab="task" role="tab" aria-selected="true">🎯 扫描与候选</button>
-              <button type="button" class="subnav-item" data-ltx-tab="settings" role="tab" aria-selected="false">⚙️ 媒体库策略</button>
-            </div>
-
-            <div class="ltx-toolbar" id="ltx-task-toolbar">
+          <!-- 顶栏：搜索 + 媒体库 + 快捷筛选 + 操作按钮（同一行） -->
+          <div class="ltx-head-bar ltx-metrics-bar" id="ltx-task-toolbar">
+            <div class="ltx-toolbar">
               <select id="ltx-filter" class="ltx-filter" aria-label="筛选候选" hidden>
                 <option value="">全部番号</option>
                 <option value="todo">可补（有资源未提交）</option>
@@ -422,14 +425,21 @@
               <select id="ltx-lib-filter" class="ltx-lib-filter" aria-label="筛选媒体库">
                 <option value="">全部媒体库</option>
               </select>
+              <div class="ltx-counts ltx-pill-bar" id="ltx-counts" role="tablist" aria-label="候选状态筛选"></div>
               <span class="ltx-toolbar-spacer"></span>
-              <span class="status-msg" id="ltx-scan-msg"></span>
-              <span class="status-msg" id="ltx-batch-msg"></span>
-              <button class="btn btn-ghost btn-sm" id="ltx-refresh-btn">🔄 刷新</button>
-              <button class="btn btn-primary btn-sm" id="ltx-scan-full-btn">🔍 全量扫描</button>
-              <button class="btn btn-ghost btn-sm" id="ltx-scan-incr-btn">⚡ 增量扫描</button>
-              <button class="btn btn-ghost btn-sm" id="ltx-batch-btn">⬇️ 批量下载</button>
+              <div class="ltx-actions">
+                <button class="btn btn-ghost btn-sm" id="ltx-refresh-btn">🔄 刷新</button>
+                <button class="btn btn-primary btn-sm" id="ltx-scan-full-btn">🔍 全量扫描</button>
+                <button class="btn btn-ghost btn-sm" id="ltx-scan-incr-btn">⚡ 增量扫描</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="ltx-select-page-btn">☑️ 全选本页</button>
+                <button class="btn btn-ghost btn-sm" id="ltx-batch-btn">⬇️ 批量下载</button>
+              </div>
             </div>
+          </div>
+
+          <div class="ltx-status-strip" id="ltx-status-strip" hidden>
+            <span class="status-msg" id="ltx-scan-msg"></span>
+            <span class="status-msg" id="ltx-batch-msg"></span>
           </div>
 
           <div class="ltx-pane" data-ltx-pane="settings" hidden>
@@ -459,10 +469,6 @@
           <div class="ltx-pane" data-ltx-pane="task">
           <!-- 扫描与候选：海报墙 -->
           <div class="card card-fill ltx-wall-card">
-            <div class="ltx-metrics-bar">
-              <div class="ltx-counts ltx-pill-bar" id="ltx-counts" role="tablist" aria-label="候选状态筛选"></div>
-              <div class="ltx-sync-meta" id="ltx-sync-meta"></div>
-            </div>
             <div class="progress" data-progress="ltx" hidden>
               <div class="progress-head">
                 <span class="progress-phase">准备中…</span>
@@ -478,7 +484,10 @@
             <div class="result-box ltx-poster-box" id="ltx-items-box">
               <div class="empty-hint">还没有扫描记录。</div>
             </div>
-            <div class="ltx-pager" id="ltx-pager" hidden></div>
+            <div class="ltx-wall-foot">
+              <div class="ltx-sync-meta" id="ltx-sync-meta"></div>
+              <div class="ltx-pager" id="ltx-pager" hidden></div>
+            </div>
           </div>
           </div><!-- /ltx-pane task -->
         </section>

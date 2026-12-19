@@ -55,6 +55,8 @@
     ltxBatchTimer: null, // 批量下载轮询定时器
     embyRefreshTimer: null, // 独立的 Emby 同步刷新轮询定时器
     ltxTab: "task", // LTX 二级目录：task / settings
+    ltxCurrentItems: [], // 当前页影片列表
+    ltxSelected: new Set(), // 当前页已选番号集合
   };
 
   /* ----------------------------- 通用 ----------------------------- */
@@ -66,21 +68,26 @@
     toast._t = setTimeout(() => el.classList.remove("show"), 1700);
   }
 
-  function confirmDialog(title, body, okText) {
+  function confirmDialog(title, body, okText, primary) {
     return new Promise((resolve) => {
       const modal = $("modal");
+      const okBtn = $("modal-ok");
       $("modal-title").textContent = title;
       $("modal-body").textContent = body;
-      $("modal-ok").textContent = okText || "确定执行";
+      okBtn.textContent = okText || "确定执行";
+      okBtn.classList.toggle("btn-primary", !!primary);
+      okBtn.classList.toggle("btn-danger", !primary);
       modal.hidden = false;
 
       const cleanup = (val) => {
         modal.hidden = true;
-        $("modal-ok").onclick = null;
+        okBtn.classList.remove("btn-primary");
+        okBtn.classList.add("btn-danger");
+        okBtn.onclick = null;
         $("modal-cancel").onclick = null;
         resolve(val);
       };
-      $("modal-ok").onclick = () => cleanup(true);
+      okBtn.onclick = () => cleanup(true);
       $("modal-cancel").onclick = () => cleanup(false);
     });
   }
@@ -171,6 +178,9 @@
     document.querySelectorAll(".nav-item").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.view === name);
     });
+    if ($("ltx-subnav")) {
+      $("ltx-subnav").classList.toggle("is-ltx-view", name === "ltx");
+    }
     document.querySelectorAll(".view").forEach((v) => {
       v.classList.toggle("active", v.id === "view-" + name);
     });
@@ -2899,12 +2909,21 @@
     all: "全部三级（最严）",
   };
 
+  function syncLtxStatusStrip() {
+    const strip = $("ltx-status-strip");
+    if (!strip) return;
+    const scanText = (($("ltx-scan-msg") && $("ltx-scan-msg").textContent) || "").trim();
+    const batchText = (($("ltx-batch-msg") && $("ltx-batch-msg").textContent) || "").trim();
+    strip.hidden = state.ltxTab !== "task" || (!scanText && !batchText);
+  }
+
   function ltxSetMsg(id, text, kind) {
     const el = $(id);
     if (!el) return;
     el.textContent = text || "";
     el.classList.remove("ok", "bad");
     if (kind) el.classList.add(kind);
+    if (id === "ltx-scan-msg") syncLtxStatusStrip();
   }
 
   async function loadLtxConfig() {
@@ -3410,32 +3429,126 @@
     if (!el) return;
     el.textContent = text || "";
     el.className = "status-msg" + (kind ? " " + kind : "");
+    syncLtxStatusStrip();
+  }
+
+  function clearLtxSelection() {
+    state.ltxSelected.clear();
+    updateLtxSelectionUI();
+  }
+
+  function updateLtxSelectionUI() {
+    const items = state.ltxCurrentItems || [];
+    const total = items.length;
+    const selCount = items.reduce((n, it) => n + (state.ltxSelected.has(it.fanhao) ? 1 : 0), 0);
+    const allSelected = total > 0 && selCount === total;
+
+    const box = $("ltx-items-box");
+    if (box) {
+      box.querySelectorAll(".ltx-card").forEach((card) => {
+        const fh = card.dataset.fanhao || "";
+        const on = state.ltxSelected.has(fh);
+        card.classList.toggle("is-selected", on);
+        const cb = card.querySelector(".ltx-card-cb");
+        if (cb) cb.checked = on;
+      });
+    }
+
+    const selBtn = $("ltx-select-page-btn");
+    if (selBtn) {
+      selBtn.disabled = total === 0;
+      selBtn.classList.toggle("is-active", allSelected);
+      selBtn.textContent = allSelected ? "☑️ 取消全选" : "☑️ 全选本页";
+    }
+
+    const batchBtn = $("ltx-batch-btn");
+    if (batchBtn) {
+      batchBtn.textContent = selCount > 0 ? `⬇️ 批量下载 (${selCount})` : "⬇️ 批量下载";
+    }
+  }
+
+  function toggleLtxSelectPage() {
+    const items = state.ltxCurrentItems || [];
+    if (!items.length) return;
+    const allSelected = items.every((it) => state.ltxSelected.has(it.fanhao));
+    state.ltxSelected.clear();
+    if (!allSelected) {
+      items.forEach((it) => state.ltxSelected.add(it.fanhao));
+    }
+    updateLtxSelectionUI();
+  }
+
+  function toggleLtxCardSelect(fanhao, checked) {
+    if (!fanhao) return;
+    const on = checked == null ? !state.ltxSelected.has(fanhao) : !!checked;
+    if (on) state.ltxSelected.add(fanhao);
+    else state.ltxSelected.delete(fanhao);
+    updateLtxSelectionUI();
+  }
+
+  function ltxSkipSummary(obj) {
+    const why = [];
+    if (obj.skipped_submitted) why.push(`已提交 ${obj.skipped_submitted}`);
+    if (obj.skipped_ltx) why.push(`已是 LTX ${obj.skipped_ltx}`);
+    if (obj.skipped_none) why.push(`无资源 ${obj.skipped_none}`);
+    return obj.skipped ? `跳过 ${obj.skipped} 个${why.length ? `（${why.join("、")}）` : ""}` : "";
   }
 
   async function startLtxBatch() {
     const btn = $("ltx-batch-btn");
     if (!btn) return;
+    const selectedList = (state.ltxCurrentItems || [])
+      .map((it) => it.fanhao)
+      .filter((fh) => state.ltxSelected.has(fh));
+    const fromPage = selectedList.length > 0;
+    const payload = fromPage
+      ? { fanhaos: selectedList }
+      : {
+          only: state.ltxOnly || "todo",
+          q: state.ltxQ || "",
+          library_id: state.ltxLibId || "",
+          limit: 200,
+        };
+
     btn.disabled = true;
-    ltxBatchMsg("提交中…", "busy");
+    ltxBatchMsg("检查可下载资源…", "busy");
     try {
-      const res = await apiPost("/api/ltx/download_batch", {
-        only: state.ltxOnly || "todo",
-        q: state.ltxQ || "",
-        library_id: state.ltxLibId || "",
-        limit: 200,
-      });
+      const pre = await apiPost("/api/ltx/download_batch", { ...payload, preview: true });
+      if (!pre || !pre.ok || !pre.total) {
+        const msg = (pre && pre.error) || "没有可下载的资源";
+        ltxBatchMsg(msg, "err");
+        toast(msg);
+        btn.disabled = false;
+        return;
+      }
+
+      const skipText = ltxSkipSummary(pre);
+      const sourceText = fromPage ? `本页已选 ${selectedList.length} 部影片` : "当前筛选条件";
+      const lines = [
+        `范围：${sourceText}`,
+        `将要下载的资源数：${pre.total} 个`,
+      ];
+      if (skipText) lines.push(`自动${skipText}`);
+      if (pre.dry_run) lines.push("当前为模拟运行模式，仅记录日志，不会真正提交下载。");
+      lines.push("点击「确认」后开始批量下载。");
+
+      ltxBatchMsg("");
+      const confirmed = await confirmDialog("确认批量下载", lines.join("\n"), "确认", true);
+      if (!confirmed) {
+        btn.disabled = false;
+        return;
+      }
+
+      ltxBatchMsg("提交中…", "busy");
+      const res = await apiPost("/api/ltx/download_batch", payload);
       if (!res.ok) {
         ltxBatchMsg(res.error || "批量下载失败", "err");
         btn.disabled = false;
         return;
       }
-      const why = [];
-      if (res.skipped_submitted) why.push(`已提交 ${res.skipped_submitted}`);
-      if (res.skipped_ltx) why.push(`已是 LTX ${res.skipped_ltx}`);
-      const skipNote = res.skipped
-        ? `，跳过 ${res.skipped} 个${why.length ? `（${why.join("、")}）` : ""}`
-        : "";
-      toast(`开始批量补下载：${res.total} 个${skipNote}`);
+      if (fromPage) clearLtxSelection();
+      const skipNote = ltxSkipSummary(res);
+      toast(`开始批量补下载：${res.total} 个${skipNote ? "，" + skipNote : ""}`);
       ltxBatchMsg(`批量下载中：0/${res.total}`, "busy");
       pollLtxBatch();
     } catch (e) {
@@ -3584,10 +3697,14 @@
       (res && res.page_size) || state.ltxPageSize || 50
     );
 
+    state.ltxCurrentItems = items;
+    state.ltxSelected.clear();
+
     if (!items.length) {
       box.innerHTML = `<div class="empty-hint">${
         res && res.filtered ? "当前筛选下没有条目。" : "还没有扫描记录。"
       }</div>`;
+      updateLtxSelectionUI();
       return;
     }
 
@@ -3614,7 +3731,7 @@
           ? ""
           : `<button type="button" class="btn btn-xs ltx-dl" data-fanhao="${fh}">下载</button>`;
 
-        return `<article class="ltx-card">
+        return `<article class="ltx-card" data-fanhao="${fh}">
             <div class="ltx-cover">
               <div class="ltx-cover-fallback" aria-hidden="true">
                 <span class="ltx-cover-code">${fh}</span>
@@ -3629,6 +3746,9 @@
                 <span class="ltx-title-text">${escapeHtml(ltxDisplayTitle(it))}</span>
               </div>
               <div class="ltx-card-foot">
+                <label class="ltx-card-check" title="选择此片">
+                  <input type="checkbox" class="ltx-card-cb" data-fanhao="${fh}" aria-label="选择 ${fh}">
+                </label>
                 <span class="ltx-card-meta" title="${escapeHtml(it.source_note || metaParts.join(" · "))}">${escapeHtml(metaParts.join(" · "))}</span>
                 ${btn}
               </div>
@@ -3650,6 +3770,16 @@
     box.querySelectorAll(".ltx-dl").forEach((btn) => {
       btn.addEventListener("click", () => downloadLtxOne(btn.dataset.fanhao, btn));
     });
+    box.querySelectorAll(".ltx-card-cb").forEach((cb) => {
+      cb.addEventListener("change", () => toggleLtxCardSelect(cb.dataset.fanhao, cb.checked));
+    });
+    box.querySelectorAll(".ltx-cover").forEach((cover) => {
+      cover.addEventListener("click", () => {
+        const card = cover.closest(".ltx-card");
+        if (card) toggleLtxCardSelect(card.dataset.fanhao);
+      });
+    });
+    updateLtxSelectionUI();
   }
 
   async function downloadLtxOne(fanhao, btn) {
@@ -3684,6 +3814,7 @@
       pane.hidden = pane.dataset.ltxPane !== tab;
     });
     if ($("ltx-task-toolbar")) $("ltx-task-toolbar").hidden = tab !== "task";
+    syncLtxStatusStrip();
     try {
       localStorage.setItem("xiban.ltxTab", tab);
     } catch (e) {
@@ -3693,7 +3824,14 @@
 
   function bindLtx() {
     document.querySelectorAll("#ltx-subnav .subnav-item").forEach((btn) => {
-      btn.addEventListener("click", () => switchLtxTab(btn.dataset.ltxTab));
+      btn.addEventListener("click", () => {
+        switchLtxTab(btn.dataset.ltxTab);
+        if (state.currentView !== "ltx") {
+          switchView("ltx");
+        } else if (window.innerWidth <= 900) {
+          closeDrawer();
+        }
+      });
     });
     let savedTab = "task";
     try {
@@ -3732,6 +3870,7 @@
         }, 300);
       });
     }
+    if ($("ltx-select-page-btn")) $("ltx-select-page-btn").addEventListener("click", toggleLtxSelectPage);
     if ($("ltx-batch-btn")) $("ltx-batch-btn").addEventListener("click", startLtxBatch);
   }
 

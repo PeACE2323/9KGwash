@@ -570,12 +570,14 @@ def _batch_snapshot() -> dict:
 
 
 def _eligible(row: dict) -> bool:
-    """是否还值得去补下载：已经是 LTX、或已经**真实**提交过的跳过。
+    """是否还值得去补下载：已经是 LTX、已经**真实**提交过、或已明确无资源的跳过。
 
     模拟运行留下的 ``dry_run`` 状态不算提交过——关掉模拟之后应当还能补下，
     否则「模拟扫描一次」就会把这批番号永久标成已完成。
     """
     if row.get("is_ltx"):
+        return False
+    if row.get("source_state") == "none":
         return False
     return row.get("download_state") != "submitted"
 
@@ -587,9 +589,10 @@ def batch_status():
 
 @bp.route("/download_batch", methods=["POST"])
 def download_batch():
-    """按筛选条件批量补下载（后台串行跑，可用 /batch 查进度）。"""
+    """按筛选条件或指定番号批量补下载（支持 preview=true 预检，后台串行跑）。"""
     data = request.get_json(silent=True) or {}
     raw_list = data.get("fanhaos")
+    preview = bool(data.get("preview"))
     dry_run = data.get("dry_run")
     if dry_run is not None:
         dry_run = bool(dry_run)
@@ -597,20 +600,31 @@ def download_batch():
     with _batch_lock:
         if _batch.get("running"):
             return jsonify({"ok": False, "error": "已有批量下载在运行"}), 409
+        if _job.get("running"):
+            return jsonify({"ok": False, "error": "扫描任务正在运行，请稍后再试"}), 409
 
     skipped = 0
     skipped_submitted = 0
     skipped_ltx = 0
+    skipped_none = 0
     if isinstance(raw_list, list) and raw_list:
-        wanted = [str(x or "").strip() for x in raw_list]
-        wanted = [x for x in wanted if x][: MAX_BATCH * 4]
-        rows = {x["fanhao"]: x for x in _filter_rows("", "", "") if x["fanhao"] in set(wanted)}
+        wanted = list(dict.fromkeys(str(x or "").strip() for x in raw_list if str(x or "").strip()))[
+            : MAX_BATCH * 4
+        ]
+        wanted_set = set(wanted)
+        rows = {x["fanhao"]: x for x in _filter_rows("", "", "") if x["fanhao"] in wanted_set}
         fanhaos = [x for x in wanted if rows.get(x) and _eligible(rows[x])][:MAX_BATCH]
         skipped = len(wanted) - len(fanhaos)
-        skipped_submitted = sum(
-            1 for x in wanted if rows.get(x) and rows[x].get("download_state") == "submitted"
-        )
-        skipped_ltx = sum(1 for x in wanted if rows.get(x) and rows[x].get("is_ltx"))
+        for x in wanted:
+            row = rows.get(x)
+            if not row:
+                continue
+            if row.get("is_ltx"):
+                skipped_ltx += 1
+            elif row.get("download_state") == "submitted":
+                skipped_submitted += 1
+            elif row.get("source_state") == "none":
+                skipped_none += 1
     else:
         cfg = ltx_store.current_ltx_config()
         try:
@@ -626,8 +640,13 @@ def download_batch():
         pool = [r for r in rows if _eligible(r)]
         fanhaos = [r["fanhao"] for r in pool[:limit]]
         skipped = len(rows) - len(fanhaos)
-        skipped_submitted = sum(1 for r in rows if r.get("download_state") == "submitted")
-        skipped_ltx = sum(1 for r in rows if r.get("is_ltx"))
+        for r in rows:
+            if r.get("is_ltx"):
+                skipped_ltx += 1
+            elif r.get("download_state") == "submitted":
+                skipped_submitted += 1
+            elif r.get("source_state") == "none":
+                skipped_none += 1
 
     if not fanhaos:
         why = []
@@ -635,6 +654,8 @@ def download_batch():
             why.append(f"{skipped_submitted} 个已提交过")
         if skipped_ltx:
             why.append(f"{skipped_ltx} 个已是 LTX")
+        if skipped_none:
+            why.append(f"{skipped_none} 个无资源")
         tail = f"（{'、'.join(why)}）" if why else ""
         return (
             jsonify(
@@ -644,12 +665,31 @@ def download_batch():
                     "skipped": skipped,
                     "skipped_submitted": skipped_submitted,
                     "skipped_ltx": skipped_ltx,
+                    "skipped_none": skipped_none,
                 }
             ),
             400,
         )
 
+    if preview:
+        cfg = ltx_store.current_ltx_config()
+        eff_dry = bool(cfg.get("DRY_RUN", True)) if dry_run is None else bool(dry_run)
+        return jsonify(
+            {
+                "ok": True,
+                "preview": True,
+                "total": len(fanhaos),
+                "skipped": skipped,
+                "skipped_submitted": skipped_submitted,
+                "skipped_ltx": skipped_ltx,
+                "skipped_none": skipped_none,
+                "dry_run": eff_dry,
+            }
+        )
+
     with _batch_lock:
+        if _batch.get("running"):
+            return jsonify({"ok": False, "error": "已有批量下载在运行"}), 409
         if _job.get("running"):
             return jsonify({"ok": False, "error": "扫描任务正在运行，请稍后再试"}), 409
         _batch.update(
@@ -670,7 +710,7 @@ def download_batch():
 
     logger.info(
         f"🧩 [LTX] 批量下载开始：共 {len(fanhaos)} 个番号"
-        f"（跳过 {skipped} 个：已提交 {skipped_submitted}、已是 LTX {skipped_ltx}）。"
+        f"（跳过 {skipped} 个：已提交 {skipped_submitted}、已是 LTX {skipped_ltx}、无资源 {skipped_none}）。"
     )
     t = threading.Thread(target=_batch_worker, args=(fanhaos, dry_run), name="ltx-batch", daemon=True)
     t.start()
@@ -681,6 +721,7 @@ def download_batch():
             "skipped": skipped,
             "skipped_submitted": skipped_submitted,
             "skipped_ltx": skipped_ltx,
+            "skipped_none": skipped_none,
         }
     )
 
