@@ -19,7 +19,7 @@ os.environ["XIBAN_PRINT_BANNER"] = "0"
 os.environ["XIBAN_DISABLE_WATCHER"] = "1"
 os.environ["XIBAN_DISABLE_LTX_SCHEDULER"] = "1"
 
-from app.services import ltx, ltx_store  # noqa: E402
+from app.services import emby_cache, ltx, ltx_store, progress  # noqa: E402
 from app import logging_setup  # noqa: E402
 import app as from_app  # noqa: E402
 from app.factory import create_app  # noqa: E402
@@ -92,6 +92,7 @@ ltx.AVDB_GAP = 0
 def reset_store():
     ltx_store._cfg = None
     ltx_store._state = None
+    emby_cache.reset_cache()
 
 
 def base_cfg(**over):
@@ -1177,25 +1178,36 @@ def section_l():
         ltx_store.time = real_time
         ltx_store._sched_fire_refresh = real_fire_ref
 
-    # ---- L3: refresh_emby 同步、保留 avdb 判定、删旧、跨库移动与海报缓存 ----
+    # ---- L3: refresh_emby 完全独立于 LTX（不依赖 LIBRARIES、不写 ltx_state、不查 avdb、不触碰 progress("ltx")） ----
     reset_store()
     ltx_store.clear_state()
+    emby_cache.clear_cache()
     ltx.clear_cover_cache()
+    progress.reset()
     ltx_store.save_ltx_config(
         base_cfg(
             EMBY_BASE="http://emby.test",
             EMBY_KEY="k1",
-            LIBRARIES=[
-                lib(id="L1", name="有码", judge="path+avdb"),
-                lib(id="L2", name="欧美", judge="path"),
-            ],
+            LIBRARIES=[],  # 故意清空 LTX 媒体库，验证 Emby 刷新不依赖它
         )
     )
-    # 预置：ABP-001 已被 avdb 判定为 LTX；ABP-999 已从 Emby 删除；ABP-333 从 L1 移到 L2
-    ltx_store.upsert_item("ABP-001", title="旧片名", emby_id="e1", library_id="L1", library_name="有码", is_ltx=True, judge_hits=["avdb:ltx"])
-    ltx_store.upsert_item("ABP-999", title="已删", emby_id="e_del", library_id="L1", library_name="有码", is_ltx=False)
-    ltx_store.upsert_item("ABP-333", title="移动", emby_id="e_mv", library_id="L1", library_name="有码", is_ltx=False)
+    # 预置 Emby 缓存：e_del 已从 Emby 删除；e_mv 从 L1 移到 L2
+    emby_cache.upsert_item("e_del", fanhao="ABP-999", title="已删", library_id="L1", library_name="有码")
+    emby_cache.upsert_item("e_mv", fanhao="ABP-333", title="移动", library_id="L1", library_name="有码")
+    # 预置 LTX 候选：refresh_emby 绝不能改动它
+    ltx_store.upsert_item("ABP-LTX-KEEP", title="保留", emby_id="e_keep", library_id="L1", library_name="有码", is_ltx=True, judge_hits=["avdb:ltx"])
     fake_jpg = b"\xff\xd8\xff\xe0FAKECOVER"
+
+    def _fake_libs(u, kw):
+        return Resp(
+            200,
+            {
+                "Items": [
+                    {"Id": "L1", "Name": "有码"},
+                    {"Id": "L2", "Name": "欧美"},
+                ]
+            },
+        )
 
     def _fake_items(u, kw):
         pid = (kw.get("params") or {}).get("ParentId")
@@ -1221,32 +1233,90 @@ def section_l():
     def _fake_img(u, kw):
         return Resp(200, None, headers={"Content-Type": "image/jpeg"}, content=fake_jpg)
 
+    # 先验证空 LIBRARIES 下 EMBY_REFRESH_CRON 仍可正常触发
+    ltx_store._cfg = ltx_store.normalize_ltx_config(
+        base_cfg(EMBY_BASE="http://emby.test", EMBY_KEY="k1", EMBY_REFRESH_CRON="0 4 * * *", LIBRARIES=[])
+    )
+    fake_4am2 = time.struct_time((2026, 1, 6, 4, 0, 0, 1, 6, -1))
+    ref_fired2 = []
+    real_time = ltx_store.time
+    real_fire_ref = ltx_store._sched_fire_refresh
+    ltx_store.time = _FakeTime(fake_4am2)
+    ltx_store._sched_fire_refresh = lambda expr: ref_fired2.append(expr)
+    try:
+        ltx_store._sched_tick()
+        time.sleep(0.1)
+        check("L10b 未配 LTX 媒体库时 EMBY_REFRESH_CRON 仍触发", ref_fired2 == ["0 4 * * *"], str(ref_fired2))
+    finally:
+        ltx_store.time = real_time
+        ltx_store._sched_fire_refresh = real_fire_ref
+
     FAKE.reset()
+    FAKE.add("GET", "/Library/MediaFolders", _fake_libs)
     FAKE.add("GET", "/Items/", _fake_img)
     FAKE.add("GET", "/Items", _fake_items)
     res_ref = ltx.refresh_emby(trigger="manual")
-    check("L11 refresh_emby 成功", res_ref.get("ok") is True, str(res_ref))
+    check("L11 refresh_emby 成功（无需 LTX LIBRARIES）", res_ref.get("ok") is True, str(res_ref))
     check("L12 同步条目数=3、缓存海报=3、移除=1", res_ref.get("items") == 3 and res_ref.get("covers_updated") == 3 and res_ref.get("removed") == 1, str(res_ref))
-    i1 = ltx_store.get_item("ABP-001")
-    check("L13 保留原有 avdb:* LTX 判定并更新片名", i1.get("is_ltx") is True and "avdb:ltx" in (i1.get("judge_hits") or []) and i1.get("title") == "ABP-001 新标题", str(i1))
-    i2 = ltx_store.get_item("ABP-002")
-    check("L14 路径含 ltx 自动判定为已是 LTX", i2.get("is_ltx") is True, str(i2))
-    check("L15 已从 Emby 删除的条目被移除", not ltx_store.get_item("ABP-999"))
-    imv = ltx_store.get_item("ABP-333")
-    check("L16 从 L1 移到 L2 的条目不被误删", imv.get("library_id") == "L2", str(imv))
+    check("L13 Emby 缓存已落盘到 /config/emby_covers/ 且含 3 条", len(emby_cache.all_items()) == 3 and os.path.basename(ltx.cover_cache_dir()) == "emby_covers")
+    check("L14 未污染 ltx_store 候选（仅保留原有 ABP-LTX-KEEP）", set(ltx_store.all_items().keys()) == {"ABP-LTX-KEEP"}, str(list(ltx_store.all_items().keys())))
+    check("L15 未调用 avdb 且未触碰 progress('ltx')", FAKE.count("POST", "/api/v1/") == 0 and progress.snapshot("ltx")["started_at"] == 0, progress.snapshot("ltx"))
+    check("L16 Emby 已删条目 e_del 从缓存移除，e_mv 跨库不误删", not emby_cache.get_item("e_del") and emby_cache.get_item("e_mv").get("library_id") == "L2")
 
-    # 读缓存不再打 Emby 网络
+    # 读缓存不再打 Emby 网络（LTX 可单向复用 Emby 同步的封面缓存）
     before_calls = len([c for c in FAKE.calls if "/Images/" in c["url"]])
     got = ltx.fetch_cover("ABP-001")
     after_calls = len([c for c in FAKE.calls if "/Images/" in c["url"]])
-    check("L17 fetch_cover 命中本地缓存不请求 Emby", got is not None and got[0] == fake_jpg and before_calls == after_calls, (before_calls, after_calls))
+    check("L17 fetch_cover 单向命中 Emby 缓存不请求网络", got is not None and got[0] == fake_jpg and before_calls == after_calls, (before_calls, after_calls))
 
-    # 某个库读取失败时不误删该库条目
+    # 某个库读取失败时不误删该库缓存条目
     FAKE.reset()
+    FAKE.add("GET", "/Library/MediaFolders", _fake_libs)
     FAKE.add("GET", "/Items", lambda u, kw: Resp(500, {"error": "boom"}) if (kw.get("params") or {}).get("ParentId") == "L1" else Resp(200, {"Items": [{"Id": "e_mv", "Name": "ABP-333", "Path": "/m2/ABP-333.mp4"}]}))
     res_err = ltx.refresh_emby(trigger="manual")
     check("L18 某个库失败返回 ok=False", res_err.get("ok") is False)
-    check("L19 失败库条目不会被误删", bool(ltx_store.get_item("ABP-001")) and bool(ltx_store.get_item("ABP-002")))
+    check("L19 失败库缓存条目不会被误删", bool(emby_cache.get_item("e1")) and bool(emby_cache.get_item("e2")))
+
+    # refresh_emby 之后执行 LTX 增量扫描，不会把刚同步的 ABP-001/002 误判为已扫过而跳过
+    ltx_store.save_ltx_config(base_cfg(EMBY_BASE="http://emby.test", EMBY_KEY="k1", LIBRARIES=[lib(id="L1", name="有码", judge="path")]))
+    FAKE.reset()
+    FAKE.add("GET", "/Items", _fake_items)
+    FAKE.add("POST", "/api/v1/articles/search", lambda u, kw: Resp(200, {"data": []}))
+    res_incr = ltx.run_library_task("L1", trigger="manual", dry_run=True, mode="incr")
+    check("L20 refresh_emby 后 LTX 增量扫描不误跳过", res_incr.get("ok") is True and res_incr.get("scanned") == 2 and res_incr.get("skipped") == 0, str(res_incr))
+
+    # POST/GET /api/ltx/refresh_emby 使用独立 refresh_job，不占用 LTX _job
+    FAKE.reset()
+    FAKE.add("GET", "/Library/MediaFolders", _fake_libs)
+    FAKE.add("GET", "/Items/", _fake_img)
+    FAKE.add("GET", "/Items", _fake_items)
+    r_post = client.post("/api/ltx/refresh_emby", json={})
+    d_post = r_post.get_json() or {}
+    check("L21 POST /api/ltx/refresh_emby 返回独立 refresh_job", r_post.status_code == 200 and "refresh_job" in d_post and "job" not in d_post, str(d_post))
+    check("L22 LTX _job 未被占用", client.get("/api/ltx/job").get_json()["job"]["running"] is False)
+    for _ in range(100):
+        st_r = client.get("/api/ltx/refresh_emby").get_json() or {}
+        if not (st_r.get("refresh_job") or {}).get("running"):
+            break
+        time.sleep(0.02)
+    check("L23 GET /api/ltx/refresh_emby 正常收尾", (st_r.get("refresh") or {}).get("ok") is True, str(st_r))
+
+    # POST /api/ltx/reset 不删除 Emby 海报缓存
+    r_rst = client.post("/api/ltx/reset")
+    check("L24 POST /api/ltx/reset 保留 Emby 海报缓存", r_rst.status_code == 200 and os.path.isfile(ltx.emby_cover_cache_path("e1")))
+
+    # 日志分类归属 #emby#，不归属 #ltx#
+    log_fp = os.path.join(CFG, "logs", "xiban.log")
+    log_text = open(log_fp, encoding="utf-8", errors="replace").read() if os.path.isfile(log_fp) else ""
+    check("L25 Emby 同步日志归属 #emby# 而非 #ltx#", "#emby#📺 [Emby 同步]" in log_text and "#ltx#📺 [Emby 同步]" not in log_text)
+
+    # 前端 js 与模板隔离检查
+    js = open(os.path.join(BASE, "app", "static", "js", "app.js"), encoding="utf-8").read()
+    html = open(os.path.join(BASE, "app", "templates", "index.html"), encoding="utf-8").read()
+    trig_start = js.find("async function triggerEmbyRefresh()")
+    trig_block = js[trig_start : js.find("function pollEmbyRefresh()", trig_start)]
+    check("L26 前端 triggerEmbyRefresh 走独立 pollEmbyRefresh 且不调 startLtxPoll", "pollEmbyRefresh()" in trig_block and "startLtxPoll" not in trig_block)
+    check("L27 模板说明指向 /config/emby_covers/", "/config/emby_covers/" in html)
 
 
 def main():

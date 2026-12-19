@@ -18,6 +18,7 @@ from .. import config as app_config
 from ..logging_setup import categorized
 
 logger = categorized("ltx")
+emby_logger = categorized("emby")
 
 LTX_CONFIG_FILE = os.path.join(app_config.CONFIG_DIR, "ltx.json")
 LTX_STATE_FILE = os.path.join(app_config.CONFIG_DIR, "ltx_state.json")
@@ -565,14 +566,19 @@ def remove_items(keys: list[str]) -> int:
 
 
 def set_refresh_result(**fields) -> None:
-    """记录最近一次 Emby 刷新的结果（前端展示「上次刷新」）。"""
-    with _lock:
-        cur = dict(fields)
-        cur["at"] = time.time()
-        load_state()["refresh"] = cur
+    """记录最近一次 Emby 刷新的结果（已迁至独立 emby_cache 模块）。"""
+    from . import emby_cache
+
+    emby_cache.set_refresh_result(**fields)
 
 
 def refresh_result() -> dict:
+    from . import emby_cache
+
+    res = emby_cache.refresh_result()
+    if res:
+        return res
+    # 兼容读取旧版保存在 ltx_state.json 中的 refresh 摘要
     with _lock:
         return dict(load_state().get("refresh") or {})
 
@@ -635,14 +641,14 @@ def _sched_fire(lib: dict, mode: str, expr: str) -> None:
 
 
 def _sched_fire_refresh(expr: str) -> None:
-    """到点后在独立线程里同步 Emby 媒体库条目与海报缓存。"""
-    logger.info(f"🧩 [LTX 定时] 命中 Emby 刷新 cron「{expr}」，开始同步媒体库资源与海报缓存。")
+    """到点后在独立线程里同步 Emby 媒体库条目与海报缓存（不涉及 LTX 洗版）。"""
+    emby_logger.info(f"📺 [Emby 定时] 命中 cron「{expr}」，开始同步媒体库影片与海报缓存。")
     try:
         from . import ltx  # 惰性导入，避免循环依赖
 
         ltx.refresh_emby(trigger="schedule")
     except Exception as e:  # noqa: BLE001
-        logger.error(f"🧩 [LTX 定时] Emby 定时刷新失败: {e}")
+        emby_logger.error(f"📺 [Emby 定时] 同步失败: {e}")
 
 
 def _sched_tick() -> None:
@@ -663,8 +669,7 @@ def _sched_tick() -> None:
         sched.pop(k, None)
     dirty = bool(stale)
 
-    enabled_libs = [lib for lib in libs if lib.get("enabled")]
-    if refresh_expr and enabled_libs:
+    if refresh_expr and cfg.get("EMBY_BASE") and cfg.get("EMBY_KEY"):
         spec, _err = cron_parse(refresh_expr)
         if spec and _spec_match(spec, now):
             slot = f"__emby__|refresh|{minute_key}"
@@ -675,9 +680,11 @@ def _sched_tick() -> None:
                 threading.Thread(
                     target=_sched_fire_refresh,
                     args=(refresh_expr,),
-                    name="ltx-cron-refresh",
+                    name="emby-cron-refresh",
                     daemon=True,
                 ).start()
+
+    enabled_libs = [lib for lib in libs if lib.get("enabled")]
 
     for lib in enabled_libs:
         for mode, field in (("full", "cron_full"), ("incr", "cron_incr")):

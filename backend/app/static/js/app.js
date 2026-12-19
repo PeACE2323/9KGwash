@@ -53,6 +53,7 @@
     ltxTotal: 0, // 当前筛选下总条数
     ltxCounts: null, // 各状态计数
     ltxBatchTimer: null, // 批量下载轮询定时器
+    embyRefreshTimer: null, // 独立的 Emby 同步刷新轮询定时器
     ltxTab: "task", // LTX 二级目录：task / settings
   };
 
@@ -2918,7 +2919,11 @@
         syncLtxLibFilter();
         updateLtxNavDot(cfgRes.config);
       }
-      renderLtxRefreshStatus(cfgRes && cfgRes.refresh);
+      if (cfgRes && cfgRes.refresh_job && cfgRes.refresh_job.running) {
+        pollEmbyRefresh();
+      } else {
+        renderLtxRefreshStatus(cfgRes && cfgRes.refresh);
+      }
       return cfgRes;
     } catch (e) {
       ltxSetMsg("ltx-msg", "加载失败: " + e.message, "bad");
@@ -3019,8 +3024,7 @@
     const dot = $("nav-ltx-dot");
     if (!dot) return;
     const anyLib = (cfg.LIBRARIES || []).some((l) => l.enabled && ((l.cron_full || "").trim() || (l.cron_incr || "").trim()));
-    const anyRefresh = !!((cfg.EMBY_REFRESH_CRON || "").trim());
-    dot.style.display = anyLib || anyRefresh ? "" : "none";
+    dot.style.display = anyLib ? "" : "none";
   }
 
   async function ltxSelftest() {
@@ -3245,12 +3249,42 @@
         if (btn) btn.disabled = false;
         return;
       }
-      ltxSetMsg("ltx-refresh-msg", "Emby 刷新中…", "");
-      startLtxPoll();
+      ltxSetMsg("ltx-refresh-msg", "Emby 同步中…", "");
+      pollEmbyRefresh();
     } catch (e) {
       ltxSetMsg("ltx-refresh-msg", "刷新失败: " + e.message, "bad");
       if (btn) btn.disabled = false;
     }
+  }
+
+  function pollEmbyRefresh() {
+    if (state.embyRefreshTimer) clearTimeout(state.embyRefreshTimer);
+    const tick = async () => {
+      const refreshBtn = $("ltx-refresh-emby-btn");
+      try {
+        const res = await api("/api/ltx/refresh_emby");
+        const job = (res && res.refresh_job) || {};
+        if (job.running) {
+          const secs = Math.max(0, Math.round(Date.now() / 1000 - (job.started_at || 0)));
+          const progressText = job.total ? ` ${job.current || 0}/${job.total}` : "";
+          const phase = job.phase || "Emby 同步中";
+          ltxSetMsg("ltx-refresh-msg", `${phase}${progressText}（${secs}s）…`, "");
+          if (refreshBtn) refreshBtn.disabled = true;
+          state.embyRefreshTimer = setTimeout(tick, 1800);
+          return;
+        }
+        if (refreshBtn) refreshBtn.disabled = false;
+        const info = (res && res.refresh) || job.result;
+        if (info) renderLtxRefreshStatus(info);
+        if (job.result && job.result.ok) {
+          toast(`Emby 刷新完成：同步 ${job.result.items || 0} 部`);
+        }
+      } catch (e) {
+        if (refreshBtn) refreshBtn.disabled = false;
+        ltxSetMsg("ltx-refresh-msg", "查询刷新状态失败: " + e.message, "bad");
+      }
+    };
+    state.embyRefreshTimer = setTimeout(tick, 800);
   }
 
   function startLtxPoll() {
@@ -3259,35 +3293,14 @@
       try {
         const res = await api("/api/ltx/state");
         const job = (res && res.job) || {};
-        const refreshBtn = $("ltx-refresh-emby-btn");
         if (job.running) {
           const secs = Math.max(0, Math.round(Date.now() / 1000 - (job.started_at || 0)));
-          const label = job.mode === "refresh" ? "Emby 刷新中" : `扫描中：${job.library_name || ""}`;
-          ltxSetMsg("ltx-scan-msg", `${label}（${secs}s）`);
-          if (job.mode === "refresh") {
-            ltxSetMsg("ltx-refresh-msg", `Emby 刷新中（${secs}s）…`, "");
-            if (refreshBtn) refreshBtn.disabled = true;
-          }
+          ltxSetMsg("ltx-scan-msg", `扫描中：${job.library_name || ""}（${secs}s）`);
           state.ltxTimer = setTimeout(tick, 2500);
           return;
         }
-        if (refreshBtn) refreshBtn.disabled = false;
-        if (res && res.refresh) renderLtxRefreshStatus(res.refresh);
         const r = job.result || {};
-        if (job.mode === "refresh") {
-          if (r && r.ok === false) {
-            ltxSetMsg("ltx-scan-msg", "Emby 刷新失败：" + (r.error || ""), "bad");
-          } else if (r && r.ok) {
-            ltxSetMsg(
-              "ltx-scan-msg",
-              `Emby 刷新完成：同步 ${r.items || 0} 部 · 更新海报 ${r.covers_updated || 0} 张 · 移除 ${r.removed || 0}`,
-              "ok"
-            );
-            toast(`Emby 刷新完成：同步 ${r.items || 0} 部`);
-          } else {
-            ltxSetMsg("ltx-scan-msg", "");
-          }
-        } else if (r && r.ok === false) {
+        if (r && r.ok === false) {
           ltxSetMsg("ltx-scan-msg", "扫描失败：" + (r.error || ""), "bad");
         } else if (r && r.ok) {
           const tail = r.auto_submit ? ` · 提交 ${r.submitted}` : "";
@@ -3301,7 +3314,6 @@
         }
         await refreshLtxItems();
       } catch (e) {
-        if ($("ltx-refresh-emby-btn")) $("ltx-refresh-emby-btn").disabled = false;
         ltxSetMsg("ltx-scan-msg", "轮询失败: " + e.message, "bad");
       }
     };

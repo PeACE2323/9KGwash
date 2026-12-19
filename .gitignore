@@ -43,3 +43,6 @@ gshot/
 # 截图工具的浏览器 profile
 .shots/
 
+# 跨会话大型迭代的临时进度文件（仅本地使用）
+PLAN.md
+

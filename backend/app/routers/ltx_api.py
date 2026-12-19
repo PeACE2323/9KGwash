@@ -13,10 +13,24 @@ from ..services import ltx, ltx_store, progress
 bp = Blueprint("ltx_api", __name__, url_prefix="/api/ltx")
 
 logger = categorized("ltx")
+emby_logger = categorized("emby")
 
 # 同一时间只允许一个扫描任务在跑（Emby/avdb 都是自家服务，没必要并发）
 _job_lock = threading.Lock()
 _job: dict = {"running": False, "library_id": "", "library_name": "", "started_at": 0, "trigger": "", "result": None}
+
+# 独立的 Emby 媒体库同步任务状态（与 LTX 扫描任务锁、进度条完全隔离）
+_refresh_lock = threading.Lock()
+_refresh_job: dict = {
+    "running": False,
+    "started_at": 0,
+    "finished_at": 0,
+    "phase": "",
+    "current": 0,
+    "total": 0,
+    "detail": "",
+    "result": None,
+}
 
 
 def _norm_mode(raw) -> str:
@@ -113,6 +127,7 @@ def get_config():
             "has_token": bool(cfg.get("AVDB_TOKEN")),
             "has_key": bool(cfg.get("EMBY_KEY")),
             "refresh": ltx_store.refresh_result(),
+            "refresh_job": _refresh_job_snapshot(),
         }
     )
 
@@ -259,47 +274,72 @@ def _job_snapshot() -> dict:
         return dict(_job)
 
 
+def _refresh_job_snapshot() -> dict:
+    with _refresh_lock:
+        return dict(_refresh_job)
+
+
+@bp.route("/refresh_emby", methods=["GET"])
+def refresh_emby_status():
+    """查询独立的 Emby 同步刷新状态与最近一次结果。"""
+    return jsonify(
+        {
+            "ok": True,
+            "refresh_job": _refresh_job_snapshot(),
+            "refresh": ltx_store.refresh_result(),
+        }
+    )
+
+
 @bp.route("/refresh_emby", methods=["POST"])
 def refresh_emby_now():
-    """手动立即执行一次 Emby 刷新（同步资源 + 海报缓存，不查 avdb、不下载）。"""
+    """手动立即同步 Emby 全部媒体库的影片与海报缓存（完全不涉及 LTX 洗版）。"""
     cfg = ltx_store.current_ltx_config()
-    if not [lib for lib in cfg.get("LIBRARIES") or [] if lib.get("enabled")]:
-        return jsonify({"ok": False, "error": "没有启用的媒体库"}), 400
+    if not str(cfg.get("EMBY_BASE") or "").strip():
+        return jsonify({"ok": False, "error": "未填写 Emby 地址"}), 400
+    if not str(cfg.get("EMBY_KEY") or "").strip():
+        return jsonify({"ok": False, "error": "未填写 Emby API Key"}), 400
 
-    with _job_lock:
-        if _job.get("running"):
-            return jsonify({"ok": False, "error": "已有扫描或刷新任务正在运行"}), 409
-        _job.update(
+    with _refresh_lock:
+        if _refresh_job.get("running"):
+            return jsonify({"ok": False, "error": "Emby 同步刷新正在运行中"}), 409
+        _refresh_job.update(
             {
                 "running": True,
-                "library_id": "__emby__",
-                "library_name": "Emby 媒体库刷新",
                 "started_at": time.time(),
                 "finished_at": 0,
-                "trigger": "manual",
-                "mode": "refresh",
+                "phase": "准备同步 Emby…",
+                "current": 0,
+                "total": 0,
+                "detail": "",
                 "result": None,
             }
         )
 
+    def _on_progress(**info):
+        with _refresh_lock:
+            for k in ("phase", "current", "total", "detail"):
+                if k in info and info[k] is not None:
+                    _refresh_job[k] = info[k]
+
     def worker():
         try:
-            res = ltx.refresh_emby(trigger="manual")
+            res = ltx.refresh_emby(trigger="manual", on_progress=_on_progress)
         except Exception as e:  # noqa: BLE001
-            logger.error(f"🧩 [LTX] Emby 刷新异常: {e}")
+            emby_logger.error(f"📺 [Emby 同步] 手动刷新异常: {e}")
             res = {"ok": False, "error": str(e)}
-            progress.finish("ltx", ok=False, message=str(e))
-        if progress.is_running("ltx"):
-            progress.finish(
-                "ltx",
-                ok=bool(res.get("ok")),
-                message=(res.get("error") or "") if res.get("ok") is False else "",
+        with _refresh_lock:
+            _refresh_job.update(
+                {
+                    "running": False,
+                    "phase": "同步完成" if res.get("ok") else "同步失败",
+                    "result": res,
+                    "finished_at": time.time(),
+                }
             )
-        with _job_lock:
-            _job.update({"running": False, "result": res, "finished_at": time.time()})
 
-    threading.Thread(target=worker, name="ltx-refresh-emby", daemon=True).start()
-    return jsonify({"ok": True, "job": _job_snapshot()})
+    threading.Thread(target=worker, name="emby-refresh", daemon=True).start()
+    return jsonify({"ok": True, "refresh_job": _refresh_job_snapshot()})
 
 
 @bp.route("/job", methods=["GET"])
@@ -647,10 +687,9 @@ def download_batch():
 
 @bp.route("/reset", methods=["POST"])
 def reset():
-    """清空候选状态与本地海报缓存（不动配置）。"""
+    """清空 LTX 候选状态（不动配置与独立的 Emby 影片/海报缓存）。"""
     ltx_store.clear_state()
-    ltx.clear_cover_cache()
-    logger.info("🧩 [LTX] 候选状态与海报缓存已清空。")
+    logger.info("🧩 [LTX] 候选状态已清空（保留 Emby 海报缓存）。")
     return jsonify({"ok": True})
 
 

@@ -612,7 +612,7 @@
               <label class="field">
                 <span>Emby 定时刷新计划（cron）</span>
                 <input type="text" id="ltx-emby-refresh-cron" placeholder="留空 = 关闭；例 0 4 * * * 每天 04:00">
-                <small class="field-hint">按 cron 5 段表达式定时同步 Emby 媒体库条目与海报缓存（不查 avdb、不触发下载），留空则关闭。</small>
+                <small class="field-hint">按 cron 5 段表达式定时同步 Emby 全部媒体库影片与海报缓存（不涉及 LTX 洗版、不查 avdb），留空则关闭。</small>
               </label>
               <div class="field">
                 <span>手动刷新媒体库与海报缓存</span>
@@ -620,7 +620,7 @@
                   <button type="button" class="btn btn-ghost btn-sm" id="ltx-refresh-emby-btn">🔄 立即刷新 Emby</button>
                   <span class="status-msg" id="ltx-refresh-msg"></span>
                 </div>
-                <small class="field-hint">增量缓存海报到容器 <code>/config/ltx_covers/</code>，不读取网盘挂载目录。</small>
+                <small class="field-hint">仅同步 Emby 影片目录与海报缓存到容器 <code>/config/emby_covers/</code>，不读取网盘挂载目录、不触发 LTX 扫描。</small>
               </div>
             </div>
 
