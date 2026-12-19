@@ -87,6 +87,8 @@ def create_app() -> Flask:
 
     @app.after_request
     def _no_stale_cache(resp):
+        if request.path.startswith("/api/ltx/cover/"):
+            return resp
         if request.path.startswith("/static/"):
             resp.headers["Cache-Control"] = "no-cache, must-revalidate, max-age=0"
         else:

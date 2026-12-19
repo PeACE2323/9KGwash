@@ -397,10 +397,39 @@
 
         <!-- ---------- 视图：LTX 洗版 ---------- -->
         <section class="view" id="view-ltx">
-          <!-- 二级目录：任务 / 设置 -->
-          <div class="subnav" id="ltx-subnav" role="tablist" aria-label="LTX 洗版子页">
-            <button type="button" class="subnav-item is-active" data-ltx-tab="task" role="tab" aria-selected="true">🎯 扫描与候选</button>
-            <button type="button" class="subnav-item" data-ltx-tab="settings" role="tab" aria-selected="false">⚙️ 连接与策略</button>
+          <!-- 顶栏：二级目录 + 任务工具栏 -->
+          <div class="ltx-head-bar">
+            <div class="subnav" id="ltx-subnav" role="tablist" aria-label="LTX 洗版子页">
+              <button type="button" class="subnav-item is-active" data-ltx-tab="task" role="tab" aria-selected="true">🎯 扫描与候选</button>
+              <button type="button" class="subnav-item" data-ltx-tab="settings" role="tab" aria-selected="false">⚙️ 连接与策略</button>
+            </div>
+
+            <div class="ltx-toolbar" id="ltx-task-toolbar">
+              <select id="ltx-filter" class="ltx-filter" aria-label="筛选候选" hidden>
+                <option value="">全部番号</option>
+                <option value="todo">可补（有资源未提交）</option>
+                <option value="pending">待补（全部非 LTX）</option>
+                <option value="found">找到资源</option>
+                <option value="none">无资源</option>
+                <option value="failed">提交失败</option>
+                <option value="submitted">已提交下载</option>
+                <option value="already">已是 LTX</option>
+              </select>
+              <div class="ltx-search-wrap">
+                <span class="ltx-search-ico" aria-hidden="true">🔍</span>
+                <input type="text" id="ltx-search" class="ltx-search" placeholder="搜索番号 / 片名...">
+              </div>
+              <select id="ltx-lib-filter" class="ltx-lib-filter" aria-label="筛选媒体库">
+                <option value="">全部媒体库</option>
+              </select>
+              <span class="ltx-toolbar-spacer"></span>
+              <span class="status-msg" id="ltx-scan-msg"></span>
+              <span class="status-msg" id="ltx-batch-msg"></span>
+              <button class="btn btn-ghost btn-sm" id="ltx-refresh-btn">🔄 刷新</button>
+              <button class="btn btn-primary btn-sm" id="ltx-scan-full-btn">🔍 全量扫描</button>
+              <button class="btn btn-ghost btn-sm" id="ltx-scan-incr-btn">⚡ 增量扫描</button>
+              <button class="btn btn-ghost btn-sm" id="ltx-batch-btn">⬇️ 批量下载</button>
+            </div>
           </div>
 
           <div class="ltx-pane" data-ltx-pane="settings" hidden>
@@ -507,44 +536,12 @@
           </div><!-- /ltx-pane settings -->
 
           <div class="ltx-pane" data-ltx-pane="task">
-          <!-- 扫描与候选 -->
-          <div class="card card-fill">
-            <div class="card-head">
-              <h2>🎯 扫描与候选</h2>
-              <div class="head-tools">
-                <span class="status-msg" id="ltx-scan-msg"></span>
-                <button class="btn btn-ghost btn-sm" id="ltx-refresh-btn">🔄 刷新</button>
-                <button class="btn btn-primary btn-sm" id="ltx-scan-full-btn">🔍 全量扫描</button>
-                <button class="btn btn-ghost btn-sm" id="ltx-scan-incr-btn">⚡ 增量扫描</button>
-              </div>
-            </div>
-            <p class="view-tip">
-              扫描结果按番号去重；<strong>已是 LTX</strong> 的条目只做记录不会下载，<strong>待补</strong>的会去 avdb 查资源。
-              单条可以点「下载」手动补，也可以按下面的筛选批量补。
-              <br>
-              <strong>全量</strong>=把库里每个条目重新判一遍；<strong>增量</strong>=只看状态里还没有记录过的新番号，
-              适合高频定时（比如每 30 分钟跑一次，只处理新入库的片子）。
-            </p>
-            <div class="ltx-toolbar">
-              <select id="ltx-filter" class="ltx-filter" aria-label="筛选候选">
-                <option value="">全部番号</option>
-                <option value="todo">可补（有资源未提交）</option>
-                <option value="pending">待补（全部非 LTX）</option>
-                <option value="found">找到资源</option>
-                <option value="none">无资源</option>
-                <option value="failed">提交失败</option>
-                <option value="submitted">已提交下载</option>
-                <option value="already">已是 LTX</option>
-              </select>
-              <input type="text" id="ltx-search" class="ltx-search" placeholder="搜索番号 / 片名">
-              <span class="ltx-toolbar-spacer"></span>
-              <button class="btn btn-ghost btn-sm" id="ltx-batch-btn">⬇️ 批量下载当前筛选</button>
-              <span class="status-msg" id="ltx-batch-msg"></span>
-            </div>
+          <!-- 扫描与候选：海报墙 -->
+          <div class="card card-fill ltx-wall-card">
             <div class="ltx-metrics-bar">
-              <span class="ltx-counts" id="ltx-counts"></span>
+              <div class="ltx-counts ltx-pill-bar" id="ltx-counts" role="tablist" aria-label="候选状态筛选"></div>
+              <div class="ltx-sync-meta" id="ltx-sync-meta"></div>
             </div>
-            <div class="ltx-pager" id="ltx-pager" hidden></div>
             <div class="progress" data-progress="ltx" hidden>
               <div class="progress-head">
                 <span class="progress-phase">准备中…</span>
@@ -557,9 +554,10 @@
               </div>
             </div>
             <div class="ltx-summary" id="ltx-summary" hidden></div>
-            <div class="result-box" id="ltx-items-box">
+            <div class="result-box ltx-poster-box" id="ltx-items-box">
               <div class="empty-hint">还没有扫描记录。</div>
             </div>
+            <div class="ltx-pager" id="ltx-pager" hidden></div>
           </div>
           </div><!-- /ltx-pane task -->
         </section>

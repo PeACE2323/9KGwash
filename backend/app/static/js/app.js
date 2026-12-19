@@ -49,6 +49,7 @@
     ltxPageSize: 50, // 每页条数
     ltxOnly: "", // 筛选条件（对应后端 only）
     ltxQ: "", // 搜索关键字
+    ltxLibId: "", // 按媒体库筛选
     ltxTotal: 0, // 当前筛选下总条数
     ltxCounts: null, // 各状态计数
     ltxBatchTimer: null, // 批量下载轮询定时器
@@ -2913,6 +2914,7 @@
         fillLtxConfig(cfgRes.config);
         state.ltxLibs = (cfgRes.config.LIBRARIES || []).map((x) => ({ ...x }));
         renderLtxLibs();
+        syncLtxLibFilter();
         updateLtxNavDot(cfgRes.config);
       }
       await refreshLtxItems(1);
@@ -2972,6 +2974,7 @@
       state.ltxLibs = (res.config.LIBRARIES || []).map((x) => ({ ...x }));
       fillLtxConfig(res.config);
       renderLtxLibs();
+      syncLtxLibFilter();
       updateLtxNavDot(res.config);
       ltxSetMsg("ltx-msg", "已保存", "ok");
       toast("LTX 配置已保存");
@@ -3155,6 +3158,7 @@
       state.ltxCfg = res.config;
       state.ltxLibs = (res.config.LIBRARIES || []).map((x) => ({ ...x }));
       renderLtxLibs();
+      syncLtxLibFilter();
       updateLtxNavDot(res.config);
       ltxSetMsg("ltx-lib-msg", "策略已保存", "ok");
       toast("媒体库策略已保存");
@@ -3234,6 +3238,23 @@
 
   const LTX_PAGE_SIZES = [20, 50, 100, 200];
 
+  function syncLtxLibFilter() {
+    const sel = $("ltx-lib-filter");
+    if (!sel) return;
+    const libs = (state.ltxCfg && state.ltxCfg.LIBRARIES) || [];
+    const cur = state.ltxLibId || "";
+    const hasCur = libs.some((l) => l.id === cur);
+    if (cur && !hasCur) state.ltxLibId = "";
+    sel.innerHTML =
+      '<option value="">全部媒体库</option>' +
+      libs
+        .map(
+          (l) =>
+            `<option value="${escapeHtml(l.id)}"${l.id === state.ltxLibId ? " selected" : ""}>${escapeHtml(l.name || l.id)}</option>`
+        )
+        .join("");
+  }
+
   async function refreshLtxItems(page) {
     if (page) state.ltxPage = Number(page) || 1;
     const qs = new URLSearchParams();
@@ -3241,6 +3262,7 @@
     qs.set("page_size", String(state.ltxPageSize || 50));
     if (state.ltxOnly) qs.set("only", state.ltxOnly);
     if (state.ltxQ) qs.set("q", state.ltxQ);
+    if (state.ltxLibId) qs.set("library_id", state.ltxLibId);
     try {
       const res = await api(`/api/ltx/items?${qs.toString()}`);
       if (res && res.ok) {
@@ -3315,6 +3337,7 @@
       const res = await apiPost("/api/ltx/download_batch", {
         only: state.ltxOnly || "todo",
         q: state.ltxQ || "",
+        library_id: state.ltxLibId || "",
         limit: 200,
       });
       if (!res.ok) {
@@ -3369,15 +3392,35 @@
   }
 
   function ltxStateBadge(item) {
-    if (item.is_ltx) return '<span class="ltx-badge ok">已是 LTX</span>';
+    if (item.is_ltx) return '<span class="ltx-badge ok">已是 LTX ✓</span>';
     const st = item.download_state;
-    if (st === "submitted") return '<span class="ltx-badge ok">已提交下载</span>';
+    if (st === "submitted") return '<span class="ltx-badge ok">已提交 ✓</span>';
     if (st === "dry_run") return '<span class="ltx-badge warn">模拟提交</span>';
     if (st === "failed") return '<span class="ltx-badge bad">提交失败</span>';
-    if (item.source_state === "found") return '<span class="ltx-badge warn">找到资源</span>';
+    if (item.source_state === "found") return `<span class="ltx-badge warn">可补 · ${item.source_count || 1}源</span>`;
     if (item.source_state === "none") return '<span class="ltx-badge">无资源</span>';
     if (item.source_state === "error") return '<span class="ltx-badge bad">搜索失败</span>';
     return '<span class="ltx-badge">待查</span>';
+  }
+
+  function ltxShortDate(ts) {
+    if (!ts) return "";
+    const d = new Date(ts * 1000);
+    if (Number.isNaN(d.getTime())) return "";
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    return `${d.getFullYear()}/${mm}/${dd}`;
+  }
+
+  function ltxDisplayTitle(it) {
+    const raw = String(it.title || it.source_title || "").trim();
+    if (!raw) return "未命名影片";
+    const fh = String(it.fanhao || "").trim();
+    if (fh && raw.toUpperCase().startsWith(fh.toUpperCase())) {
+      const rest = raw.slice(fh.length).replace(/^[\s\-_·:：]+/, "");
+      return rest || raw;
+    }
+    return raw;
   }
 
   function renderLtxItems(res) {
@@ -3385,41 +3428,71 @@
     const scans = (res && res.scans) || {};
     const box = $("ltx-items-box");
     const sum = $("ltx-summary");
+    const syncMeta = $("ltx-sync-meta");
     if (!box) return;
 
-    // 各库最近一次扫描摘要
+    // 各库最近一次扫描摘要（正常时在右上角精简展示，出错时展开提示条）
     const scanRows = Object.keys(scans || {})
       .map((k) => ({ id: k, ...scans[k] }))
       .filter((s) => s && s.at)
       .sort((a, b) => (b.at || 0) - (a.at || 0));
-    if (sum) {
+
+    if (syncMeta) {
       if (!scanRows.length) {
+        syncMeta.textContent = "尚未执行扫描";
+      } else {
+        const latest = new Date((scanRows[0].at || 0) * 1000).toLocaleString();
+        syncMeta.textContent = `Emby 判据排重 · 同步于 ${latest}`;
+      }
+    }
+
+    const failedScans = scanRows.filter((s) => s.ok === false);
+    if (sum) {
+      if (!failedScans.length) {
         sum.hidden = true;
       } else {
         sum.hidden = false;
-        sum.innerHTML = scanRows
-          .slice(0, 6)
+        sum.innerHTML = failedScans
+          .slice(0, 4)
           .map((s) => {
             const when = new Date((s.at || 0) * 1000).toLocaleString();
-            const status = s.ok === false ? `<span class="ltx-badge bad">失败</span>` : "";
-            const body = s.ok === false
-              ? escapeHtml(s.error || "")
-              : `扫描 ${s.scanned || 0} · 已是 ${s.already || 0} · 待补 ${s.candidates || 0} · 找到 ${s.found || 0} · 提交 ${s.submitted || 0}`;
-            return `<div class="ltx-sum-row">${status}<span class="ltx-dim">${when}</span> ${body}</div>`;
+            return `<div class="ltx-sum-row"><span class="ltx-badge bad">扫描失败</span><span class="ltx-dim">${when}</span> ${escapeHtml(s.error || "")}</div>`;
           })
           .join("");
       }
     }
 
+    // 海报上方横向胶囊筛选栏（直接显示各项数字）
     const c = (res && res.counts) || {};
     const cnt = $("ltx-counts");
     if (cnt) {
-      const dry = c.dry_run ? `（模拟 ${c.dry_run}）` : "";
-      cnt.innerHTML =
-        `共 <b>${c.total || 0}</b> · 待补 <b>${c.pending || 0}</b>` +
-        ` · 可补 <b>${c.ready || 0}</b> · 找到 <b>${c.found || 0}</b>` +
-        ` · 已提交 <b>${c.submitted || 0}</b>${dry} · 已是 LTX <b>${c.already || 0}</b>`;
+      const cur = state.ltxOnly || "";
+      const dry = c.dry_run ? `<em class="ltx-pill-sub">（模拟 ${c.dry_run}）</em>` : "";
+      const pills = [
+        { key: "", label: `全部 <b>${c.total || 0}</b>`, title: "全部番号" },
+        { key: "todo", label: `<span class="ltx-pill-ico">↻</span>可补 <b>${c.ready || 0}</b>`, title: "可补（有资源未提交）" },
+        { key: "pending", label: `待补 <b>${c.pending || 0}</b>`, title: "待补（全部非 LTX）" },
+        { key: "found", label: `找到资源 <b>${c.found || 0}</b>`, title: "avdb 已找到资源" },
+        { key: "submitted", label: `<span class="ltx-pill-ico">✓</span>已提交 <b>${c.submitted || 0}</b>${dry}`, title: "已提交下载" },
+        { key: "none", label: `无资源 <b>${c.none || 0}</b>`, title: "avdb 无 LTX 资源" },
+        { key: "failed", label: `提交失败 <b>${c.failed || 0}</b>`, title: "提交失败" },
+        { key: "already", label: `<span class="ltx-pill-ico">✓</span>已是 LTX <b>${c.already || 0}</b>`, title: "已是 LTX" },
+      ];
+      cnt.innerHTML = pills
+        .map(
+          (p) =>
+            `<button type="button" class="ltx-pill${cur === p.key ? " is-active" : ""}" data-only="${p.key}" role="tab" aria-selected="${cur === p.key ? "true" : "false"}" title="${p.title}">${p.label}</button>`
+        )
+        .join("");
+      cnt.querySelectorAll(".ltx-pill").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.ltxOnly = btn.dataset.only || "";
+          if ($("ltx-filter")) $("ltx-filter").value = state.ltxOnly;
+          refreshLtxItems(1);
+        });
+      });
     }
+
     renderLtxPager(
       (res && res.page) || 1,
       (res && res.pages) || 1,
@@ -3434,38 +3507,62 @@
       return;
     }
 
-    const head = `<div class="ltx-items-head">
-        <span>本页 <b>${items.length}</b> 条${res && res.filtered ? "（筛选后）" : ""}</span>
-        <span class="ltx-dim">按最近更新时间排序</span>
-      </div>`;
-
-    const rows = items
+    const cards = items
       .map((it) => {
-        const hits = (it.judge_hits || []).join(" · ");
-        const src = it.source_state === "found"
-          ? `<span class="ltx-dim">${it.source_count || 0} 个资源${it.source_title ? "：" + escapeHtml(it.source_title) : ""}</span>`
-          : it.source_state === "none"
-            ? '<span class="ltx-dim">avdb 无 LTX 资源</span>'
-            : it.source_state === "error"
-              ? `<span class="ltx-dim bad">${escapeHtml(it.source_note || "搜索失败")}</span>`
-              : '<span class="ltx-dim">未查询</span>';
+        const fh = escapeHtml(it.fanhao);
+        const libName = it.library_name || "媒体库";
+        const tagTail = it.is_ltx ? "LTX" : (it.source_site || "");
+        const coverTag = tagTail ? `${libName} · ${tagTail}` : libName;
+        const coverUrl = `/api/ltx/cover/${encodeURIComponent(it.fanhao)}?v=${encodeURIComponent(it.emby_id || "1")}`;
+        const coverImg = it.has_cover
+          ? `<img class="ltx-cover-img" src="${coverUrl}" alt="${fh}" loading="lazy" decoding="async">`
+          : "";
+
+        const metaParts = [libName];
+        if (it.source_site) metaParts.push(it.source_site);
+        else if (it.source_state === "none") metaParts.push("无源");
+        else if (it.source_state === "error") metaParts.push("搜索失败");
+        else if ((it.judge_hits || []).length) metaParts.push(it.judge_hits[0]);
+        const dstr = ltxShortDate(it.updated_at);
+        if (dstr) metaParts.push(dstr);
+
         const btn = it.is_ltx
           ? ""
-          : `<button type="button" class="btn btn-ghost btn-sm ltx-dl" data-fanhao="${escapeHtml(it.fanhao)}">下载</button>`;
-        return `<div class="ltx-item">
-            <span class="chip ltx-fanhao" data-copy="${escapeHtml(it.fanhao)}" title="点击复制">${escapeHtml(it.fanhao)}</span>
-            <span class="ltx-item-main">
-              <span class="ltx-item-title">${escapeHtml(it.title || "—")}</span>
-              <span class="ltx-item-sub">${escapeHtml(it.library_name || "")}${hits ? " · " + escapeHtml(hits) : ""}</span>
-            </span>
-            ${ltxStateBadge(it)}
-            ${src}
-            ${btn}
-          </div>`;
+          : `<button type="button" class="btn btn-xs ltx-dl" data-fanhao="${fh}">下载</button>`;
+
+        return `<article class="ltx-card">
+            <div class="ltx-cover">
+              <div class="ltx-cover-fallback" aria-hidden="true">
+                <span class="ltx-cover-code">${fh}</span>
+              </div>
+              ${coverImg}
+              <span class="ltx-cover-tag">${escapeHtml(coverTag)}</span>
+              ${ltxStateBadge(it)}
+            </div>
+            <div class="ltx-card-body">
+              <div class="ltx-card-title" title="${escapeHtml(it.title || it.source_title || it.fanhao)}">
+                <span class="chip ltx-fanhao" data-copy="${fh}" title="点击复制 ${fh}">${fh}</span>
+                <span class="ltx-title-text">${escapeHtml(ltxDisplayTitle(it))}</span>
+              </div>
+              <div class="ltx-card-foot">
+                <span class="ltx-card-meta" title="${escapeHtml(it.source_note || metaParts.join(" · "))}">${escapeHtml(metaParts.join(" · "))}</span>
+                ${btn}
+              </div>
+            </div>
+          </article>`;
       })
       .join("");
 
-    box.innerHTML = head + rows;
+    box.innerHTML = `<div class="ltx-poster-grid">${cards}</div>`;
+    box.querySelectorAll(".ltx-cover-img").forEach((img) => {
+      if (img.complete) {
+        if (img.naturalWidth > 0) img.classList.add("is-loaded");
+        else img.classList.add("is-missing");
+      } else {
+        img.addEventListener("load", () => img.classList.add("is-loaded"), { once: true });
+        img.addEventListener("error", () => img.classList.add("is-missing"), { once: true });
+      }
+    });
     box.querySelectorAll(".ltx-dl").forEach((btn) => {
       btn.addEventListener("click", () => downloadLtxOne(btn.dataset.fanhao, btn));
     });
@@ -3502,6 +3599,7 @@
     document.querySelectorAll("#view-ltx .ltx-pane").forEach((pane) => {
       pane.hidden = pane.dataset.ltxPane !== tab;
     });
+    if ($("ltx-task-toolbar")) $("ltx-task-toolbar").hidden = tab !== "task";
     try {
       localStorage.setItem("xiban.ltxTab", tab);
     } catch (e) {
@@ -3530,6 +3628,12 @@
     if ($("ltx-filter")) {
       $("ltx-filter").addEventListener("change", () => {
         state.ltxOnly = $("ltx-filter").value;
+        refreshLtxItems(1);
+      });
+    }
+    if ($("ltx-lib-filter")) {
+      $("ltx-lib-filter").addEventListener("change", () => {
+        state.ltxLibId = $("ltx-lib-filter").value;
         refreshLtxItems(1);
       });
     }

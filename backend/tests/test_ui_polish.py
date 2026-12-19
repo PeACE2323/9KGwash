@@ -221,7 +221,7 @@ check("/api/weight 200", r_weight.status_code == 200 and (r_weight.get_json() or
 
 # ===========================================================================
 print("\n=== F. 防缓存响应头与构建日期时区 ===")
-check("版本号已升至 9.29.2", BASE_VERSION == "9.29.2", BASE_VERSION)
+check("版本号已升至 9.30.0", BASE_VERSION == "9.30.0", BASE_VERSION)
 
 cc_home = r_home.headers.get("Cache-Control", "")
 check("首页响应含 no-store 与 no-cache", "no-store" in cc_home and "no-cache" in cc_home, cc_home)
@@ -281,6 +281,128 @@ check("html 应用 zoom 自适应缩放", "zoom: var(--ui-scale, 1);" in CSS)
 check("含 1080p/2K/4K 多档分辨率缩放媒体查询",
       "@media (min-width: 1850px)" in CSS and "@media (min-width: 2400px)" in CSS and "@media (min-width: 3500px)" in CSS)
 check("placeHelpTip 补偿 root zoom", "getComputedStyle(document.documentElement).zoom" in JS)
+
+# ===========================================================================
+print("\n=== H. LTX 海报墙与封面代理 ===")
+from app.services import ltx as ltx_svc, ltx_store  # noqa: E402
+
+meta_dir = os.path.join(TMP, "meta_root")
+mount_dir = os.path.join(TMP, "mount_root")
+abp_meta_dir = os.path.join(meta_dir, "ABP-100")
+abp_mount_dir = os.path.join(mount_dir, "ABP-200")
+os.makedirs(abp_meta_dir, exist_ok=True)
+os.makedirs(abp_mount_dir, exist_ok=True)
+fake_jpg = b"\xff\xd8\xff\xe0FAKEJPG"
+fake_png = b"\x89PNG\r\n\x1a\nFAKEPNG"
+with open(os.path.join(abp_meta_dir, "fanart.jpg"), "wb") as f:
+    f.write(fake_jpg)
+with open(os.path.join(abp_mount_dir, "fanart.jpg"), "wb") as f:
+    f.write(fake_jpg)
+
+orig_meta = config.metadata_base_path
+orig_mount = config.mount_base_path
+orig_req_get = ltx_svc.requests.get
+captured_emby = {}
+
+
+class _FakeImgResp:
+    def __init__(self, status_code, content, ctype):
+        self.status_code = status_code
+        self.content = content
+        self.headers = {"Content-Type": ctype}
+
+
+def _fake_get(url, headers=None, timeout=6):
+    captured_emby["url"] = url
+    captured_emby["headers"] = headers or {}
+    if "/Images/Backdrop/0" in url and "emby-300" in url:
+        return _FakeImgResp(200, fake_png, "image/png; charset=utf-8")
+    return _FakeImgResp(404, b"", "text/plain")
+
+
+try:
+    config.metadata_base_path = lambda: meta_dir
+    config.mount_base_path = lambda: mount_dir
+    ltx_svc.requests.get = _fake_get
+
+    ltx_store.clear_state()
+    ltx_store.upsert_item(
+        "ABP-100",
+        title="本地元数据封面测试",
+        path=os.path.join(abp_meta_dir, "ABP-100.strm"),
+        library_id="lib-01",
+        library_name="日本有码",
+        is_ltx=False,
+        source_state="found",
+        source_count=2,
+        source_site="ltx",
+    )
+    ltx_store.upsert_item(
+        "ABP-200",
+        title="网盘目录不读封面测试",
+        path=os.path.join(abp_mount_dir, "ABP-200.mp4"),
+        library_id="lib-02",
+        library_name="欧美",
+        is_ltx=True,
+    )
+    ltx_store.upsert_item(
+        "ABP-300",
+        title="Emby 封面代理测试",
+        path="/other/ABP-300.strm",
+        emby_id="emby-300",
+        library_id="lib-01",
+        library_name="日本有码",
+        is_ltx=False,
+        source_state="none",
+    )
+
+    r_miss = client.get("/api/ltx/cover/NOPE-999")
+    check("未知番号封面返回 404", r_miss.status_code == 404, r_miss.status_code)
+
+    r_local = client.get("/api/ltx/cover/ABP-100")
+    check("本地元数据 fanart.jpg 返回 200 image/jpeg",
+          r_local.status_code == 200 and r_local.mimetype == "image/jpeg" and r_local.data == fake_jpg,
+          (r_local.status_code, r_local.mimetype))
+    cc_cov = r_local.headers.get("Cache-Control", "")
+    check("封面响应保留私有缓存而非 no-store",
+          "max-age=3600" in cc_cov and "no-store" not in cc_cov, cc_cov)
+
+    r_mount = client.get("/api/ltx/cover/ABP-200")
+    check("绝不从网盘挂载目录读取封面", r_mount.status_code == 404, r_mount.status_code)
+
+    r_emby = client.get("/api/ltx/cover/ABP-300")
+    check("Emby Backdrop 封面代理成功",
+          r_emby.status_code == 200 and r_emby.mimetype == "image/png" and r_emby.data == fake_png,
+          (r_emby.status_code, r_emby.mimetype))
+    check("代理向 Emby 传入 Token 且不暴露给前端",
+          captured_emby.get("headers", {}).get("X-Emby-Token") == "secret-emby-key"
+          and "/Items/emby-300/Images/Backdrop/0" in captured_emby.get("url", ""),
+          captured_emby)
+
+    r_all = client.get("/api/ltx/items")
+    d_all = r_all.get_json() or {}
+    check("/api/ltx/items 全量 counts 为 3", (d_all.get("counts") or {}).get("total") == 3, d_all.get("counts"))
+    row100 = next((x for x in d_all.get("items") or [] if x.get("fanhao") == "ABP-100"), {})
+    check("条目返回 source_site/emby_id/has_cover",
+          row100.get("source_site") == "ltx" and "emby_id" in row100 and row100.get("has_cover") is True,
+          row100)
+
+    r_lib1 = client.get("/api/ltx/items?library_id=lib-01")
+    d_lib1 = r_lib1.get_json() or {}
+    check("按 library_id 筛选返回对应库的 counts",
+          (d_lib1.get("counts") or {}).get("total") == 2 and (d_lib1.get("counts") or {}).get("already") == 0,
+          d_lib1.get("counts"))
+finally:
+    config.metadata_base_path = orig_meta
+    config.mount_base_path = orig_mount
+    ltx_svc.requests.get = orig_req_get
+
+check("HTML 含媒体库筛选下拉 #ltx-lib-filter", 'id="ltx-lib-filter"' in HTML)
+check("HTML 含横向胶囊筛选栏 .ltx-pill-bar", "ltx-pill-bar" in HTML)
+check("CSS 定义海报墙网格与卡片样式",
+      all(tok in CSS for tok in (".ltx-poster-grid", ".ltx-card", ".ltx-cover", ".ltx-pill")))
+check("JS 渲染封面代理与胶囊筛选",
+      "/api/ltx/cover/" in JS and "ltx-poster-grid" in JS and "ltx-pill" in JS)
 
 print("\n" + "=" * 50)
 print(f"结果: {PASS} 通过, {FAIL} 失败")

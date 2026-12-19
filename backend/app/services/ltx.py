@@ -21,6 +21,7 @@ import time
 
 import requests
 
+from .. import config
 from ..logging_setup import categorized
 from . import fanhao, ltx_store, naming, progress
 
@@ -841,12 +842,14 @@ def run_library_task(
         found += 1
         tid = _num(_first(rows[0], *_TID_KEYS))
         title = str(_first(rows[0], "title", "name", default="") or "")
+        site = _site_of(rows[0])
         ltx_store.upsert_item(
             key,
             source_state="found",
             source_count=len(rows),
             source_tid=tid,
             source_title=title,
+            source_site=site,
         )
         if len(rows) > 1:
             logger.info(
@@ -976,6 +979,7 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
 
     tid = _num(_first(rows[0], *_TID_KEYS))
     title = str(_first(rows[0], "title", "name", default="") or "")
+    site = _site_of(rows[0])
     if not tid:
         return {"ok": False, "error": "搜索结果里没有 tid", "fanhao": key}
 
@@ -986,6 +990,7 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
             source_count=len(rows),
             source_tid=tid,
             source_title=title,
+            source_site=site,
             download_state="dry_run",
         )
         ltx_store.save_state()
@@ -999,6 +1004,7 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
         source_count=len(rows),
         source_tid=tid,
         source_title=title,
+        source_site=site,
         download_state="submitted" if ok else "failed",
         download_note=note,
         submitted_at=time.time() if ok else None,
@@ -1017,6 +1023,100 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
         "note": note,
         "error": "" if ok else note,
     }
+
+
+_EMBY_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_COVER_MAX_BYTES = 10 * 1024 * 1024
+_COVER_MIME_BY_EXT = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
+
+
+def _read_local_meta_cover(item_path: str) -> tuple[bytes, str] | None:
+    """仅从 METADATA_BASE_PATH 内的影片目录读取本地封面，绝不触碰网盘挂载目录。"""
+    if not item_path:
+        return None
+    meta_root = config.metadata_base_path()
+    if not meta_root or not os.path.isdir(meta_root):
+        return None
+    try:
+        real_meta = os.path.realpath(meta_root)
+        real_dir = os.path.realpath(os.path.dirname(item_path))
+        if os.path.commonpath([real_dir, real_meta]) != real_meta:
+            return None
+    except ValueError:
+        return None
+    if not os.path.isdir(real_dir):
+        return None
+
+    stem = os.path.splitext(os.path.basename(item_path))[0]
+    candidates = [
+        "fanart.jpg",
+        "fanart.png",
+        "fanart.webp",
+        "landscape.jpg",
+        "backdrop.jpg",
+        "thumb.jpg",
+        f"{stem}-fanart.jpg",
+        f"{stem}-thumb.jpg",
+        "poster.jpg",
+        "folder.jpg",
+        f"{stem}-poster.jpg",
+    ]
+    for name in candidates:
+        fp = os.path.join(real_dir, name)
+        if not os.path.isfile(fp):
+            continue
+        try:
+            size = os.path.getsize(fp)
+            if size <= 0 or size > _COVER_MAX_BYTES:
+                continue
+            with open(fp, "rb") as f:
+                data = f.read()
+            ext = os.path.splitext(name)[1].lower()
+            return data, _COVER_MIME_BY_EXT.get(ext, "image/jpeg")
+        except OSError:
+            continue
+    return None
+
+
+def fetch_cover(fanhao_key: str) -> tuple[bytes, str] | None:
+    """代理获取影片封面（优先 Emby 横图/海报，回退本地元数据目录）。"""
+    key = str(fanhao_key or "").strip()
+    if not key:
+        return None
+    item = ltx_store.get_item(key) or ltx_store.get_item(key.upper())
+    if not item:
+        return None
+
+    cfg = ltx_store.current_ltx_config()
+    emby_id = str(item.get("emby_id") or "").strip()
+    base = str(cfg.get("EMBY_BASE") or "").rstrip("/")
+    emby_key = str(cfg.get("EMBY_KEY") or "").strip()
+
+    if base and emby_key and _EMBY_ID_RE.match(emby_id):
+        headers = {"X-Emby-Token": emby_key}
+        endpoints = (
+            f"{base}/Items/{emby_id}/Images/Backdrop/0?maxWidth=640&quality=82",
+            f"{base}/Items/{emby_id}/Images/Thumb/0?maxWidth=640&quality=82",
+            f"{base}/Items/{emby_id}/Images/Primary?maxWidth=640&quality=82",
+        )
+        for url in endpoints:
+            try:
+                r = requests.get(url, headers=headers, timeout=6)
+            except Exception:  # noqa: BLE001
+                break
+            if r.status_code != 200 or not r.content:
+                continue
+            ctype = (r.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if not ctype.startswith("image/"):
+                continue
+            return r.content, ctype
+
+    return _read_local_meta_cover(str(item.get("path") or ""))
 
 
 # ---------------------------------------------------------------------------

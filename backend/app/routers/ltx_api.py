@@ -5,7 +5,7 @@ from __future__ import annotations
 import threading
 import time
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, Response, jsonify, request
 
 from ..logging_setup import categorized
 from ..services import ltx, ltx_store, progress
@@ -253,6 +253,7 @@ def _row_of(key: str, it: dict) -> dict:
         "fanhao": key,
         "title": it.get("title", ""),
         "path": it.get("path", ""),
+        "emby_id": it.get("emby_id", ""),
         "library_id": it.get("library_id", ""),
         "library_name": it.get("library_name", ""),
         "is_ltx": bool(it.get("is_ltx")),
@@ -260,8 +261,10 @@ def _row_of(key: str, it: dict) -> dict:
         "source_state": it.get("source_state", ""),
         "source_count": it.get("source_count", 0),
         "source_title": it.get("source_title", ""),
+        "source_site": it.get("source_site", ""),
         "source_note": it.get("source_note", ""),
         "download_state": it.get("download_state", ""),
+        "has_cover": bool(it.get("emby_id") or it.get("path")),
         "updated_at": it.get("updated_at", 0),
     }
 
@@ -301,9 +304,11 @@ def _filter_rows(only: str, q: str, library_id: str) -> list[dict]:
     return rows
 
 
-def _counts() -> dict:
+def _counts(library_id: str = "") -> dict:
     total = pending = already = found = submitted = none = failed = todo = dry_run = 0
     for _key, it in ltx_store.all_items().items():
+        if library_id and it.get("library_id") != library_id:
+            continue
         total += 1
         if it.get("is_ltx"):
             already += 1
@@ -367,9 +372,24 @@ def items():
             "pages": pages,
             "page_size": page_size,
             "filtered": bool(only or q or library_id),
-            "counts": _counts(),
+            "counts": _counts(library_id),
             "scans": scans,
         }
+    )
+
+
+@bp.route("/cover/<path:fanhao>", methods=["GET"])
+def cover(fanhao: str):
+    """代理返回影片封面图（避免把 Emby API Key 暴露给浏览器）。"""
+    got = ltx.fetch_cover(fanhao)
+    if got is None:
+        return Response(b"", status=404, headers={"Cache-Control": "private, max-age=120"})
+    data, mime = got
+    return Response(
+        data,
+        status=200,
+        mimetype=mime,
+        headers={"Cache-Control": "private, max-age=3600"},
     )
 
 
