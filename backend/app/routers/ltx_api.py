@@ -366,6 +366,7 @@ def _row_of(key: str, it: dict) -> dict:
         "source_site": it.get("source_site", ""),
         "source_note": it.get("source_note", ""),
         "download_state": it.get("download_state", ""),
+        "download_note": it.get("download_note", ""),
         "has_cover": bool(it.get("emby_id") or it.get("path")),
         "cover_sig": it.get("cover_sig", ""),
         "updated_at": it.get("updated_at", 0),

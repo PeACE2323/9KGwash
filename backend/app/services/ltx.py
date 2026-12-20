@@ -123,6 +123,48 @@ def _num(value) -> int:
         return 0
 
 
+def _avdb_extract_msg(payload) -> str:
+    """从 avdb 响应（含嵌套 data 与 failed_items）中提取首个可读错误消息。"""
+    if not isinstance(payload, dict):
+        return ""
+    msg_keys = ("message", "msg", "detail", "error")
+    for k in msg_keys:
+        v = _first(payload, k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    data = _first(payload, "data")
+    if isinstance(data, dict):
+        for k in msg_keys:
+            v = _first(data, k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        failed_items = _first(data, "failed_items")
+        if isinstance(failed_items, list):
+            for it in failed_items:
+                if isinstance(it, dict):
+                    for k in msg_keys:
+                        v = _first(it, k)
+                        if isinstance(v, str) and v.strip():
+                            return v.strip()
+    return ""
+
+
+def _avdb_check_payload(payload) -> tuple[bool, str]:
+    """校验 avdb HTTP 200 JSON 的业务状态码（兼容 code / ok / success 字段）。"""
+    if not isinstance(payload, dict):
+        return True, ""
+    code = _first(payload, "code")
+    if code is not None and _num(code) not in (0, 200):
+        return False, _avdb_extract_msg(payload) or f"avdb 返回错误码 {code}"
+    ok_flag = _first(payload, "ok")
+    if ok_flag is False:
+        return False, _avdb_extract_msg(payload) or "avdb 返回失败"
+    success_flag = _first(payload, "success")
+    if success_flag is False:
+        return False, _avdb_extract_msg(payload) or "avdb 返回失败"
+    return True, ""
+
+
 # ---------------------------------------------------------------------------
 # 文件名 → 番号
 # ---------------------------------------------------------------------------
@@ -402,6 +444,9 @@ def avdb_search(cfg: dict, token: str, number: str, lib: dict) -> tuple[list[dic
         payload = r.json()
     except Exception:  # noqa: BLE001
         return [], "avdb 返回的不是 JSON"
+    ok_biz, biz_err = _avdb_check_payload(payload)
+    if not ok_biz:
+        return [], biz_err
     return _as_list(payload), ""
 
 
@@ -490,6 +535,9 @@ def avdb_library_status(cfg: dict, token: str, numbers: list[str]) -> tuple[dict
         payload = r.json()
     except Exception:  # noqa: BLE001
         return {}, "avdb 返回的不是 JSON"
+    ok_biz, biz_err = _avdb_check_payload(payload)
+    if not ok_biz:
+        return {}, biz_err
 
     out: dict = {}
     for row in _as_list(payload):
@@ -527,8 +575,24 @@ def avdb_submit(cfg: dict, token: str, tid: int) -> tuple[bool, str]:
             timeout=TIMEOUT,
         )
         if r.status_code == 200:
-            return True, "已提交（download）"
-        first_err = f"download 返回 {r.status_code}"
+            payload = None
+            try:
+                payload = r.json()
+            except Exception:  # noqa: BLE001
+                payload = None
+            if payload is None:
+                return True, "已提交（download）"
+            ok_biz, biz_err = _avdb_check_payload(payload)
+            if ok_biz:
+                return True, "已提交（download）"
+            first_err = biz_err
+        else:
+            msg = ""
+            try:
+                msg = _avdb_extract_msg(r.json())
+            except Exception:  # noqa: BLE001
+                msg = ""
+            first_err = f"download 返回 {r.status_code}: {msg}" if msg else f"download 返回 {r.status_code}"
     except Exception as e:  # noqa: BLE001
         first_err = f"download 异常: {e}"
 
@@ -542,7 +606,10 @@ def avdb_submit(cfg: dict, token: str, tid: int) -> tuple[bool, str]:
             timeout=TIMEOUT,
         )
         if r2.status_code == 200:
-            magnet = _extract_magnet(r2.json())
+            p2 = r2.json()
+            ok_m, _ = _avdb_check_payload(p2)
+            if ok_m:
+                magnet = _extract_magnet(p2)
     except Exception:  # noqa: BLE001
         pass
     if not magnet:
@@ -556,10 +623,31 @@ def avdb_submit(cfg: dict, token: str, tid: int) -> tuple[bool, str]:
             timeout=TIMEOUT,
         )
         if r3.status_code == 200:
-            return True, "已提交（download/link）"
-        return False, f"download/link 返回 {r3.status_code}"
+            p3 = None
+            try:
+                p3 = r3.json()
+            except Exception:  # noqa: BLE001
+                p3 = None
+            if p3 is None:
+                return True, "已提交（download/link）"
+            ok_l, link_err = _avdb_check_payload(p3)
+            if ok_l:
+                return True, "已提交（download/link）"
+        else:
+            msg3 = ""
+            try:
+                msg3 = _avdb_extract_msg(r3.json())
+            except Exception:  # noqa: BLE001
+                msg3 = ""
+            link_err = f"download/link 返回 {r3.status_code}: {msg3}" if msg3 else f"download/link 返回 {r3.status_code}"
+        if first_err and first_err != link_err:
+            return False, f"{first_err}（link 回退失败: {link_err}）"
+        return False, link_err
     except Exception as e:  # noqa: BLE001
-        return False, f"download/link 异常: {e}"
+        link_err = f"download/link 异常: {e}"
+        if first_err and first_err != link_err:
+            return False, f"{first_err}（link 回退失败: {link_err}）"
+        return False, link_err
 
 
 # ---------------------------------------------------------------------------

@@ -3593,10 +3593,10 @@
     const st = item.download_state;
     if (st === "submitted") return '<span class="ltx-badge ok">已提交 ✓</span>';
     if (st === "dry_run") return '<span class="ltx-badge warn">模拟提交</span>';
-    if (st === "failed") return '<span class="ltx-badge bad">提交失败</span>';
+    if (st === "failed") return `<span class="ltx-badge bad" title="${escapeHtml(item.download_note || "提交失败")}">提交失败</span>`;
     if (item.source_state === "found") return `<span class="ltx-badge warn">可补 · ${item.source_count || 1}源</span>`;
     if (item.source_state === "none") return '<span class="ltx-badge">无资源</span>';
-    if (item.source_state === "error") return '<span class="ltx-badge bad">搜索失败</span>';
+    if (item.source_state === "error") return `<span class="ltx-badge bad" title="${escapeHtml(item.source_note || "搜索失败")}">搜索失败</span>`;
     return '<span class="ltx-badge">待查</span>';
   }
 
@@ -3731,6 +3731,10 @@
           ? ""
           : `<button type="button" class="btn btn-xs ltx-dl" data-fanhao="${fh}">下载</button>`;
 
+        const metaTitle = (it.download_state === "failed" && it.download_note)
+          ? it.download_note
+          : (it.source_note || metaParts.join(" · "));
+
         return `<article class="ltx-card" data-fanhao="${fh}">
             <div class="ltx-cover">
               <div class="ltx-cover-fallback" aria-hidden="true">
@@ -3749,7 +3753,7 @@
                 <label class="ltx-card-check" title="选择此片">
                   <input type="checkbox" class="ltx-card-cb" data-fanhao="${fh}" aria-label="选择 ${fh}">
                 </label>
-                <span class="ltx-card-meta" title="${escapeHtml(it.source_note || metaParts.join(" · "))}">${escapeHtml(metaParts.join(" · "))}</span>
+                <span class="ltx-card-meta" title="${escapeHtml(metaTitle)}">${escapeHtml(metaParts.join(" · "))}</span>
                 ${btn}
               </div>
             </div>

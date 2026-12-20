@@ -356,6 +356,75 @@ def section_d():
     check("D16 link 体含磁力", link_body.get("link") == "magnet:?xt=z")
     check("D17 link 体含 tid", link_body.get("tid") == 12)
 
+    # HTTP 200 + 业务错误码（Go 版 avdb 常见返回）
+    FAKE.reset()
+    FAKE.add("GET", "/articles/download", lambda u, k: Resp(200, {"code": 0, "message": "操作成功"}))
+    ok_c0, note_c0 = ltx.avdb_submit(base_cfg(), "t", 13)
+    check("D25 submit HTTP 200 + code=0 成功", ok_c0 is True and "download" in note_c0, note_c0)
+
+    FAKE.reset()
+    FAKE.add(
+        "GET",
+        "/articles/download",
+        lambda u, k: Resp(200, {"code": 1, "message": "下载规则正则表达式无效或不受支持", "data": None}),
+    )
+    FAKE.add("POST", "/articles/magnets", lambda u, k: Resp(200, {"code": 1, "message": "无磁力"}))
+    ok_c1, note_c1 = ltx.avdb_submit(base_cfg(), "t", 14)
+    check(
+        "D26 submit HTTP 200 + code=1 判定失败并透传原因",
+        ok_c1 is False and "下载规则正则表达式无效或不受支持" in note_c1,
+        note_c1,
+    )
+
+    FAKE.reset()
+    FAKE.add("GET", "/articles/download", lambda u, k: Resp(200, {"code": 1, "message": "自动规则失败"}))
+    FAKE.add(
+        "POST",
+        "/articles/magnets",
+        lambda u, k: Resp(200, {"code": 0, "data": [{"magnet": "magnet:?xt=fallback"}]}),
+    )
+    FAKE.add("POST", "/articles/download/link", lambda u, k: Resp(200, {"code": 0, "message": "ok"}))
+    ok_fb, note_fb = ltx.avdb_submit(base_cfg(), "t", 15)
+    check("D27 submit code=1 回退 link code=0 成功", ok_fb is True and "link" in note_fb, note_fb)
+
+    FAKE.reset()
+    FAKE.add("POST", "/articles/search", lambda u, k: Resp(200, {"code": 1, "message": "检索异常"}))
+    s_rows, s_err = ltx.avdb_search(base_cfg(), "t", "ABP-123", lib())
+    check("D28 search HTTP 200 + code=1 失败", s_rows == [] and "检索异常" in s_err, f"{s_rows}/{s_err}")
+
+    FAKE.reset()
+    FAKE.add("POST", "/articles/library-status", lambda u, k: Resp(200, {"code": 1, "message": "状态异常"}))
+    ls_map, ls_err = ltx.avdb_library_status(base_cfg(), "t", ["ABP-123"])
+    check("D29 library-status HTTP 200 + code=1 失败", ls_map == {} and "状态异常" in ls_err, f"{ls_map}/{ls_err}")
+
+    # download_by_fanhao 遇到 HTTP 200 + code=1 时落盘 failed/download_note 并通过 /api/ltx/items 透传
+    reset_store()
+    ltx_store.clear_state()
+    ltx_store.save_ltx_config(base_cfg(DRY_RUN=False, LIBRARIES=[dict(lib())]))
+    FAKE.reset()
+    FAKE.add("POST", "/articles/search", lambda u, k: Resp(200, {"code": 0, "data": [{"tid": 99, "website": "ltx", "title": "T99"}]}))
+    FAKE.add("GET", "/articles/download", lambda u, k: Resp(200, {"code": 1, "message": "规则正则不支持"}))
+    FAKE.add("POST", "/articles/magnets", lambda u, k: Resp(200, {"code": 1, "message": "no magnet"}))
+    dl_res = ltx.download_by_fanhao("STARS-171", dry_run=False)
+    it_st = ltx_store.get_item("STARS-171")
+    check(
+        "D30 download_by_fanhao 业务失败标记 failed",
+        dl_res.get("ok") is False
+        and it_st.get("download_state") == "failed"
+        and "规则正则不支持" in (it_st.get("download_note") or ""),
+        f"{dl_res} / {it_st}",
+    )
+    app_cli = create_app().test_client()
+    r_items = app_cli.get("/api/ltx/items?q=STARS-171")
+    it_rows = (r_items.get_json() or {}).get("items") or []
+    check(
+        "D31 /api/ltx/items 透传 download_note",
+        r_items.status_code == 200
+        and len(it_rows) == 1
+        and "规则正则不支持" in (it_rows[0].get("download_note") or ""),
+        str(it_rows),
+    )
+
 
 # ---------------------------------------------------------------------------
 # E. 扫描主流程
