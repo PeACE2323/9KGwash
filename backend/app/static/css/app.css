@@ -3868,17 +3868,42 @@ html[data-theme="light"] .subnav-item:hover {
 .field-span-2 {
   grid-column: 1 / -1;
 }
+.ltx-policy-grid {
+  grid-template-columns: minmax(210px, 1fr) minmax(160px, 0.72fr) minmax(320px, 2.2fr);
+  align-items: start;
+}
+@media (max-width: 960px) {
+  .ltx-policy-grid {
+    grid-template-columns: 1fr;
+  }
+}
 .ltx-field-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+  min-height: 22px;
+  line-height: 1.4;
+}
+.ltx-field-head > span:first-child {
+  font-size: 13.5px;
+  color: var(--text-dim);
+  font-weight: 500;
 }
 .ltx-field-tools {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+}
+.ms-head-btn {
+  padding: 1px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  height: 22px;
+}
+.card.has-open-picker {
+  z-index: 60;
 }
 .ltx-lib {
   position: relative;
@@ -3898,7 +3923,7 @@ html[data-theme="light"] .subnav-item:hover {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 40px;
+  min-height: 41px;
   padding: 5px 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
@@ -4016,6 +4041,10 @@ html[data-theme="light"] .subnav-item:hover {
   box-shadow: var(--shadow);
   overflow: hidden;
   backdrop-filter: blur(12px);
+}
+.ms-picker.drop-up .ms-dropdown {
+  top: auto;
+  bottom: calc(100% + 6px);
 }
 .ms-dropdown[hidden] {
   display: none;

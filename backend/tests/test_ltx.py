@@ -823,7 +823,12 @@ def section_h():
         and "SECTIONS" in js
         and ".ms-picker" in css
         and ".ms-chip" in css
-        and ".ms-dropdown" in css,
+        and ".ms-dropdown" in css
+        and ".card.has-open-picker" in css
+        and ".ms-picker.drop-up" in css
+        and ".ltx-policy-grid" in css
+        and 'form-grid ltx-policy-grid' in html
+        and '<div class="field field-span-2">\n                <div class="ltx-field-head">' not in html,
     )
     # 二级目录：连接设置已迁入「运行配置」，LTX 二级页签改为「媒体库策略」
     i_cfg = html.find('id="view-config"')

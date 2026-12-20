@@ -3140,13 +3140,25 @@
       open = !!next;
       if (open) closeAllSectionPickers(apiObj);
       root.classList.toggle("is-open", open);
+      const cardEl = root.closest(".card");
+      if (cardEl) cardEl.classList.toggle("has-open-picker", open);
       const libCard = root.closest(".ltx-lib");
       if (libCard) libCard.classList.toggle("has-open-picker", open);
       controlEl.setAttribute("aria-expanded", open ? "true" : "false");
       dropEl.hidden = !open;
       if (open) {
+        const scroller = root.closest(".content");
+        const bounds = scroller
+          ? scroller.getBoundingClientRect()
+          : { top: 0, bottom: window.innerHeight || document.documentElement.clientHeight };
+        const rect = controlEl.getBoundingClientRect();
+        const spaceBelow = bounds.bottom - rect.bottom;
+        const spaceAbove = rect.top - bounds.top;
+        root.classList.toggle("drop-up", spaceBelow < 260 && spaceAbove > spaceBelow);
         renderList();
         searchEl.focus();
+      } else {
+        root.classList.remove("drop-up");
       }
     }
 

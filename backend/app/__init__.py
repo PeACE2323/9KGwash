@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 import os
 
 # 基础语义版本号：功能有迭代时手动递增
-BASE_VERSION = "9.33.0"
+BASE_VERSION = "9.33.1"
 
 __version__ = BASE_VERSION
 
