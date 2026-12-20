@@ -48,11 +48,12 @@ DEFAULT_LTX_CONFIG = {
     "AVDB_TOKEN": "",
     "AVDB_USER": "",
     "AVDB_PASS": "",
-    # 「已经是 LTX 版」的判定关键字（文件名 / Emby 标签，不分大小写）
+    # 「已经是 LTX 版」的判定关键字（文件名 / Emby 标签 / avdb 来源，不分大小写）
     "MARK_KEYWORDS": ["ltx"],
-    # 到 avdb 的哪些资源站里找 LTX 资源（站点枚举：ltx / ltxjav / ftav …）
+    # 启用的 avdb 资源板块及下载优先级（顺序即优先级，留空 = 不限板块）
+    "SECTIONS": [],
+    # 旧版字段（保留无损读写以兼容老配置，主链路已切换为 SECTIONS）
     "SOURCE_SITES": ["ltx", "ltxjav"],
-    # 同一个番号命中多个资源站时的下载优先级（靠前优先，未列出的排最后）
     "SITE_PRIORITY": ["ltx", "ltxjav", "ftav"],
     # 单次最多提交多少个下载（防止一次把 115 打爆）
     "MAX_PER_RUN": 30,
@@ -143,6 +144,26 @@ def _norm_sites(raw, default_key: str = "SOURCE_SITES") -> list[str]:
         if v and v not in out:
             out.append(v)
     return out or list(DEFAULT_LTX_CONFIG[default_key])
+
+
+def _norm_sections(raw) -> list[str]:
+    """规范化板块列表：保留原始大小写、按小写去重、严格保持选择顺序，允许为空。"""
+    if isinstance(raw, str):
+        raw = raw.replace("，", ",").replace("、", ",").replace("\n", ",").split(",")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        v = str(item or "").strip()
+        if not v:
+            continue
+        k = v.lower()
+        if k in seen:
+            continue
+        seen.add(k)
+        out.append(v)
+    return out
 
 
 def _norm_times(raw) -> list[str]:
@@ -363,13 +384,21 @@ def normalize_library(raw: dict, idx: int = 0) -> dict | None:
             hh, mm = times[0].split(":")
             cron_full = f"{int(mm)} {int(hh)} * * *"
 
+    if "sections" in raw and raw.get("sections") is not None:
+        sections = _norm_sections(raw.get("sections"))
+    elif str(raw.get("section") or "").strip():
+        sections = _norm_sections(raw.get("section"))
+    else:
+        sections = []
+
     return {
         "id": lib_id,
         "name": str(raw.get("name") or lib_id).strip(),
         "enabled": bool(raw.get("enabled", True)),
         "judge": judge,
         "sites": _norm_sites(raw.get("sites")),
-        "section": str(raw.get("section") or "").strip(),
+        "sections": sections,
+        "section": sections[0] if len(sections) == 1 else "",
         "max_per_run": max_per_run,
         # 全量补全 / 增量补全 各自的 cron（空 = 关闭该补全任务）。
         # 字段名沿用旧的 cron_full / cron_incr，老配置原样迁移；
@@ -391,6 +420,7 @@ def normalize_ltx_config(raw: dict) -> dict:
     out["AVDB_PASS"] = str(out.get("AVDB_PASS") or "")
 
     out["MARK_KEYWORDS"] = _norm_keywords(out.get("MARK_KEYWORDS"))
+    out["SECTIONS"] = _norm_sections(out.get("SECTIONS"))
     out["SOURCE_SITES"] = _norm_sites(out.get("SOURCE_SITES"))
     out["SITE_PRIORITY"] = _norm_sites(out.get("SITE_PRIORITY"), "SITE_PRIORITY")
 

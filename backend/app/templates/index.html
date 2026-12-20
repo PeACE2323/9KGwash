@@ -653,27 +653,28 @@
               </label>
             </div>
 
-            <div class="form-subhead">判据与资源站策略</div>
+            <div class="form-subhead">判据与资源板块策略</div>
             <div class="form-grid">
               <label class="field">
                 <span>「已是 LTX」关键字（逗号分隔）</span>
                 <input type="text" id="ltx-mark-keywords" placeholder="ltx">
-                <small class="field-hint">出现在文件名或 Emby 标签里就认为已经是 LTX 版，不分大小写。</small>
-              </label>
-              <label class="field">
-                <span>avdb 资源站（逗号分隔）</span>
-                <input type="text" id="ltx-source-sites" placeholder="ltx, ltxjav, ftav">
-                <small class="field-hint">avdb 的 <code>website</code> 只有 3 个资源来源站：<code>ltx</code> / <code>ftav</code> / <code>ltxjav</code>；<code>javdb</code>、<code>sehuatang</code>、<code>x1080x</code> 是论坛站，不算资源来源。板块（如「LTX破解」）是另一个维度，填在每个媒体库的「板块」里。</small>
-              </label>
-              <label class="field">
-                <span>资源站优先级（逗号分隔，靠前优先）</span>
-                <input type="text" id="ltx-site-priority" placeholder="ltx, ltxjav, ftav">
-                <small class="field-hint">同一个番号在多个资源站都有资源时，按这个顺序挑一个去下载；不在列表里的站点排最后。</small>
+                <small class="field-hint">出现在文件名、Emby 标签或 avdb 来源里就认为已经是 LTX 版，不分大小写。</small>
               </label>
               <label class="field">
                 <span>单次最多提交下载数</span>
                 <input type="text" id="ltx-max-per-run" placeholder="30">
               </label>
+              <div class="field field-span-2">
+                <div class="ltx-field-head">
+                  <span>avdb 资源板块与优先级</span>
+                  <span class="ltx-field-tools">
+                    <span class="status-msg" id="ltx-sections-msg"></span>
+                    <button type="button" class="btn btn-ghost btn-sm" id="ltx-sections-refresh-btn">↻ 读取板块</button>
+                  </span>
+                </div>
+                <div id="ltx-sections-picker"></div>
+                <small class="field-hint">从 avdb 的 <code>articles/categories</code> 接口读取全部板块。多选后的标签顺序即为资源下载优先级（靠前优先），可拖动标签调整顺序；留空表示不限板块。</small>
+              </div>
             </div>
 
             <div class="switch-row">

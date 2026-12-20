@@ -115,6 +115,7 @@ def get_config():
                 "judge_modes": list(ltx_store.JUDGE_MODES),
                 "default_judge": ltx_store.DEFAULT_JUDGE,
                 "mark_keywords": ltx_store.DEFAULT_LTX_CONFIG["MARK_KEYWORDS"],
+                "sections": ltx_store.DEFAULT_LTX_CONFIG["SECTIONS"],
                 "source_sites": ltx_store.DEFAULT_LTX_CONFIG["SOURCE_SITES"],
                 "site_priority": ltx_store.DEFAULT_LTX_CONFIG["SITE_PRIORITY"],
                 "cron_examples": [
@@ -148,7 +149,7 @@ def save_config():
             if key in ("EMBY_KEY", "AVDB_TOKEN", "AVDB_PASS") and (raw == "" or raw.startswith("*")):
                 continue  # 保留旧值
             merged[key] = raw
-    for key in ("MARK_KEYWORDS", "SOURCE_SITES", "SITE_PRIORITY", "MAX_PER_RUN", "DRY_RUN", "EMBY_REFRESH_CRON", "LIBRARIES"):
+    for key in ("MARK_KEYWORDS", "SECTIONS", "SOURCE_SITES", "SITE_PRIORITY", "MAX_PER_RUN", "DRY_RUN", "EMBY_REFRESH_CRON", "LIBRARIES"):
         if key in data:
             merged[key] = data[key]
 
@@ -162,7 +163,7 @@ def save_config():
     logger.info(
         f"🧩 [LTX] 配置已保存：媒体库 {len(libs)} 个，"
         f"模拟运行={'是' if res.get('DRY_RUN') else '否'}，"
-        f"站点={'/'.join(res.get('SOURCE_SITES') or [])}，单次上限={res.get('MAX_PER_RUN')}。"
+        f"板块={'/'.join(res.get('SECTIONS') or []) or '不限'}，单次上限={res.get('MAX_PER_RUN')}。"
     )
     return jsonify(
         {
@@ -202,6 +203,25 @@ def libraries():
     for lib in libs:
         lib["saved"] = lib["id"] in saved
     return jsonify({"ok": not err, "error": err, "libraries": libs})
+
+
+@bp.route("/sections", methods=["GET", "POST"])
+def sections():
+    """读取 avdb 的全部资源板块列表（POST 支持携带页面上尚未保存的凭据试读）。"""
+    cfg = ltx_store.current_ltx_config()
+    merged = dict(cfg)
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        for key in ("AVDB_BASE", "AVDB_TOKEN", "AVDB_USER", "AVDB_PASS"):
+            raw = data.get(key)
+            if raw is None:
+                continue
+            raw = str(raw)
+            if key in ("AVDB_TOKEN", "AVDB_PASS") and (raw == "" or raw.startswith("*")):
+                continue
+            merged[key] = raw
+    items, err = ltx.avdb_sections(merged)
+    return jsonify({"ok": not err, "error": err, "sections": items})
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +384,7 @@ def _row_of(key: str, it: dict) -> dict:
         "source_count": it.get("source_count", 0),
         "source_title": it.get("source_title", ""),
         "source_site": it.get("source_site", ""),
+        "source_section": it.get("source_section", ""),
         "source_note": it.get("source_note", ""),
         "download_state": it.get("download_state", ""),
         "download_note": it.get("download_note", ""),

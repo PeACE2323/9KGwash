@@ -43,6 +43,8 @@ MAX_SCAN_ITEMS = 100000
 _PATH_KEYS = ("Path", "path")
 # avdb 条目里可能表示资源站的字段名（大小写不一，统一小写比对）
 _SITE_KEYS = ("website", "site", "source_site", "from_site", "site_name", "website_name", "source")
+# avdb 条目里可能表示资源板块的字段名（保留原始大小写）
+_SECTION_KEYS = ("section", "section_name", "category", "board", "forum", "tab")
 # avdb 条目里可能表示唯一 id 的字段名
 _TID_KEYS = ("tid", "id", "article_id", "Id")
 # avdb 列表响应里可能包一层的键
@@ -407,21 +409,178 @@ def _avdb_headers(token: str) -> dict:
     return headers
 
 
-def avdb_search(cfg: dict, token: str, number: str, lib: dict) -> tuple[list[dict], str]:
-    """按番号搜索 avdb，返回条目列表（未按站点过滤）。"""
+_SECTION_TOP_ORDER = ("LTX破解", "LTXJAV", "LTX")
+
+
+def _parse_sections_payload(payload) -> list[dict]:
+    """容错解析 ``GET /api/v1/articles/categories`` 响应，统一为 ``[{"name": str, "count": int | None}]``。
+
+    对齐 avdb 前端聚合逻辑：同名板块（忽略大小写与首尾空白）累加 ``count``；
+    若返回带有效计数，则按 ``LTX破解 / LTXJAV / LTX`` 置顶、其余按数量降序排列。
+    """
+    node = payload
+    if isinstance(node, dict) and "data" in node and node["data"] is not None:
+        node = node["data"]
+
+    # 若解包后是 dict，尝试找内部的列表键
+    sec_list = None
+    if isinstance(node, list):
+        sec_list = node
+    elif isinstance(node, dict):
+        for k in ("sections", "items", "list", "results", "records", "rows", "categories"):
+            v = _first(node, k)
+            if isinstance(v, list):
+                sec_list = v
+                break
+
+    out: list[dict] = []
+    by_low: dict[str, dict] = {}
+    name_keys = ("section", "name", "title", "label", "value", "category", "board", "key")
+    count_keys = ("count", "total", "article_count", "articles_count", "num", "size")
+
+    def _add(name: str, count_val=None) -> None:
+        n = str(name or "").strip()
+        if not n:
+            return
+        cnt = None
+        if count_val is not None and not isinstance(count_val, bool):
+            try:
+                cnt = int(count_val)
+            except (TypeError, ValueError):
+                cnt = None
+        low = n.lower()
+        existing = by_low.get(low)
+        if existing is not None:
+            if cnt is not None:
+                existing["count"] = (existing["count"] + cnt) if existing["count"] is not None else cnt
+            return
+        entry = {"name": n, "count": cnt}
+        by_low[low] = entry
+        out.append(entry)
+
+    if sec_list is not None:
+        for item in sec_list:
+            if isinstance(item, str):
+                _add(item, None)
+            elif isinstance(item, dict):
+                nm = ""
+                for k in name_keys:
+                    v = _first(item, k)
+                    if isinstance(v, str) and v.strip():
+                        nm = v.strip()
+                        break
+                cv = None
+                for k in count_keys:
+                    v = _first(item, k)
+                    if v is not None:
+                        cv = v
+                        break
+                _add(nm, cv)
+    elif isinstance(node, dict):
+        # 情况 C：解包后是 dict 映射，如 {"LTX破解": 10185, "LTXJAV": 10120}
+        skip_meta = {"code", "ok", "success", "message", "msg", "detail", "error", "total", "page", "page_size"}
+        for k, v in node.items():
+            ks = str(k or "").strip()
+            if not ks or ks.lower() in skip_meta:
+                continue
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                _add(ks, v)
+            elif isinstance(v, str) and v.strip().isdigit():
+                _add(ks, int(v.strip()))
+            elif isinstance(v, dict):
+                cv = None
+                for ck in count_keys:
+                    vv = _first(v, ck)
+                    if vv is not None:
+                        cv = vv
+                        break
+                if cv is not None:
+                    _add(ks, cv)
+
+    if any(x["count"] is not None for x in out):
+        top_low = [s.lower() for s in _SECTION_TOP_ORDER]
+
+        def _sort_key(entry: dict) -> tuple[int, int]:
+            low = entry["name"].lower()
+            pos = top_low.index(low) if low in top_low else len(top_low)
+            cnt = entry["count"] if entry["count"] is not None else -1
+            return (pos, -cnt)
+
+        out.sort(key=_sort_key)
+
+    return out
+
+
+def avdb_sections(cfg: dict, token: str = "") -> tuple[list[dict], str]:
+    """拉取 avdb 的全部资源板块列表（``GET /api/v1/articles/categories``）。"""
+    base = _avdb_base(cfg)
+    if not base:
+        return [], "未填写 avdb 地址"
+    if not token:
+        token, tok_err = avdb_token(cfg)
+        if not token:
+            return [], tok_err
+
+    can_relogin = bool(cfg.get("AVDB_USER") and cfg.get("AVDB_PASS"))
+    r = None
+    for attempt in range(2):
+        try:
+            r = requests.get(
+                f"{base}/api/v1/articles/categories",
+                headers=_avdb_headers(token),
+                timeout=TIMEOUT,
+            )
+        except Exception as e:  # noqa: BLE001
+            return [], f"读取板块失败: {e}"
+        if r.status_code in (401, 403) and attempt == 0 and can_relogin:
+            new_tok, _err = avdb_token(cfg, force_login=True)
+            if new_tok and new_tok != token:
+                token = new_tok
+                continue
+        break
+
+    if r is None:
+        return [], "读取板块失败"
+    if r.status_code in (401, 403):
+        if not looks_like_jwt(token):
+            return [], (
+                "avdb 的 /api/v1/articles/* 只认 JWT，访问令牌不够："
+                "请填 avdb 账号密码（自动登录），或浏览器登录后把 JWT 粘到 Token 框"
+            )
+        return [], "avdb 凭据无效或已过期（JWT 会过期，请重新登录或填账号密码）"
+    if r.status_code != 200:
+        return [], f"avdb 读取板块返回状态码 {r.status_code}"
+    try:
+        payload = r.json()
+    except Exception:  # noqa: BLE001
+        return [], "avdb 返回的不是 JSON"
+    ok_biz, biz_err = _avdb_check_payload(payload)
+    if not ok_biz:
+        return [], biz_err
+    return _parse_sections_payload(payload), ""
+
+
+def avdb_search(
+    cfg: dict,
+    token: str,
+    number: str,
+    lib: dict | None = None,
+    section: str | None = None,
+) -> tuple[list[dict], str]:
+    """按番号搜索 avdb，返回条目列表（未在本地过滤）。"""
     base = _avdb_base(cfg)
     if not base:
         return [], "未填写 avdb 地址"
     body = {
         "page": 1,
-        "page_size": 20,
+        "page_size": 50,
         "number": number,
         "search_mode": "number",
         "include_resource_groups": False,
     }
-    section = str(lib.get("section") or "").strip()
-    if section:
-        body["section"] = section
+    sec = str(section if section is not None else ((lib or {}).get("section") or "")).strip()
+    if sec:
+        body["section"] = sec
     try:
         r = requests.post(
             f"{base}/api/v1/articles/search",
@@ -466,6 +625,108 @@ def _site_of(item: dict) -> str:
             if isinstance(v, str) and v.strip():
                 site = v.strip().lower()
     return site
+
+
+def _section_of(item: dict) -> str:
+    """取一条 avdb 结果里的资源板块名（保留原始大小写）。"""
+    sec = ""
+    for key in _SECTION_KEYS:
+        v = _first(item, key)
+        if isinstance(v, str) and v.strip():
+            sec = v.strip()
+            break
+    if not sec:
+        src = _first(item, "resource_source", "source_info")
+        if isinstance(src, dict):
+            v = _first(src, *_SECTION_KEYS)
+            if isinstance(v, str) and v.strip():
+                sec = v.strip()
+    return sec
+
+
+def _section_rank(section: str, sections: list[str]) -> float:
+    """板块优先级排序名次：精确匹配（忽略大小写），靠前优先，未命中排最后。"""
+    s = str(section or "").strip().lower()
+    if not s:
+        return len(sections) + 1
+    for idx, target in enumerate(sections):
+        if s == str(target or "").strip().lower():
+            return float(idx)
+    return len(sections) + 1
+
+
+def filter_by_section(items: list[dict], sections: list[str]) -> tuple[list[dict], bool]:
+    """按已选资源板块过滤并严格按选择顺序排序（精确相等，避免 LTX 误撞 LTX破解/LTXJAV）。
+
+    返回 ``(命中条目, 是否识别到了板块字段)``。
+    """
+    order = [str(s or "").strip() for s in (sections or []) if str(s or "").strip()]
+    order_low = [s.lower() for s in order]
+    known = any(bool(_section_of(it)) for it in items)
+    if not order:
+        return list(items), known
+    if not known:
+        return list(items), False
+    wanted_set = set(order_low)
+    hits = [it for it in items if _section_of(it).lower() in wanted_set]
+    hits.sort(key=lambda it: _section_rank(_section_of(it), order_low))
+    return hits, True
+
+
+def effective_sections(cfg: dict, lib: dict | None = None) -> list[str]:
+    """计算某个媒体库生效的板块优先级列表（媒体库非空则覆盖全局，否则继承全局）。"""
+    if isinstance(lib, dict):
+        lib_secs = lib.get("sections")
+        if isinstance(lib_secs, (list, tuple)) and any(str(x or "").strip() for x in lib_secs):
+            return [str(x).strip() for x in lib_secs if str(x or "").strip()]
+        legacy_sec = str(lib.get("section") or "").strip()
+        if legacy_sec:
+            return [legacy_sec]
+    return [str(x).strip() for x in (cfg.get("SECTIONS") or []) if str(x or "").strip()]
+
+
+def search_and_pick(
+    cfg: dict, token: str, number: str, lib: dict | None = None
+) -> tuple[list[dict], str, str]:
+    """按有效板块与优先级查询 avdb 并排序返回 ``(rows, picked_section, error)``。"""
+    wanted = effective_sections(cfg, lib)
+    if not wanted:
+        rows, err = avdb_search(cfg, token, number, lib, section="")
+        if err:
+            return [], "", err
+        return rows, (_section_of(rows[0]) if rows else ""), ""
+
+    if len(wanted) == 1:
+        sec = wanted[0]
+        rows, err = avdb_search(cfg, token, number, lib, section=sec)
+        if err:
+            return [], "", err
+        if not rows:
+            return [], "", ""
+        filtered, known = filter_by_section(rows, wanted)
+        if known:
+            return filtered, (_section_of(filtered[0]) if filtered else ""), ""
+        return rows, sec, ""
+
+    # 多个板块：先一次不带 section 查全；若响应无板块字段则按优先级逐板块回退查询
+    rows, err = avdb_search(cfg, token, number, lib, section="")
+    if err:
+        return [], "", err
+    if not rows:
+        return [], "", ""
+    filtered, known = filter_by_section(rows, wanted)
+    if known:
+        return filtered, (_section_of(filtered[0]) if filtered else ""), ""
+
+    for idx, sec in enumerate(wanted):
+        if idx > 0 and AVDB_GAP > 0:
+            time.sleep(AVDB_GAP)
+        sub_rows, sub_err = avdb_search(cfg, token, number, lib, section=sec)
+        if sub_err:
+            return [], "", sub_err
+        if sub_rows:
+            return sub_rows, (_section_of(sub_rows[0]) or sec), ""
+    return [], "", ""
 
 
 def _priority_rank(site: str, priority: list[str]) -> float:
@@ -557,7 +818,19 @@ def avdb_library_status(cfg: dict, token: str, numbers: list[str]) -> tuple[dict
                     v = _first(s, *_SITE_KEYS)
                     if isinstance(v, str):
                         sites.append(v)
-        out[number.upper()] = {"in_library": in_lib, "sites": sites}
+        sections: list[str] = []
+        raw_secs = _first(row, "sections", "section", "section_name", default=None)
+        if isinstance(raw_secs, str) and raw_secs.strip():
+            sections = [raw_secs.strip()]
+        elif isinstance(raw_secs, list):
+            for s in raw_secs:
+                if isinstance(s, str) and s.strip():
+                    sections.append(s.strip())
+                elif isinstance(s, dict):
+                    v = _first(s, *_SECTION_KEYS)
+                    if isinstance(v, str) and v.strip():
+                        sections.append(v.strip())
+        out[number.upper()] = {"in_library": in_lib, "sites": sites, "sections": sections}
     return out, ""
 
 
@@ -677,11 +950,12 @@ def judge_item(cfg: dict, lib: dict, item: dict, status_map: dict | None = None)
         hit = _match_keywords(tags, keywords)
         if hit:
             hits.append(f"tag:{hit}")
-    # L3：avdb 来源站
+    # L3：avdb 来源（沿用 MARK_KEYWORDS 匹配 sites 与 sections）
     if mode in ("path+avdb", "all") and status_map and key:
         st = status_map.get(key.upper()) or {}
-        site_text = " ".join(str(s) for s in (st.get("sites") or []))
-        hit = _match_keywords([site_text], cfg.get("SOURCE_SITES") or [])
+        source_tokens = [str(s) for s in (st.get("sites") or [])] + [str(s) for s in (st.get("sections") or [])]
+        source_text = " ".join(source_tokens)
+        hit = _match_keywords([source_text], keywords)
         if hit:
             hits.append(f"avdb:{hit}")
 
@@ -930,7 +1204,7 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
                 f" · 已找到 {found} · 已提交 {submitted}"
             ),
         )
-        rows, err = avdb_search(cfg, search_token, key, lib)
+        rows, picked_section, err = search_and_pick(cfg, search_token, key, lib)
         time.sleep(AVDB_GAP)
         if err:
             logger.warning(f"🧩 [LTX] 搜索「{key}」失败: {err}")
@@ -938,21 +1212,15 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
             ltx_store.upsert_item(key, source_state="error", source_note=err)
             continue
 
-        rows, site_known = filter_by_site(
-            rows, cfg.get("SOURCE_SITES") or [], cfg.get("SITE_PRIORITY") or []
-        )
-        if not site_known:
-            logger.warning(f"🧩 [LTX] 搜索结果里没有可识别的站点字段，「{key}」按未过滤处理。")
-
         if not rows:
-            details.append({"fanhao": key, "title": cand["title"], "state": "无 LTX 资源", "note": ""})
+            details.append({"fanhao": key, "title": cand["title"], "state": "无匹配资源", "note": ""})
             ltx_store.upsert_item(key, source_state="none", source_count=0, source_note="")
             continue
 
         found += 1
         tid = _num(_first(rows[0], *_TID_KEYS))
         title = str(_first(rows[0], "title", "name", default="") or "")
-        site = _site_of(rows[0])
+        site = picked_section or _site_of(rows[0])
         ltx_store.upsert_item(
             key,
             source_state="found",
@@ -960,11 +1228,12 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
             source_tid=tid,
             source_title=title,
             source_site=site,
+            source_section=picked_section,
         )
         if len(rows) > 1:
             logger.info(
-                f"   [-] 🧭 [站序] {key} 命中 {len(rows)} 个资源，"
-                f"按优先级选「{_site_of(rows[0]) or '未知站点'}」"
+                f"   [-] 🧭 [板块序] {key} 命中 {len(rows)} 个资源，"
+                f"按优先级选「{picked_section or _site_of(rows[0]) or '未知板块'}」"
             )
 
         if not auto:
@@ -1057,6 +1326,7 @@ def _default_lib(cfg: dict) -> dict:
         "enabled": True,
         "judge": ltx_store.DEFAULT_JUDGE,
         "sites": list(cfg.get("SOURCE_SITES") or []),
+        "sections": list(cfg.get("SECTIONS") or []),
         "section": "",
         "max_per_run": 0,
         "cron_full": "",
@@ -1080,21 +1350,18 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
     if not token:
         return {"ok": False, "error": tok_err, "fanhao": key}
 
-    rows, err = avdb_search(cfg, token, key, lib)
+    rows, picked_section, err = search_and_pick(cfg, token, key, lib)
     if err:
         return {"ok": False, "error": err, "fanhao": key}
 
-    rows, site_known = filter_by_site(
-        rows, cfg.get("SOURCE_SITES") or [], cfg.get("SITE_PRIORITY") or []
-    )
     if not rows:
         ltx_store.upsert_item(key, source_state="none", source_count=0, source_note="")
         ltx_store.save_state()
-        return {"ok": False, "error": "avdb 没找到 LTX 资源", "fanhao": key, "site_known": site_known}
+        return {"ok": False, "error": "avdb 没找到匹配资源", "fanhao": key}
 
     tid = _num(_first(rows[0], *_TID_KEYS))
     title = str(_first(rows[0], "title", "name", default="") or "")
-    site = _site_of(rows[0])
+    site = picked_section or _site_of(rows[0])
     if not tid:
         return {"ok": False, "error": "搜索结果里没有 tid", "fanhao": key}
 
@@ -1106,11 +1373,20 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
             source_tid=tid,
             source_title=title,
             source_site=site,
+            source_section=picked_section,
             download_state="dry_run",
         )
         ltx_store.save_state()
         logger.info(f"🧩 [LTX] 🧪 [模拟] 手动提交 {key} (tid={tid}) {title}")
-        return {"ok": True, "fanhao": key, "dry_run": True, "tid": tid, "title": title, "count": len(rows)}
+        return {
+            "ok": True,
+            "fanhao": key,
+            "dry_run": True,
+            "tid": tid,
+            "title": title,
+            "section": picked_section,
+            "count": len(rows),
+        }
 
     ok, note = avdb_submit(cfg, token, tid)
     ltx_store.upsert_item(
@@ -1120,6 +1396,7 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
         source_tid=tid,
         source_title=title,
         source_site=site,
+        source_section=picked_section,
         download_state="submitted" if ok else "failed",
         download_note=note,
         submitted_at=time.time() if ok else None,
@@ -1134,6 +1411,7 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
         "fanhao": key,
         "tid": tid,
         "title": title,
+        "section": picked_section,
         "count": len(rows),
         "note": note,
         "error": "" if ok else note,

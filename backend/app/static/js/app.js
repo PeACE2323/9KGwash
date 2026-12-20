@@ -44,6 +44,10 @@
     ltxCfg: null, // LTX 配置
     ltxLibs: [], // LTX 媒体库策略草稿
     ltxDefaults: null,
+    ltxSections: [], // avdb 板块选项 [{name, count}]
+    ltxSectionsLoaded: false,
+    ltxSectionsError: "",
+    ltxSelectedSections: [], // 全局已选板块（顺序即优先级）
     ltxTimer: null,
     ltxPage: 1, // 候选列表当前页
     ltxPageSize: 50, // 每页条数
@@ -2926,6 +2930,351 @@
     if (id === "ltx-scan-msg") syncLtxStatusStrip();
   }
 
+  /* ---------------------------------------------------------------------
+     多选优先级下拉组件（参考图三：标签芯片 + 复选框下拉 + 拖拽排序）
+     --------------------------------------------------------------------- */
+  const sectionPickers = new Set();
+  let globalSectionPicker = null;
+  let msGlobalListenersBound = false;
+
+  function closeAllSectionPickers(except) {
+    sectionPickers.forEach((p) => {
+      if (p !== except) p.close();
+    });
+  }
+
+  function ensureMsGlobalListeners() {
+    if (msGlobalListenersBound) return;
+    msGlobalListenersBound = true;
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest(".ms-picker")) closeAllSectionPickers(null);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") closeAllSectionPickers(null);
+    });
+  }
+
+  function formatSectionCount(n) {
+    if (n === null || n === undefined || Number.isNaN(Number(n))) return "";
+    return Number(n).toLocaleString();
+  }
+
+  function mountSectionPicker(hostEl, options) {
+    if (!hostEl) return null;
+    ensureMsGlobalListeners();
+    const opts = options || {};
+    let values = Array.isArray(opts.values) ? opts.values.filter((x) => String(x || "").trim()) : [];
+    let open = false;
+    let query = "";
+    let dragIdx = -1;
+
+    hostEl.innerHTML = "";
+    const root = document.createElement("div");
+    root.className = "ms-picker";
+    root.innerHTML = `
+      <div class="ms-control" role="combobox" aria-expanded="false" tabindex="0">
+        <div class="ms-chips"></div>
+        <span class="ms-caret" aria-hidden="true">▾</span>
+      </div>
+      <div class="ms-dropdown" hidden>
+        <div class="ms-drop-head">
+          <input type="text" class="ms-search" placeholder="搜索板块，或回车手动添加" autocomplete="off">
+          <button type="button" class="btn btn-ghost btn-xs ms-drop-refresh" title="从 avdb 刷新板块列表">↻</button>
+        </div>
+        <div class="ms-list" role="listbox" aria-multiselectable="true"></div>
+        <div class="ms-drop-hint" hidden></div>
+      </div>`;
+    hostEl.appendChild(root);
+
+    const controlEl = root.querySelector(".ms-control");
+    const chipsEl = root.querySelector(".ms-chips");
+    const dropEl = root.querySelector(".ms-dropdown");
+    const searchEl = root.querySelector(".ms-search");
+    const refreshBtn = root.querySelector(".ms-drop-refresh");
+    const listEl = root.querySelector(".ms-list");
+    const hintEl = root.querySelector(".ms-drop-hint");
+
+    function emitChange() {
+      if (typeof opts.onChange === "function") opts.onChange(values.slice());
+    }
+
+    function renderChips() {
+      chipsEl.innerHTML = "";
+      if (!values.length) {
+        const ph = document.createElement("span");
+        ph.className = "ms-placeholder";
+        ph.textContent = opts.placeholder || "点击选择资源板块（留空不限）";
+        chipsEl.appendChild(ph);
+        return;
+      }
+      values.forEach((name, idx) => {
+        const chip = document.createElement("span");
+        chip.className = "ms-chip";
+        chip.draggable = true;
+        chip.dataset.idx = String(idx);
+        chip.title = `优先级 #${idx + 1}：拖动可调整顺序`;
+        chip.innerHTML =
+          `<span class="ms-chip-ord">${idx + 1}</span>` +
+          `<span class="ms-chip-label">${escapeHtml(name)}</span>` +
+          `<button type="button" class="ms-chip-del" aria-label="移除 ${escapeHtml(name)}">×</button>`;
+        chip.querySelector(".ms-chip-del").addEventListener("click", (e) => {
+          e.stopPropagation();
+          values.splice(idx, 1);
+          emitChange();
+          renderAll();
+        });
+        chip.addEventListener("dragstart", (e) => {
+          dragIdx = idx;
+          chip.classList.add("is-dragging");
+          if (e.dataTransfer) {
+            e.dataTransfer.effectAllowed = "move";
+            e.dataTransfer.setData("text/plain", String(idx));
+          }
+        });
+        chip.addEventListener("dragover", (e) => {
+          if (dragIdx < 0 || dragIdx === idx) return;
+          e.preventDefault();
+          chip.classList.add("is-dragover");
+        });
+        chip.addEventListener("dragleave", () => {
+          chip.classList.remove("is-dragover");
+        });
+        chip.addEventListener("drop", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          chip.classList.remove("is-dragover");
+          if (dragIdx < 0 || dragIdx === idx) return;
+          const [moved] = values.splice(dragIdx, 1);
+          values.splice(idx, 0, moved);
+          dragIdx = -1;
+          emitChange();
+          renderAll();
+        });
+        chip.addEventListener("dragend", () => {
+          dragIdx = -1;
+          chipsEl.querySelectorAll(".ms-chip").forEach((el) => {
+            el.classList.remove("is-dragging", "is-dragover");
+          });
+        });
+        chipsEl.appendChild(chip);
+      });
+    }
+
+    function mergedChoices() {
+      const raw = typeof opts.getChoices === "function" ? (opts.getChoices() || []) : [];
+      const seen = new Set();
+      const out = [];
+      raw.forEach((it) => {
+        const name = String((it && it.name) || it || "").trim();
+        if (!name) return;
+        const low = name.toLowerCase();
+        if (seen.has(low)) return;
+        seen.add(low);
+        out.push({ name, count: it && typeof it === "object" ? it.count : null });
+      });
+      // 已选但不在远端列表中的项也保留出来，方便取消勾选
+      values.forEach((v) => {
+        const name = String(v || "").trim();
+        if (!name) return;
+        const low = name.toLowerCase();
+        if (seen.has(low)) return;
+        seen.add(low);
+        out.push({ name, count: null });
+      });
+      return out;
+    }
+
+    function renderList() {
+      const needle = query.trim().toLowerCase();
+      const all = mergedChoices();
+      const filtered = needle
+        ? all.filter((it) => it.name.toLowerCase().includes(needle))
+        : all;
+      const selectedLow = new Set(values.map((v) => v.toLowerCase()));
+
+      listEl.innerHTML = "";
+      filtered.forEach((it) => {
+        const checked = selectedLow.has(it.name.toLowerCase());
+        const row = document.createElement("label");
+        row.className = "ms-opt" + (checked ? " is-checked" : "");
+        const cntText = formatSectionCount(it.count);
+        row.innerHTML =
+          `<input type="checkbox" class="ms-opt-cb"${checked ? " checked" : ""}>` +
+          `<span class="ms-opt-box" aria-hidden="true"></span>` +
+          `<span class="ms-opt-name">${escapeHtml(it.name)}</span>` +
+          (cntText ? `<span class="ms-opt-count">${escapeHtml(cntText)}</span>` : "");
+        row.querySelector(".ms-opt-cb").addEventListener("change", (e) => {
+          const on = e.target.checked;
+          const idx = values.findIndex((v) => v.toLowerCase() === it.name.toLowerCase());
+          if (on && idx < 0) values.push(it.name);
+          if (!on && idx >= 0) values.splice(idx, 1);
+          emitChange();
+          renderAll();
+        });
+        listEl.appendChild(row);
+      });
+
+      const err = typeof opts.getError === "function" ? (opts.getError() || "") : "";
+      if (err) {
+        hintEl.hidden = false;
+        hintEl.className = "ms-drop-hint bad";
+        hintEl.textContent = `${err}（仍可在上方输入板块名按回车添加）`;
+      } else if (!filtered.length) {
+        hintEl.hidden = false;
+        hintEl.className = "ms-drop-hint";
+        hintEl.textContent = needle
+          ? `未匹配到「${query.trim()}」，按回车可手动添加`
+          : "暂无板块数据，点右上角 ↻ 从 avdb 读取，或回车手动添加";
+      } else {
+        hintEl.hidden = true;
+        hintEl.textContent = "";
+      }
+    }
+
+    function renderAll() {
+      renderChips();
+      renderList();
+    }
+
+    function setOpen(next) {
+      open = !!next;
+      if (open) closeAllSectionPickers(apiObj);
+      root.classList.toggle("is-open", open);
+      const libCard = root.closest(".ltx-lib");
+      if (libCard) libCard.classList.toggle("has-open-picker", open);
+      controlEl.setAttribute("aria-expanded", open ? "true" : "false");
+      dropEl.hidden = !open;
+      if (open) {
+        renderList();
+        searchEl.focus();
+      }
+    }
+
+    controlEl.addEventListener("click", (e) => {
+      if (e.target.closest(".ms-chip-del")) return;
+      setOpen(!open);
+    });
+    controlEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        setOpen(!open);
+      }
+    });
+    searchEl.addEventListener("input", () => {
+      query = searchEl.value;
+      renderList();
+    });
+    searchEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const name = searchEl.value.trim();
+        if (!name) return;
+        const exists = values.some((v) => v.toLowerCase() === name.toLowerCase());
+        if (!exists) {
+          values.push(name);
+          emitChange();
+        }
+        searchEl.value = "";
+        query = "";
+        renderAll();
+      }
+    });
+    refreshBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (typeof opts.onRefresh !== "function") return;
+      refreshBtn.disabled = true;
+      await opts.onRefresh();
+      refreshBtn.disabled = false;
+      renderList();
+    });
+
+    const apiObj = {
+      root,
+      close() {
+        if (open) setOpen(false);
+      },
+      getValues() {
+        return values.slice();
+      },
+      setValues(next) {
+        values = Array.isArray(next)
+          ? next.map((x) => String(x || "").trim()).filter(Boolean)
+          : [];
+        renderAll();
+      },
+      refreshView() {
+        renderAll();
+      },
+      destroy() {
+        sectionPickers.delete(apiObj);
+      },
+    };
+
+    sectionPickers.add(apiObj);
+    renderAll();
+    return apiObj;
+  }
+
+  function refreshAllSectionPickers() {
+    sectionPickers.forEach((p) => p.refreshView());
+  }
+
+  function ensureGlobalSectionPicker() {
+    const host = $("ltx-sections-picker");
+    if (!host) return null;
+    if (globalSectionPicker && host.contains(globalSectionPicker.root)) return globalSectionPicker;
+    if (globalSectionPicker) globalSectionPicker.destroy();
+    globalSectionPicker = mountSectionPicker(host, {
+      values: state.ltxSelectedSections,
+      placeholder: "点击选择资源板块（顺序即优先级，留空不限板块）",
+      getChoices: () => state.ltxSections,
+      getError: () => state.ltxSectionsError,
+      onRefresh: () => loadLtxSections({ useFormCreds: true, silent: false }),
+      onChange: (next) => {
+        state.ltxSelectedSections = next;
+      },
+    });
+    return globalSectionPicker;
+  }
+
+  async function loadLtxSections(options) {
+    const { useFormCreds = false, silent = false } = options || {};
+    if (!silent) ltxSetMsg("ltx-sections-msg", "读取板块中…");
+    try {
+      let res;
+      if (useFormCreds && $("ltx-avdb-base")) {
+        res = await apiPost("/api/ltx/sections", {
+          AVDB_BASE: $("ltx-avdb-base").value.trim(),
+          AVDB_TOKEN: $("ltx-avdb-token").value.trim(),
+          AVDB_USER: $("ltx-avdb-user").value.trim(),
+          AVDB_PASS: $("ltx-avdb-pass").value,
+        });
+      } else {
+        res = await api("/api/ltx/sections");
+      }
+      if (!res || !res.ok) {
+        const err = (res && res.error) || "读取板块失败";
+        state.ltxSectionsError = err;
+        if (!silent) ltxSetMsg("ltx-sections-msg", err, "bad");
+        refreshAllSectionPickers();
+        return [];
+      }
+      state.ltxSections = Array.isArray(res.sections) ? res.sections : [];
+      state.ltxSectionsLoaded = true;
+      state.ltxSectionsError = "";
+      if (!silent) {
+        ltxSetMsg("ltx-sections-msg", `已读取 ${state.ltxSections.length} 个板块`, "ok");
+      }
+      refreshAllSectionPickers();
+      return state.ltxSections;
+    } catch (e) {
+      state.ltxSectionsError = "读取板块失败: " + e.message;
+      if (!silent) ltxSetMsg("ltx-sections-msg", state.ltxSectionsError, "bad");
+      refreshAllSectionPickers();
+      return [];
+    }
+  }
+
   async function loadLtxConfig() {
     try {
       const cfgRes = await api("/api/ltx/config");
@@ -2933,10 +3282,21 @@
         state.ltxCfg = cfgRes.config;
         state.ltxDefaults = cfgRes.defaults || {};
         fillLtxConfig(cfgRes.config);
-        state.ltxLibs = (cfgRes.config.LIBRARIES || []).map((x) => ({ ...x }));
+        state.ltxLibs = (cfgRes.config.LIBRARIES || []).map((x) => ({
+          ...x,
+          sections: Array.isArray(x.sections)
+            ? x.sections.slice()
+            : x.section
+              ? [x.section]
+              : [],
+        }));
         renderLtxLibs();
         syncLtxLibFilter();
         updateLtxNavDot(cfgRes.config);
+        if (cfgRes.config.AVDB_BASE) {
+          // 异步静默拉取 avdb 板块，不阻塞页面首屏渲染
+          loadLtxSections({ silent: true });
+        }
       }
       if (cfgRes && cfgRes.refresh_job && cfgRes.refresh_job.running) {
         pollEmbyRefresh();
@@ -2995,13 +3355,16 @@
     set("ltx-avdb-user", cfg.AVDB_USER);
     set("ltx-avdb-pass", cfg.AVDB_PASS);
     set("ltx-mark-keywords", (cfg.MARK_KEYWORDS || []).join(", "));
-    set("ltx-source-sites", ltxSitesText(cfg.SOURCE_SITES));
-    set("ltx-site-priority", ltxSitesText(cfg.SITE_PRIORITY));
+    state.ltxSelectedSections = Array.isArray(cfg.SECTIONS) ? cfg.SECTIONS.slice() : [];
+    const picker = ensureGlobalSectionPicker();
+    if (picker) picker.setValues(state.ltxSelectedSections);
     set("ltx-max-per-run", cfg.MAX_PER_RUN);
     if ($("ltx-dry-run")) $("ltx-dry-run").checked = cfg.DRY_RUN !== false;
   }
 
   function collectLtxConnectionConfig() {
+    const picker = ensureGlobalSectionPicker();
+    const sections = picker ? picker.getValues() : (state.ltxSelectedSections || []).slice();
     return {
       EMBY_BASE: $("ltx-emby-base").value.trim(),
       EMBY_KEY: $("ltx-emby-key").value.trim(),
@@ -3011,8 +3374,7 @@
       AVDB_USER: $("ltx-avdb-user").value.trim(),
       AVDB_PASS: $("ltx-avdb-pass").value,
       MARK_KEYWORDS: $("ltx-mark-keywords").value,
-      SOURCE_SITES: $("ltx-source-sites").value,
-      SITE_PRIORITY: $("ltx-site-priority").value.trim(),
+      SECTIONS: sections,
       MAX_PER_RUN: $("ltx-max-per-run").value.trim(),
       DRY_RUN: $("ltx-dry-run").checked,
     };
@@ -3027,7 +3389,14 @@
         return;
       }
       state.ltxCfg = res.config;
-      state.ltxLibs = (res.config.LIBRARIES || []).map((x) => ({ ...x }));
+      state.ltxLibs = (res.config.LIBRARIES || []).map((x) => ({
+        ...x,
+        sections: Array.isArray(x.sections)
+          ? x.sections.slice()
+          : x.section
+            ? [x.section]
+            : [],
+      }));
       fillLtxConfig(res.config);
       renderLtxLibs();
       syncLtxLibFilter();
@@ -3077,6 +3446,8 @@
               : "") +
             "</div>"
         );
+        // 自检通过后顺带拉取一次最新板块列表
+        loadLtxSections({ useFormCreds: true, silent: false });
       } else {
         rows.push(`<div class="ltx-test-row bad"><strong>avdb</strong> ${escapeHtml(avdb.error || "连接失败")}</div>`);
       }
@@ -3108,8 +3479,7 @@
             name: lib.name,
             enabled: true,
             judge: "path+avdb",
-            sites: ltxSitesText(state.ltxCfg && state.ltxCfg.SOURCE_SITES) || "ltx, ltxjav",
-            section: "",
+            sections: [],
             max_per_run: 0,
             cron_full: "",
             cron_incr: "",
@@ -3134,6 +3504,10 @@
   function renderLtxLibs() {
     const box = $("ltx-lib-list");
     if (!box) return;
+    // 清理旧的媒体库 picker 实例，避免集合无限增长
+    Array.from(sectionPickers).forEach((p) => {
+      if (p !== globalSectionPicker) p.destroy();
+    });
     const libs = state.ltxLibs || [];
     if (!libs.length) {
       box.innerHTML = '<div class="empty-hint">还没有媒体库。点右上角「从 Emby 读取媒体库」。</div>';
@@ -3146,6 +3520,12 @@
       const opts = Object.keys(LTX_JUDGE_LABELS)
         .map((k) => `<option value="${k}"${(lib.judge || "path+avdb") === k ? " selected" : ""}>${LTX_JUDGE_LABELS[k]}</option>`)
         .join("");
+      const initSecs = Array.isArray(lib.sections)
+        ? lib.sections.slice()
+        : lib.section
+          ? [lib.section]
+          : [];
+      lib.sections = initSecs;
       row.innerHTML = `
         <div class="ltx-lib-head">
           <label class="switch-item ltx-lib-on">
@@ -3161,15 +3541,24 @@
         </div>
         <div class="ltx-lib-grid">
           <label class="field"><span>判据</span><select class="l-judge">${opts}</select></label>
-          <label class="field"><span>资源站</span><input type="text" class="l-sites" value="${escapeHtml(ltxSitesText(lib.sites))}" placeholder="ltx, ltxjav"></label>
-          <label class="field"><span>板块（可选）</span><input type="text" class="l-section" value="${escapeHtml(lib.section || "")}" placeholder="如 LTX破解；留空 = 不限板块"></label>
           <label class="field"><span>单次上限</span><input type="text" class="l-max" value="${lib.max_per_run || ""}" placeholder="0 = 用全局值"></label>
           <label class="field"><span>全量补全</span><input type="text" class="l-cron-full" value="${escapeHtml(lib.cron_full || "")}" placeholder="0 3 * * *"></label>
           <label class="field"><span>增量补全</span><input type="text" class="l-cron-incr" value="${escapeHtml(lib.cron_incr || "")}" placeholder="*/30 * * * *"></label>
+          <div class="field field-span-2"><span>资源板块与优先级（留空 = 继承全局）</span><div class="l-sections-host"></div></div>
         </div>
         <div class="switch-row ltx-lib-switches">
           <span class="ltx-dim ltx-cron-hint">cron 5 段（分 时 日 月 周）：填写则按计划自动扫描并提交补全下载，留空 = 关闭；例 <code>0 3 * * *</code> 每天 03:00、<code>*/30 * * * *</code> 每 30 分钟、<code>0 4 * * 1</code> 每周一 04:00</span>
         </div>`;
+      mountSectionPicker(row.querySelector(".l-sections-host"), {
+        values: initSecs,
+        placeholder: "留空 = 继承全局板块优先级",
+        getChoices: () => state.ltxSections,
+        getError: () => state.ltxSectionsError,
+        onRefresh: () => loadLtxSections({ useFormCreds: false, silent: true }),
+        onChange: (next) => {
+          lib.sections = next;
+        },
+      });
       row.querySelector(".l-del").addEventListener("click", () => {
         state.ltxLibs.splice(idx, 1);
         renderLtxLibs();
@@ -3185,13 +3574,13 @@
     const out = [];
     box.querySelectorAll(".ltx-lib").forEach((row, idx) => {
       const base = (state.ltxLibs || [])[idx] || {};
+      const secs = Array.isArray(base.sections) ? base.sections.slice() : [];
       out.push({
         id: base.id,
         name: base.name,
         enabled: row.querySelector(".l-enabled").checked,
         judge: row.querySelector(".l-judge").value,
-        sites: row.querySelector(".l-sites").value,
-        section: row.querySelector(".l-section").value.trim(),
+        sections: secs,
         max_per_run: row.querySelector(".l-max").value.trim(),
         cron_full: row.querySelector(".l-cron-full").value.trim(),
         cron_incr: row.querySelector(".l-cron-incr").value.trim(),
@@ -3712,7 +4101,8 @@
       .map((it) => {
         const fh = escapeHtml(it.fanhao);
         const libName = it.library_name || "媒体库";
-        const tagTail = it.is_ltx ? "LTX" : (it.source_site || "");
+        const srcLabel = it.source_section || it.source_site || "";
+        const tagTail = it.is_ltx ? "LTX" : srcLabel;
         const coverTag = tagTail ? `${libName} · ${tagTail}` : libName;
         const coverUrl = `/api/ltx/cover/${encodeURIComponent(it.fanhao)}?v=${encodeURIComponent(it.cover_sig || it.emby_id || "1")}`;
         const coverImg = it.has_cover
@@ -3720,7 +4110,7 @@
           : "";
 
         const metaParts = [libName];
-        if (it.source_site) metaParts.push(it.source_site);
+        if (srcLabel) metaParts.push(srcLabel);
         else if (it.source_state === "none") metaParts.push("无源");
         else if (it.source_state === "error") metaParts.push("搜索失败");
         else if ((it.judge_hits || []).length) metaParts.push(it.judge_hits[0]);
@@ -3846,6 +4236,11 @@
     switchLtxTab(savedTab);
     if ($("ltx-save-btn")) $("ltx-save-btn").addEventListener("click", saveLtx);
     if ($("ltx-test-btn")) $("ltx-test-btn").addEventListener("click", ltxSelftest);
+    if ($("ltx-sections-refresh-btn")) {
+      $("ltx-sections-refresh-btn").addEventListener("click", () =>
+        loadLtxSections({ useFormCreds: true, silent: false })
+      );
+    }
     if ($("ltx-refresh-emby-btn")) $("ltx-refresh-emby-btn").addEventListener("click", triggerEmbyRefresh);
     if ($("ltx-fetch-libs-btn")) $("ltx-fetch-libs-btn").addEventListener("click", fetchLtxLibs);
     if ($("ltx-save-libs-btn")) $("ltx-save-libs-btn").addEventListener("click", saveLtxLibs);

@@ -223,6 +223,13 @@ def section_b():
     avdb_item = {"Id": "e4", "Name": "y", "Path": "/m/SSIS-003.mp4", "Tags": []}
     r6 = ltx.judge_item(cfg, lib(judge="path+avdb"), avdb_item, status)
     check("B6 avdb 判据命中", r6["is_ltx"] is True and "avdb:ltx" in r6["hits"], str(r6["hits"]))
+    r6_kw = ltx.judge_item(
+        base_cfg(MARK_KEYWORDS=["破解"]),
+        lib(judge="path+avdb"),
+        {"Id": "e4b", "Name": "y2", "Path": "/m/SSIS-004.mp4", "Tags": []},
+        {"SSIS-004": {"in_library": True, "sites": ["ftav"], "sections": ["LTX破解"]}},
+    )
+    check("B6b avdb 判据沿用 MARK_KEYWORDS 匹配板块", r6_kw["is_ltx"] is True and "avdb:破解" in r6_kw["hits"], str(r6_kw["hits"]))
     r7 = ltx.judge_item(cfg, lib(judge="path+tags"), avdb_item, status)
     check("B7 未启用 avdb 判据", r7["is_ltx"] is False)
     r8 = ltx.judge_item(cfg, lib(judge="all"), tagged, status)
@@ -787,10 +794,16 @@ def section_h():
     check("H25 气泡可换向", ".help-dot.tip-right::after" in css and ".help-dot.tip-left::after" in css)
     check("H26 气泡可下翻", ".help-dot.tip-below::after" in css)
     check("H27 换向逻辑", "placeHelpTip" in js and "tip-right" in js and "tip-below" in js)
-    # 资源站（website）与板块（section）是两回事，页面必须写清楚
+    # 新的 avdb 板块多选优先级组件
     check(
-        "H28 资源站说明区分板块",
-        "ltxjav" in html and "论坛站" in html and "板块" in html,
+        "H28 板块说明与刷新入口",
+        'id="ltx-sections-picker"' in html
+        and 'id="ltx-sections-refresh-btn"' in html
+        and "articles/categories" in html,
+    )
+    check(
+        "H28b 旧的资源站/优先级文本框已移除",
+        'id="ltx-source-sites"' not in html and 'id="ltx-site-priority"' not in html,
     )
     # 筛选 / 分页 / 批量
     check("H29 筛选下拉", 'id="ltx-filter"' in html and 'value="todo"' in html)
@@ -803,7 +816,15 @@ def section_h():
     check("H36 不再写死前 300 条", "只显示前 300 条" not in js)
     check("H37 分页样式", ".ltx-pager" in css and ".ltx-page-cur" in css)
     check("H38 分页状态字段", "ltxPageSize" in js and "ltxOnly" in js)
-    check("H39 站点优先级输入", 'id="ltx-site-priority"' in html and 'SITE_PRIORITY' in js)
+    check(
+        "H39 多选板块优先级组件与样式",
+        "mountSectionPicker" in js
+        and '"/api/ltx/sections"' in js
+        and "SECTIONS" in js
+        and ".ms-picker" in css
+        and ".ms-chip" in css
+        and ".ms-dropdown" in css,
+    )
     # 二级目录：连接设置已迁入「运行配置」，LTX 二级页签改为「媒体库策略」
     i_cfg = html.find('id="view-config"')
     cfg_block = html[i_cfg : html.find("</section>", i_cfg)]
@@ -965,11 +986,12 @@ def section_j():
     cfge = ltx_store.normalize_ltx_config({"SITE_PRIORITY": []})
     check("J9 空值回默认", cfge["SITE_PRIORITY"] == ["ltx", "ltxjav", "ftav"])
 
-    # 扫描时优先用排在前面的站点
+    # 扫描时优先用排在前面的站点（保留旧字段无损兼容断言；新版主链路走 SECTIONS）
     reset_store()
     cfg = base_cfg(LIBRARIES=[dict(lib(judge="path", auto_download=False))])
     cfg["SOURCE_SITES"] = ["ltx", "ltxjav", "ftav"]
     cfg["SITE_PRIORITY"] = ["ftav", "ltx"]
+    cfg["SECTIONS"] = ["LTXJAV", "LTX破解", "LTX"]
     ltx_store.save_ltx_config(cfg)
     FAKE.reset()
     FAKE.add("GET", "/Library/MediaFolders", lambda u, kw: Resp(200, {"Items": [{"Id": "lib1", "Name": "日本有码"}]}))
@@ -985,8 +1007,8 @@ def section_j():
             200,
             {
                 "data": [
-                    {"tid": 21, "title": "ltx版", "website": "ltx"},
-                    {"tid": 22, "title": "ftav版", "website": "ftav"},
+                    {"tid": 21, "title": "LTX版", "section": "LTX"},
+                    {"tid": 22, "title": "LTXJAV版", "section": "LTXJAV"},
                 ]
             },
         ),
@@ -995,7 +1017,7 @@ def section_j():
     res = ltx.run_library_task("lib1", trigger="manual", dry_run=True)
     check("J10 扫描成功", res.get("ok") is True)
     item = ltx_store.get_item("ABP-777") or {}
-    check("J11 按优先级取 tid", item.get("source_tid") == 22, str(item.get("source_tid")))
+    check("J11 按板块优先级取 tid", item.get("source_tid") == 22 and item.get("source_section") == "LTXJAV", str(item))
 
 
 # ---------------------------------------------------------------------------
@@ -1451,6 +1473,138 @@ def section_l():
     check("L27 模板说明指向 /config/emby_covers/", "/config/emby_covers/" in html)
 
 
+# ---------------------------------------------------------------------------
+# M. avdb 板块拉取、精确匹配与多选优先级
+# ---------------------------------------------------------------------------
+def section_m():
+    print("[M] avdb 资源板块与多选优先级")
+    # 归一化：保留大小写、去重、保序、允许空
+    secs = ltx_store._norm_sections(["LTX破解", " ltx破解 ", "LTXJAV", "LTX", "4K原版"])
+    check("M1 _norm_sections 保留大小写并去重保序", secs == ["LTX破解", "LTXJAV", "LTX", "4K原版"], str(secs))
+    check("M2 _norm_sections 空值返回空列表", ltx_store._norm_sections([]) == [] and ltx_store._norm_sections("") == [])
+    lib_mig = ltx_store.normalize_library({"id": "l1", "section": "LTX破解"})
+    check("M3 老字段 section 自动迁移为 sections", lib_mig["sections"] == ["LTX破解"] and lib_mig["section"] == "LTX破解", str(lib_mig))
+    lib_override = ltx_store.normalize_library({"id": "l2", "section": "旧值", "sections": ["LTXJAV", "LTX"]})
+    check("M4 sections 优先于旧 section", lib_override["sections"] == ["LTXJAV", "LTX"] and lib_override["section"] == "", str(lib_override))
+
+    # _parse_sections_payload 多格式容错 + 同名累加 + 置顶排序
+    p1 = ltx._parse_sections_payload({"code": 0, "data": [{"section": "LTX破解", "count": 10185}, {"name": "LTXJAV", "total": "10120"}]})
+    check("M5 解析对象列表", p1 == [{"name": "LTX破解", "count": 10185}, {"name": "LTXJAV", "count": 10120}], str(p1))
+    p1b = ltx._parse_sections_payload(
+        {
+            "code": 0,
+            "data": [
+                {"name": "亚洲有码", "count": 161299},
+                {"name": "LTX", "count": 136},
+                {"name": "LTX破解", "count": 6000},
+                {"name": "4K原版", "count": 6206},
+                {"name": "LTXJAV", "count": 10120},
+                {"name": "LTX破解", "count": 4185},
+            ],
+        }
+    )
+    check(
+        "M5b 同名板块累加计数且 LTX 置顶其余倒序",
+        p1b
+        == [
+            {"name": "LTX破解", "count": 10185},
+            {"name": "LTXJAV", "count": 10120},
+            {"name": "LTX", "count": 136},
+            {"name": "亚洲有码", "count": 161299},
+            {"name": "4K原版", "count": 6206},
+        ],
+        str(p1b),
+    )
+    p2 = ltx._parse_sections_payload({"data": ["LTX破解", "MGS", "ltx破解"]})
+    check("M6 解析字符串列表并去重", p2 == [{"name": "LTX破解", "count": None}, {"name": "MGS", "count": None}], str(p2))
+    p3 = ltx._parse_sections_payload({"code": 0, "data": {"LTX破解": 10185, "4K原版": 6206}})
+    check("M7 解析字典映射", p3 == [{"name": "LTX破解", "count": 10185}, {"name": "4K原版", "count": 6206}], str(p3))
+
+    # avdb_sections 401 自动重登重试
+    reset_store()
+    FAKE.reset()
+    sec_calls = {"n": 0}
+    def _fake_sec(url, kw):
+        sec_calls["n"] += 1
+        auth = (kw.get("headers") or {}).get("Authorization", "")
+        if "fresh.jwt.tok" in auth:
+            return Resp(200, {"code": 0, "data": [{"name": "LTX破解", "count": 10185}, {"name": "LTXJAV", "count": 10120}]})
+        return Resp(401, {"message": "expired"})
+    FAKE.add("GET", "/api/v1/articles/categories", _fake_sec)
+    FAKE.add("POST", "/api/v1/users/login", lambda u, kw: Resp(200, {"code": 0, "data": {"access_token": "fresh.jwt.tok"}}))
+    ltx_store.set_cached_token("old.jwt.tok")
+    cfg_m = base_cfg(AVDB_TOKEN="", AVDB_USER="u", AVDB_PASS="p")
+    got_secs, sec_err = ltx.avdb_sections(cfg_m)
+    check("M8 avdb_sections 401 自动重登重试", sec_err == "" and sec_calls["n"] == 2 and len(got_secs) == 2, (sec_err, sec_calls["n"], got_secs))
+
+    # /api/ltx/sections GET 与 POST（临时凭据）
+    app = create_app()
+    client = app.test_client()
+    ltx_store.save_ltx_config(cfg_m)
+    FAKE.reset()
+    seen_bases = []
+    def _fake_sec_api(url, kw):
+        seen_bases.append(url)
+        return Resp(200, {"code": 0, "data": [{"name": "LTX破解", "count": 10185}, {"name": "LTX", "count": 136}]})
+    FAKE.add("GET", "/api/v1/articles/categories", _fake_sec_api)
+    FAKE.add("POST", "/api/v1/users/login", lambda u, kw: Resp(200, {"code": 0, "data": {"access_token": "fresh.jwt.tok"}}))
+    r_get = client.get("/api/ltx/sections")
+    check("M9 GET /api/ltx/sections 正常返回", r_get.status_code == 200 and r_get.get_json()["ok"] is True and len(r_get.get_json()["sections"]) == 2, str(r_get.get_json()))
+    r_post = client.post("/api/ltx/sections", json={"AVDB_BASE": "http://temp-avdb.test", "AVDB_PASS": "****"})
+    check("M10 POST /api/ltx/sections 支持临时地址且保留打码密码", r_post.status_code == 200 and any("temp-avdb.test" in u for u in seen_bases), str(seen_bases))
+
+    # filter_by_section 精确匹配与保序（LTX 不能误匹配 LTX破解 / LTXJAV）
+    sample_rows = [
+        {"tid": 1, "section": "LTX破解"},
+        {"tid": 2, "section": "LTXJAV"},
+        {"tid": 3, "section": "LTX"},
+        {"tid": 4, "section": "亚洲有码"},
+    ]
+    f1, k1 = ltx.filter_by_section(sample_rows, ["LTX"])
+    check("M11 精确匹配 LTX 不误撞 LTX破解/LTXJAV", k1 is True and [r["tid"] for r in f1] == [3], str(f1))
+    f2, k2 = ltx.filter_by_section(sample_rows, ["LTXJAV", "LTX破解", "LTX"])
+    check("M12 按多选顺序排序", k2 is True and [r["tid"] for r in f2] == [2, 1, 3], str(f2))
+    f3, k3 = ltx.filter_by_section([{"tid": 9, "title": "no-sec"}], ["LTX"])
+    check("M13 无板块字段标记 unknown", k3 is False and len(f3) == 1)
+
+    # 继承与覆盖 + 无板块字段回退逐板块查询 + download_by_fanhao + source_section 透传
+    reset_store()
+    ltx_store.clear_state()
+    cfg_p = base_cfg(
+        SECTIONS=["LTXJAV", "LTX破解"],
+        DRY_RUN=True,
+        LIBRARIES=[
+            dict(lib(id="libA", judge="path", sections=[])),
+            dict(lib(id="libB", judge="path", sections=["LTX"])),
+        ],
+    )
+    ltx_store.save_ltx_config(cfg_p)
+    check("M14 媒体库留空继承全局 SECTIONS", ltx.effective_sections(cfg_p, cfg_p["LIBRARIES"][0]) == ["LTXJAV", "LTX破解"])
+    check("M15 媒体库非空覆盖全局 SECTIONS", ltx.effective_sections(cfg_p, cfg_p["LIBRARIES"][1]) == ["LTX"])
+
+    # 回退场景：搜索结果不带 section 字段时，按优先级顺序逐个传 section 参数
+    FAKE.reset()
+    queried_secs = []
+    def _fake_search_fb(url, kw):
+        sec = (kw.get("json") or {}).get("section")
+        queried_secs.append(sec)
+        if sec == "LTX破解":
+            return Resp(200, {"data": [{"tid": 88, "title": "命中LTX破解"}]})
+        return Resp(200, {"data": [{"tid": 77, "title": "无板块字段"}] if not sec else []})
+    FAKE.add("POST", "/api/v1/articles/search", _fake_search_fb)
+    dl_res = ltx.download_by_fanhao("TEST-001", dry_run=True)
+    check(
+        "M16 无板块字段时按顺序逐板块回退查询",
+        dl_res.get("ok") is True and dl_res.get("tid") == 88 and dl_res.get("section") == "LTX破解" and queried_secs == [None, "LTXJAV", "LTX破解"],
+        (dl_res, queried_secs),
+    )
+
+    # /api/ltx/items 透传 source_section
+    r_items = client.get("/api/ltx/items?q=TEST-001")
+    it_rows = (r_items.get_json() or {}).get("items") or []
+    check("M17 /api/ltx/items 透传 source_section", bool(it_rows) and it_rows[0].get("source_section") == "LTX破解", str(it_rows))
+
+
 def main():
     try:
         section_a()
@@ -1465,6 +1619,7 @@ def main():
         section_j()
         section_k()
         section_l()
+        section_m()
     finally:
         ltx.requests = _REAL_REQUESTS
         shutil.rmtree(TMP, ignore_errors=True)

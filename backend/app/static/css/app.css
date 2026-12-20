@@ -3863,6 +3863,289 @@ html[data-theme="light"] .subnav-item:hover {
   font-size: 12.5px;
   line-height: 1.4;
 }
+
+/* ---------- 多选优先级下拉组件（avdb 资源板块） ---------- */
+.field-span-2 {
+  grid-column: 1 / -1;
+}
+.ltx-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ltx-field-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.ltx-lib {
+  position: relative;
+}
+.ltx-lib.has-open-picker {
+  z-index: 40;
+}
+.ms-picker {
+  position: relative;
+  width: 100%;
+}
+.ms-picker.is-open {
+  z-index: 50;
+}
+.ms-control {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 40px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-inset);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, background-color 0.16s ease;
+}
+.ms-control:hover {
+  border-color: var(--pink-soft);
+}
+.ms-picker.is-open .ms-control,
+.ms-control:focus-visible {
+  outline: none;
+  border-color: var(--green);
+  box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.16);
+}
+.ms-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.ms-placeholder {
+  color: var(--text-faint);
+  font-size: 13.5px;
+  user-select: none;
+  padding: 2px 2px;
+}
+.ms-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px 2px 4px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.45;
+  cursor: grab;
+  user-select: none;
+  transition: transform 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+}
+.ms-chip:active {
+  cursor: grabbing;
+}
+.ms-chip.is-dragging {
+  opacity: 0.45;
+}
+.ms-chip.is-dragover {
+  border-color: var(--green);
+  box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.25);
+}
+.ms-chip-ord {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(52, 211, 153, 0.18);
+  color: var(--green-text);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+}
+.ms-chip-label {
+  white-space: nowrap;
+}
+.ms-chip-del {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-faint);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.ms-chip-del:hover {
+  background: rgba(248, 113, 113, 0.18);
+  color: var(--red-text);
+}
+.ms-caret {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+  font-size: 12px;
+  line-height: 1;
+  padding: 0 2px;
+  transition: transform 0.16s ease;
+}
+.ms-picker.is-open .ms-caret {
+  transform: rotate(180deg);
+}
+.ms-dropdown {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  max-height: 300px;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+  backdrop-filter: blur(12px);
+}
+.ms-dropdown[hidden] {
+  display: none;
+}
+.ms-drop-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.ms-search {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 32px;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text);
+  font-size: 13px;
+}
+.ms-search:focus {
+  outline: none;
+  border-color: var(--green);
+}
+.ms-list {
+  overflow-y: auto;
+  max-height: 220px;
+  padding: 4px;
+}
+.ms-opt {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  user-select: none;
+  color: var(--text);
+  font-size: 13.5px;
+  transition: background-color 0.12s ease;
+}
+.ms-opt:hover {
+  background: var(--surface-2);
+}
+.ms-opt.is-checked {
+  background: rgba(52, 211, 153, 0.12);
+  color: var(--green-text);
+}
+.ms-opt-cb {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+.ms-opt-box {
+  position: relative;
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-inset);
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+.ms-opt.is-checked .ms-opt-box {
+  background: var(--green);
+  border-color: var(--green);
+}
+.ms-opt.is-checked .ms-opt-box::after {
+  content: "";
+  position: absolute;
+  left: 4.5px;
+  top: 1.5px;
+  width: 4.5px;
+  height: 8.5px;
+  border: solid #052e1c;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+.ms-opt-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ms-opt-count {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-faint);
+}
+.ms-drop-hint {
+  padding: 8px 12px;
+  font-size: 12px;
+  color: var(--text-faint);
+  border-top: 1px solid var(--border);
+  line-height: 1.45;
+}
+.ms-drop-hint.bad {
+  color: var(--red-text);
+}
+
+html[data-theme="light"] .ms-control {
+  background: #ffffff;
+}
+html[data-theme="light"] .ms-chip {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.12);
+}
+html[data-theme="light"] .ms-chip-ord {
+  background: rgba(5, 150, 105, 0.14);
+  color: #047857;
+}
+html[data-theme="light"] .ms-dropdown {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.14);
+}
+html[data-theme="light"] .ms-opt.is-checked {
+  background: rgba(5, 150, 105, 0.1);
+  color: #047857;
+}
+html[data-theme="light"] .ms-opt.is-checked .ms-opt-box::after {
+  border-color: #ffffff;
+}
 @media (max-width: 640px) {
   .config-submit-row .btn { width: 100%; }
   .ltx-toolbar-spacer { display: none; }
