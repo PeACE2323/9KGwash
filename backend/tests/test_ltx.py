@@ -1610,6 +1610,297 @@ def section_m():
     check("M17 /api/ltx/items 透传 source_section", bool(it_rows) and it_rows[0].get("source_section") == "LTX破解", str(it_rows))
 
 
+# ---------------------------------------------------------------------------
+# N. 同板块体积降序与跨板块逐级回退提交
+# ---------------------------------------------------------------------------
+def section_n():
+    print("[N] 体积排序与逐级回退提交")
+
+    # ---- N1~N9: 体积解析与格式化 ----
+    check("N1 解析 GB", abs(ltx._parse_size_bytes("6.80 GB") - 6.80 * 1024**3) < 1)
+    check("N2 解析 MB", abs(ltx._parse_size_bytes("850 MB") - 850 * 1024**2) < 1)
+    check("N3 解析 TB", abs(ltx._parse_size_bytes("1.2 TB") - 1.2 * 1024**4) < 1)
+    check("N4 解析 KB", abs(ltx._parse_size_bytes("500 KB") - 500 * 1024) < 1)
+    check("N5 数值字节", ltx._parse_size_bytes(1048576) == 1048576.0)
+    check("N6 size_mb / size_gb 字段", abs(ltx._size_bytes_of({"size_mb": 512}) - 512 * 1024**2) < 1 and abs(ltx._size_bytes_of({"size_gb": 2.5}) - 2.5 * 1024**3) < 1)
+    check("N7 嵌套字典体积", abs(ltx._size_bytes_of({"detail": {"file_size": "3.2GB"}}) - 3.2 * 1024**3) < 1)
+    check(
+        "N8 标题兜底解析且 4K/1080p 不误判",
+        abs(ltx._size_bytes_of({"title": "ABP-123 [4.5GB] 1080p"}) - 4.5 * 1024**3) < 1
+        and ltx._size_bytes_of({"title": "ABP-123 4K 5G 1080p"}) == -1.0,
+    )
+    check("N9 空/非法/零返回 -1", ltx._parse_size_bytes("") == -1.0 and ltx._parse_size_bytes(0) == -1.0 and ltx._parse_size_bytes("unknown") == -1.0 and ltx._parse_size_bytes(True) == -1.0)
+    check("N10 小无单位值不误格式化为 B", ltx._size_label_of({"size": 4.5}) == "" and ltx._size_label_of({"size": "6.80 GB"}) == "6.80 GB")
+
+    # ---- N11~N13: 排序规则（板块优先级 → 同板块体积从大到小 → 未知垫底） ----
+    mixed = [
+        {"tid": 1, "section": "LTXJAV", "size": "2.0 GB"},
+        {"tid": 2, "section": "LTX破解", "size": "1.5 GB"},
+        {"tid": 3, "section": "LTX破解"},
+        {"tid": 4, "section": "LTXJAV", "size": "8.0 GB"},
+        {"tid": 5, "section": "LTX破解", "size": "6.0 GB"},
+        {"tid": 6, "section": "LTX", "size": "10.0 GB"},
+        {"tid": 7, "section": "其他板块", "size": "99.0 GB"},
+    ]
+    sorted_m, known_m = ltx.filter_by_section(mixed, ["LTX破解", "LTXJAV", "LTX"])
+    check(
+        "N11 多板块先按板块优先级再按体积降序（未知垫底）",
+        known_m is True and [r["tid"] for r in sorted_m] == [5, 2, 3, 4, 1, 6],
+        str([(r["tid"], r.get("section"), r.get("size")) for r in sorted_m]),
+    )
+    sorted_nolim, _ = ltx.filter_by_section(
+        [{"tid": 10, "size": "1 GB"}, {"tid": 11, "size": "4 GB"}, {"tid": 12}],
+        [],
+    )
+    check("N12 不限板块也按体积降序", [r["tid"] for r in sorted_nolim] == [11, 10, 12], str(sorted_nolim))
+    sorted_nosec, known_ns = ltx.filter_by_section(
+        [{"tid": 20, "size": "500 MB"}, {"tid": 21, "size": "3 GB"}, {"tid": 22}],
+        ["LTX破解"],
+    )
+    check("N13 无板块字段时也按体积降序", known_ns is False and [r["tid"] for r in sorted_nosec] == [21, 20, 22], str(sorted_nosec))
+
+    # 辅助：为回退测试安装 mock
+    def _setup_fallback_cfg(sections=None, max_per_run=30):
+        reset_store()
+        ltx_store.clear_state()
+        cfg = base_cfg(
+            DRY_RUN=False,
+            MAX_PER_RUN=max_per_run,
+            SECTIONS=sections if sections is not None else ["LTX破解", "LTXJAV", "LTX"],
+            LIBRARIES=[dict(lib(id="lib1", judge="path", sections=[]))],
+        )
+        ltx_store.save_ltx_config(cfg)
+
+    def _install_download_mock(fail_tids: dict[int, str], search_rows: list[dict], emby_list=None):
+        FAKE.reset()
+        submit_order: list[int] = []
+        if emby_list is not None:
+            FAKE.add("GET", "/Items", lambda u, kw: Resp(200, {"Items": emby_list}))
+        FAKE.add("POST", "/api/v1/articles/search", lambda u, kw: Resp(200, {"code": 0, "data": list(search_rows)}))
+
+        def _dl(u, kw):
+            tid = int((kw.get("params") or {}).get("tid") or 0)
+            submit_order.append(tid)
+            if tid in fail_tids:
+                return Resp(200, {"code": 1, "message": fail_tids[tid]})
+            return Resp(200, {"code": 0, "message": "ok"})
+
+        FAKE.add("GET", "/articles/download", _dl)
+        FAKE.add("POST", "/articles/magnets", lambda u, kw: Resp(200, {"code": 1, "message": "no magnet"}))
+        return submit_order
+
+    # ---- N14: 同板块大失败 → 同板块小成功（不跳过到下一板块） ----
+    _setup_fallback_cfg()
+    order = _install_download_mock(
+        {101: "大资源规则异常"},
+        [
+            {"tid": 102, "section": "LTX破解", "size": "2.0 GB", "title": "破解小"},
+            {"tid": 101, "section": "LTX破解", "size": "7.5 GB", "title": "破解大"},
+            {"tid": 201, "section": "LTXJAV", "size": "9.0 GB", "title": "JAV大"},
+        ],
+    )
+    r_same = ltx.download_by_fanhao("FB-001", dry_run=False)
+    it_same = ltx_store.get_item("FB-001")
+    check(
+        "N14 同板块大失败后先试同板块小并成功",
+        r_same.get("ok") is True
+        and r_same.get("fallback") is True
+        and r_same.get("tid") == 102
+        and r_same.get("section") == "LTX破解"
+        and order == [101, 102]
+        and it_same.get("download_state") == "submitted"
+        and it_same.get("source_tid") == 102
+        and it_same.get("source_section") == "LTX破解"
+        and "同板块回退" in (it_same.get("download_note") or ""),
+        f"{order} / {r_same} / {it_same}",
+    )
+
+    # ---- N15: 优先板块全失败 → 下一板块大资源先提交并成功 ----
+    _setup_fallback_cfg()
+    order = _install_download_mock(
+        {101: "err1", 102: "err2"},
+        [
+            {"tid": 101, "section": "LTX破解", "size": "7.0 GB", "title": "破解大"},
+            {"tid": 102, "section": "LTX破解", "size": "2.0 GB", "title": "破解小"},
+            {"tid": 202, "section": "LTXJAV", "size": "1.5 GB", "title": "JAV小"},
+            {"tid": 201, "section": "LTXJAV", "size": "8.0 GB", "title": "JAV大"},
+            {"tid": 301, "section": "LTX", "size": "9.0 GB", "title": "LTX大"},
+        ],
+    )
+    r_next_big = ltx.download_by_fanhao("FB-002", dry_run=False)
+    it_nb = ltx_store.get_item("FB-002")
+    check(
+        "N15 优先板块全失败后提交下一板块大资源",
+        r_next_big.get("ok") is True
+        and r_next_big.get("fallback") is True
+        and r_next_big.get("tid") == 201
+        and r_next_big.get("section") == "LTXJAV"
+        and order == [101, 102, 201]
+        and it_nb.get("source_tid") == 201
+        and it_nb.get("source_section") == "LTXJAV"
+        and "LTX破解 → LTXJAV" in (it_nb.get("download_note") or ""),
+        f"{order} / {r_next_big} / {it_nb}",
+    )
+
+    # ---- N16: 跨两级板块大→小→大→小逐级回退 ----
+    _setup_fallback_cfg()
+    order = _install_download_mock(
+        {101: "e1", 102: "e2", 201: "e3", 202: "e4"},
+        [
+            {"tid": 102, "section": "LTX破解", "size": "2 GB", "title": "破解小"},
+            {"tid": 101, "section": "LTX破解", "size": "6 GB", "title": "破解大"},
+            {"tid": 202, "section": "LTXJAV", "size": "1 GB", "title": "JAV小"},
+            {"tid": 201, "section": "LTXJAV", "size": "5 GB", "title": "JAV大"},
+            {"tid": 301, "section": "LTX", "size": "4 GB", "title": "LTX大"},
+            {"tid": 302, "section": "LTX", "size": "1 GB", "title": "LTX小"},
+        ],
+    )
+    r_deep = ltx.download_by_fanhao("FB-003", dry_run=False)
+    check(
+        "N16 跨板块大→小逐级回退至第三板块大资源",
+        r_deep.get("ok") is True and r_deep.get("tid") == 301 and order == [101, 102, 201, 202, 301],
+        f"{order} / {r_deep}",
+    )
+
+    # ---- N17: 所有板块的大小资源全部失败才算失败 ----
+    _setup_fallback_cfg()
+    order = _install_download_mock(
+        {101: "规则1失败", 102: "规则2失败", 201: "规则3失败"},
+        [
+            {"tid": 101, "section": "LTX破解", "size": "6.0 GB", "title": "破解大"},
+            {"tid": 102, "section": "LTX破解", "size": "2.0 GB", "title": "破解小"},
+            {"tid": 201, "section": "LTXJAV", "size": "5.0 GB", "title": "JAV大"},
+        ],
+    )
+    r_all_fail = ltx.download_by_fanhao("FB-004", dry_run=False)
+    it_af = ltx_store.get_item("FB-004")
+    check(
+        "N17 全部板块候选均失败才标 failed 并汇总原因",
+        r_all_fail.get("ok") is False
+        and order == [101, 102, 201]
+        and it_af.get("download_state") == "failed"
+        and "全部 3 个候选均提交失败" in (it_af.get("download_note") or "")
+        and "LTX破解" in (it_af.get("download_note") or "")
+        and "LTXJAV" in (it_af.get("download_note") or "")
+        and it_af.get("source_tid") == 101
+        and it_af.get("source_section") == "LTX破解",
+        f"{order} / {r_all_fail} / {it_af}",
+    )
+
+    # ---- N18: 重复 tid 去重 + 缺 tid 自动跳过 ----
+    _setup_fallback_cfg()
+    order = _install_download_mock(
+        {101: "dup fail"},
+        [
+            {"tid": 0, "section": "LTX破解", "size": "10 GB", "title": "无tid"},
+            {"tid": 101, "section": "LTX破解", "size": "6 GB", "title": "破解大"},
+            {"tid": 101, "section": "LTXJAV", "size": "5 GB", "title": "重复tid"},
+            {"tid": 202, "section": "LTXJAV", "size": "2 GB", "title": "JAV小"},
+        ],
+    )
+    r_dup = ltx.download_by_fanhao("FB-005", dry_run=False)
+    check(
+        "N18 缺失 tid 跳过且重复 tid 只提交一次",
+        r_dup.get("ok") is True and r_dup.get("tid") == 202 and order == [101, 202],
+        f"{order} / {r_dup}",
+    )
+
+    # ---- N19: 无 section 字段时懒加载跨板块大→小回退 ----
+    _setup_fallback_cfg(sections=["LTX破解", "LTXJAV", "LTX"])
+    FAKE.reset()
+    queried_secs: list = []
+    submit_order_ns: list[int] = []
+
+    def _search_nosec(u, kw):
+        sec = (kw.get("json") or {}).get("section")
+        queried_secs.append(sec)
+        if not sec:
+            return Resp(200, {"code": 0, "data": [{"tid": 1, "title": "无板块"}]})
+        if sec == "LTX破解":
+            return Resp(200, {"code": 0, "data": [{"tid": 12, "size": "1 GB"}, {"tid": 11, "size": "5 GB"}]})
+        if sec == "LTXJAV":
+            return Resp(200, {"code": 0, "data": [{"tid": 22, "size": "2 GB"}, {"tid": 21, "size": "6 GB"}]})
+        return Resp(200, {"code": 0, "data": []})
+
+    def _dl_nosec(u, kw):
+        tid = int((kw.get("params") or {}).get("tid") or 0)
+        submit_order_ns.append(tid)
+        if tid in (11, 12, 21):
+            return Resp(200, {"code": 1, "message": f"fail-{tid}"})
+        return Resp(200, {"code": 0, "message": "ok"})
+
+    FAKE.add("POST", "/api/v1/articles/search", _search_nosec)
+    FAKE.add("GET", "/articles/download", _dl_nosec)
+    FAKE.add("POST", "/articles/magnets", lambda u, kw: Resp(200, {"code": 1, "message": "no magnet"}))
+    r_ns = ltx.download_by_fanhao("FB-006", dry_run=False)
+    check(
+        "N19 无板块字段懒加载按板块大→小跨板块回退",
+        r_ns.get("ok") is True
+        and r_ns.get("tid") == 22
+        and r_ns.get("section") == "LTXJAV"
+        and queried_secs == [None, "LTX破解", "LTXJAV"]
+        and submit_order_ns == [11, 12, 21, 22],
+        f"{queried_secs} / {submit_order_ns} / {r_ns}",
+    )
+
+    # ---- N20: 定时补全链路（含 submitted 计数与 per_run 上限） ----
+    _setup_fallback_cfg(max_per_run=1)
+    order = _install_download_mock(
+        {101: "fail大"},
+        [
+            {"tid": 101, "section": "LTX破解", "size": "7 GB", "title": "破解大"},
+            {"tid": 201, "section": "LTXJAV", "size": "5 GB", "title": "JAV大"},
+        ],
+        emby_list=[
+            {"Id": "e1", "Name": "FB-100", "Path": "/m/FB-100.mp4", "Tags": []},
+            {"Id": "e2", "Name": "FB-101", "Path": "/m/FB-101.mp4", "Tags": []},
+        ],
+    )
+    res_sched = ltx.run_library_task("lib1", trigger="schedule", dry_run=False)
+    it_s1 = ltx_store.get_item("FB-100")
+    check(
+        "N20 定时补全回退成功计入 submitted 且受单次上限约束",
+        res_sched.get("ok") is True
+        and res_sched.get("submitted") == 1
+        and order == [101, 201]
+        and it_s1.get("download_state") == "submitted"
+        and it_s1.get("source_tid") == 201
+        and it_s1.get("source_section") == "LTXJAV",
+        f"{order} / {res_sched} / {it_s1}",
+    )
+
+    # ---- N21: 批量下载接口链路 ----
+    _setup_fallback_cfg()
+    ltx_store.upsert_item("FB-200", title="批量测试", library_id="lib1", is_ltx=False, source_state="found")
+    order = _install_download_mock(
+        {101: "fail1", 102: "fail2"},
+        [
+            {"tid": 101, "section": "LTX破解", "size": "7 GB", "title": "破解大"},
+            {"tid": 102, "section": "LTX破解", "size": "2 GB", "title": "破解小"},
+            {"tid": 201, "section": "LTXJAV", "size": "6 GB", "title": "JAV大"},
+        ],
+    )
+    client = create_app().test_client()
+    rb = client.post("/api/ltx/download_batch", json={"fanhaos": ["FB-200"], "dry_run": False})
+    check("N21a 批量接口启动", rb.status_code == 200 and (rb.get_json() or {}).get("ok") is True)
+    st_b = {}
+    for _ in range(300):
+        st_b = client.get("/api/ltx/batch").get_json()["batch"]
+        if not st_b["running"]:
+            break
+        time.sleep(0.02)
+    it_b = ltx_store.get_item("FB-200")
+    check(
+        "N21b 批量下载回退成功",
+        st_b.get("ok") == 1
+        and st_b.get("failed") == 0
+        and order == [101, 102, 201]
+        and it_b.get("download_state") == "submitted"
+        and it_b.get("source_tid") == 201,
+        f"{order} / {st_b} / {it_b}",
+    )
+
+
 def main():
     try:
         section_a()
@@ -1625,6 +1916,7 @@ def main():
         section_k()
         section_l()
         section_m()
+        section_n()
     finally:
         ltx.requests = _REAL_REQUESTS
         shutil.rmtree(TMP, ignore_errors=True)

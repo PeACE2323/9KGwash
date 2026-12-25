@@ -4195,7 +4195,13 @@
     try {
       const res = await apiPost("/api/ltx/download", { fanhao });
       if (res.ok) {
-        toast(res.dry_run ? `${fanhao} 模拟提交成功` : `${fanhao} 已提交下载`);
+        if (res.dry_run) {
+          toast(`${fanhao} 模拟提交成功`);
+        } else if (res.fallback) {
+          toast(res.section ? `${fanhao} 已提交下载（回退至 ${res.section}）` : `${fanhao} 已提交下载（已回退提交）`);
+        } else {
+          toast(`${fanhao} 已提交下载`);
+        }
       } else {
         toast(`${fanhao} 失败：${res.error || ""}`);
       }

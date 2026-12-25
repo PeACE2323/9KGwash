@@ -655,8 +655,184 @@ def _section_rank(section: str, sections: list[str]) -> float:
     return len(sections) + 1
 
 
+# avdb 条目里可能表示资源体积的字段名（大小写不一，按顺序探测）
+_SIZE_KEYS = (
+    "size",
+    "file_size",
+    "filesize",
+    "fileSize",
+    "size_bytes",
+    "sizeBytes",
+    "bytes",
+    "byte_size",
+    "total_size",
+    "totalSize",
+    "video_size",
+    "videoSize",
+    "torrent_size",
+    "torrentSize",
+    "size_str",
+    "sizeStr",
+    "size_text",
+    "sizeText",
+    "formatted_size",
+    "size_gb",
+    "sizeGB",
+    "size_mb",
+    "sizeMB",
+    "size_kb",
+    "sizeKB",
+)
+_SIZE_NESTED_KEYS = ("resource_source", "source_info", "detail", "meta", "file_info", "magnet_info")
+_SIZE_UNIT_MULT = {
+    "t": 1024**4,
+    "tb": 1024**4,
+    "tib": 1024**4,
+    "g": 1024**3,
+    "gb": 1024**3,
+    "gib": 1024**3,
+    "m": 1024**2,
+    "mb": 1024**2,
+    "mib": 1024**2,
+    "k": 1024,
+    "kb": 1024,
+    "kib": 1024,
+    "b": 1,
+    "byte": 1,
+    "bytes": 1,
+}
+_SIZE_FULL_RE = re.compile(
+    r"^\s*(\d[\d,]*(?:\.\d+)?)\s*(tib|tb|t|gib|gb|g|mib|mb|m|kib|kb|k|bytes|byte|b)?\s*$",
+    re.IGNORECASE,
+)
+_SIZE_IN_FIELD_RE = re.compile(
+    r"(\d[\d,]*(?:\.\d+)?)\s*(tib|tb|gib|gb|mib|mb|kib|kb|bytes|byte|[tgmkb])(?![a-z0-9])",
+    re.IGNORECASE,
+)
+# 标题兜底只认双/三字母单位，避免把 4K / 5G / 1080p 误判成体积
+_SIZE_IN_TITLE_RE = re.compile(
+    r"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*(tib|tb|gib|gb|mib|mb|kib|kb)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _size_unit_hint(key: str) -> str:
+    low = str(key or "").strip().lower()
+    for unit in ("tb", "gb", "mb", "kb"):
+        if low.endswith("_" + unit) or low.endswith(unit):
+            return unit
+    return ""
+
+
+def _parse_size_bytes(raw, unit_hint: str = "") -> float:
+    """将体积字段或文本解析为字节数；无法识别或 <= 0 时返回 ``-1.0``。"""
+    if raw is None or isinstance(raw, bool):
+        return -1.0
+    if isinstance(raw, (int, float)):
+        if raw <= 0:
+            return -1.0
+        return float(raw) * _SIZE_UNIT_MULT.get(unit_hint.lower(), 1)
+    if not isinstance(raw, str):
+        return -1.0
+    text = raw.strip()
+    if not text:
+        return -1.0
+    m = _SIZE_FULL_RE.match(text)
+    if not m:
+        m = _SIZE_IN_FIELD_RE.search(text)
+    if not m:
+        return -1.0
+    try:
+        val = float(m.group(1).replace(",", ""))
+    except ValueError:
+        return -1.0
+    if val <= 0:
+        return -1.0
+    unit = (m.group(2) or unit_hint or "").lower()
+    return val * _SIZE_UNIT_MULT.get(unit, 1)
+
+
+def _extract_size_info(item: dict) -> tuple[float, str]:
+    """提取条目的 ``(字节数, 原始带单位文本)``；识别不到返回 ``(-1.0, "")``。"""
+    if not isinstance(item, dict):
+        return -1.0, ""
+    containers = [item]
+    for nkey in _SIZE_NESTED_KEYS:
+        sub = _first(item, nkey)
+        if isinstance(sub, dict):
+            containers.append(sub)
+
+    for box in containers:
+        for key in _SIZE_KEYS:
+            val = _first(box, key)
+            if val is None or isinstance(val, (bool, dict, list)):
+                continue
+            hint = _size_unit_hint(key)
+            parsed = _parse_size_bytes(val, unit_hint=hint)
+            if parsed > 0:
+                raw_label = ""
+                if isinstance(val, str):
+                    m = _SIZE_FULL_RE.match(val.strip())
+                    if m and m.group(2):
+                        raw_label = val.strip()
+                return parsed, raw_label
+
+    # 兜底：从 title / name 中提取双/三字母单位的体积（取最大命中值）
+    best_bytes = -1.0
+    best_label = ""
+    for tkey in ("title", "name"):
+        txt = _first(item, tkey)
+        if not isinstance(txt, str) or not txt.strip():
+            continue
+        for m in _SIZE_IN_TITLE_RE.finditer(txt):
+            try:
+                num = float(m.group(1))
+            except ValueError:
+                continue
+            if num <= 0:
+                continue
+            unit = m.group(2).lower()
+            b = num * _SIZE_UNIT_MULT.get(unit, 1)
+            if b > best_bytes:
+                best_bytes = b
+                best_label = f"{m.group(1)} {unit.upper()}"
+    return best_bytes, best_label
+
+
+def _size_bytes_of(item: dict) -> float:
+    """取条目的体积（字节）；未知返回 ``-1.0``。"""
+    size_bytes, _raw = _extract_size_info(item)
+    return size_bytes
+
+
+def _format_size(size_bytes: float) -> str:
+    """将字节数格式化为可读体积（TB/GB/MB/KB）；小于 1024 返回空串。"""
+    if size_bytes < 1024:
+        return ""
+    for unit, scale in (("TB", 1024**4), ("GB", 1024**3), ("MB", 1024**2), ("KB", 1024)):
+        if size_bytes >= scale:
+            val = size_bytes / scale
+            return f"{val:.2f} {unit}"
+    return ""
+
+
+def _size_label_of(item: dict) -> str:
+    """返回条目可读体积标签；未知或无单位小值返回空串。"""
+    size_bytes, raw_label = _extract_size_info(item)
+    if raw_label:
+        return raw_label
+    return _format_size(size_bytes)
+
+
+def _sort_by_size_desc(items: list[dict]) -> list[dict]:
+    """稳定排序：体积从大到小，未知体积（-1.0）排在所有已知正体积之后。"""
+    out = list(items)
+    out.sort(key=lambda it: -_size_bytes_of(it))
+    return out
+
+
 def filter_by_section(items: list[dict], sections: list[str]) -> tuple[list[dict], bool]:
-    """按已选资源板块过滤并严格按选择顺序排序（精确相等，避免 LTX 误撞 LTX破解/LTXJAV）。
+    """按已选资源板块过滤并按「板块优先级 → 同板块体积从大到小」稳定排序（精确相等，避免 LTX 误撞 LTX破解/LTXJAV）。
 
     返回 ``(命中条目, 是否识别到了板块字段)``。
     """
@@ -664,12 +840,12 @@ def filter_by_section(items: list[dict], sections: list[str]) -> tuple[list[dict
     order_low = [s.lower() for s in order]
     known = any(bool(_section_of(it)) for it in items)
     if not order:
-        return list(items), known
+        return _sort_by_size_desc(items), known
     if not known:
-        return list(items), False
+        return _sort_by_size_desc(items), False
     wanted_set = set(order_low)
     hits = [it for it in items if _section_of(it).lower() in wanted_set]
-    hits.sort(key=lambda it: _section_rank(_section_of(it), order_low))
+    hits.sort(key=lambda it: (_section_rank(_section_of(it), order_low), -_size_bytes_of(it)))
     return hits, True
 
 
@@ -688,13 +864,14 @@ def effective_sections(cfg: dict, lib: dict | None = None) -> list[str]:
 def search_and_pick(
     cfg: dict, token: str, number: str, lib: dict | None = None
 ) -> tuple[list[dict], str, str]:
-    """按有效板块与优先级查询 avdb 并排序返回 ``(rows, picked_section, error)``。"""
+    """按有效板块与优先级查询 avdb 并按「板块优先级 → 体积大到小」排序返回 ``(rows, picked_section, error)``。"""
     wanted = effective_sections(cfg, lib)
     if not wanted:
         rows, err = avdb_search(cfg, token, number, lib, section="")
         if err:
             return [], "", err
-        return rows, (_section_of(rows[0]) if rows else ""), ""
+        sorted_rows = _sort_by_size_desc(rows)
+        return sorted_rows, (_section_of(sorted_rows[0]) if sorted_rows else ""), ""
 
     if len(wanted) == 1:
         sec = wanted[0]
@@ -706,7 +883,7 @@ def search_and_pick(
         filtered, known = filter_by_section(rows, wanted)
         if known:
             return filtered, (_section_of(filtered[0]) if filtered else ""), ""
-        return rows, sec, ""
+        return filtered, sec, ""
 
     # 多个板块：先一次不带 section 查全；若响应无板块字段则按优先级逐板块回退查询
     rows, err = avdb_search(cfg, token, number, lib, section="")
@@ -725,7 +902,8 @@ def search_and_pick(
         if sub_err:
             return [], "", sub_err
         if sub_rows:
-            return sub_rows, (_section_of(sub_rows[0]) or sec), ""
+            sorted_sub = _sort_by_size_desc(sub_rows)
+            return sorted_sub, (_section_of(sorted_sub[0]) or sec), ""
     return [], "", ""
 
 
@@ -921,6 +1099,153 @@ def avdb_submit(cfg: dict, token: str, tid: int) -> tuple[bool, str]:
         if first_err and first_err != link_err:
             return False, f"{first_err}（link 回退失败: {link_err}）"
         return False, link_err
+
+
+def _cand_label(section: str, size_label: str, tid: int) -> str:
+    head = "/".join(p for p in (section, size_label) if p)
+    if tid:
+        return f"{head}(tid={tid})" if head else f"tid={tid}"
+    return head or "未知候选"
+
+
+def submit_with_fallback(
+    cfg: dict,
+    token: str,
+    key: str,
+    lib: dict | None,
+    rows: list[dict],
+    picked_section: str = "",
+) -> dict:
+    """按「板块优先级 → 同板块体积从大到小」逐个尝试提交下载，全部失败才算失败。
+
+    主路径：``rows`` 已由 ``search_and_pick()`` 按板块优先级与体积降序排好，按序去重提交。
+    兼容路径：若响应不含板块字段，首命中板块的全部候选均失败后，按 ``effective_sections()``
+    顺序懒加载查询后续板块并同样按体积降序依次提交。
+    """
+    tried_tids: set[int] = set()
+    tried: list[dict] = []
+    failures: list[dict] = []
+    attempt_idx = 0
+    total_seen = len(rows)
+    rows_have_section = any(bool(_section_of(r)) for r in rows)
+
+    def _try_rows(cand_rows: list[dict], fallback_sec: str) -> dict | None:
+        nonlocal attempt_idx
+        for row in cand_rows:
+            tid = _num(_first(row, *_TID_KEYS))
+            title = str(_first(row, "title", "name", default="") or "")
+            sec = _section_of(row) or fallback_sec
+            site = sec or _site_of(row)
+            size_label = _size_label_of(row)
+            label = _cand_label(sec, size_label, tid)
+            if not tid:
+                if failures:
+                    logger.warning(f"   [-] ↪️ [回退] {key} {failures[-1]['label']} 失败，跳过无 tid 候选 {label}")
+                err_msg = "搜索结果里没有 tid"
+                failures.append({"tid": 0, "section": sec, "size": size_label, "label": label, "error": err_msg})
+                tried.append({"tid": 0, "section": sec, "size": size_label, "ok": False, "error": err_msg})
+                continue
+            if tid in tried_tids:
+                continue
+            tried_tids.add(tid)
+            if failures:
+                prev = failures[-1]
+                logger.warning(
+                    f"   [-] ↪️ [回退] {key} {prev['label']} 失败（{prev['error']}），改试 {label}"
+                )
+            if attempt_idx > 0 and AVDB_GAP > 0:
+                time.sleep(AVDB_GAP)
+            attempt_idx += 1
+            ok, submit_note = avdb_submit(cfg, token, tid)
+            if ok:
+                tried.append({"tid": tid, "section": sec, "size": size_label, "ok": True, "note": submit_note})
+                is_fallback = len(failures) > 0
+                note = submit_note
+                if is_fallback:
+                    first_sec = failures[0]["section"]
+                    if sec and first_sec and sec.lower() != first_sec.lower():
+                        note = f"{submit_note} [回退自 {first_sec} → {sec}]"
+                    elif sec != first_sec:
+                        note = f"{submit_note} [回退自 {first_sec or '首选项'} → {sec or label}]"
+                    else:
+                        note = f"{submit_note} [同板块回退至 {label}]"
+                return {
+                    "ok": True,
+                    "tid": tid,
+                    "title": title,
+                    "section": sec,
+                    "site": site,
+                    "size": size_label,
+                    "note": note,
+                    "error": "",
+                    "fallback": is_fallback,
+                    "tried": tried,
+                    "count": total_seen,
+                }
+            failures.append({"tid": tid, "section": sec, "size": size_label, "label": label, "error": submit_note})
+            tried.append({"tid": tid, "section": sec, "size": size_label, "ok": False, "error": submit_note})
+        return None
+
+    # 第一阶段：按当前候选队列顺序尝试（已按板块优先级 → 体积从大到小排序）
+    hit = _try_rows(rows, "" if rows_have_section else picked_section)
+    if hit is not None:
+        return hit
+
+    # 第二阶段：响应不含板块字段时，懒加载继续查询后续优先级板块
+    if not rows_have_section:
+        wanted = effective_sections(cfg, lib)
+        if len(wanted) > 1:
+            start_idx = -1
+            cur_low = str(picked_section or "").strip().lower()
+            if cur_low:
+                for i, s in enumerate(wanted):
+                    if s.lower() == cur_low:
+                        start_idx = i
+                        break
+            for next_sec in wanted[start_idx + 1 :]:
+                if cur_low and next_sec.lower() == cur_low:
+                    continue
+                if AVDB_GAP > 0:
+                    time.sleep(AVDB_GAP)
+                sub_rows, sub_err = avdb_search(cfg, token, key, lib, section=next_sec)
+                if sub_err:
+                    err_msg = f"搜索失败: {sub_err}"
+                    failures.append({"tid": 0, "section": next_sec, "size": "", "label": next_sec, "error": err_msg})
+                    tried.append({"tid": 0, "section": next_sec, "size": "", "ok": False, "error": err_msg})
+                    continue
+                if not sub_rows:
+                    continue
+                sorted_sub = _sort_by_size_desc(sub_rows)
+                total_seen += len(sorted_sub)
+                hit = _try_rows(sorted_sub, next_sec)
+                if hit is not None:
+                    return hit
+
+    # 全部候选与板块均提交失败
+    tid0 = _num(_first(rows[0], *_TID_KEYS)) if rows else 0
+    title0 = str(_first(rows[0], "title", "name", default="") or "") if rows else ""
+    sec0 = (picked_section or _section_of(rows[0])) if rows else ""
+    site0 = (sec0 or _site_of(rows[0])) if rows else ""
+    if len(failures) == 1:
+        summary = failures[0]["error"]
+    elif failures:
+        summary = f"全部 {len(failures)} 个候选均提交失败：" + "；".join(
+            f"{f['label']}: {f['error']}" for f in failures
+        )
+    else:
+        summary = "搜索结果里没有 tid"
+    return {
+        "ok": False,
+        "tid": tid0,
+        "title": title0,
+        "section": sec0,
+        "site": site0,
+        "note": summary,
+        "error": summary,
+        "fallback": False,
+        "tried": tried,
+        "count": total_seen,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1251,17 +1576,38 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
             ltx_store.upsert_item(key, download_state="dry_run")
             continue
 
-        ok, note = avdb_submit(cfg, search_token, tid)
+        sub = submit_with_fallback(cfg, search_token, key, lib, rows, picked_section)
         time.sleep(AVDB_GAP)
-        if ok:
+        if sub["ok"]:
             submitted += 1
-            logger.info(f"   [-] ✅ [下载] {key} 已提交 (tid={tid}) {title}")
-            ltx_store.upsert_item(key, download_state="submitted", download_note=note, submitted_at=time.time())
-            details.append({"fanhao": key, "title": cand["title"], "state": "已提交下载", "note": title})
+            if sub["fallback"]:
+                logger.info(
+                    f"   [-] ✅ [下载·回退] {key} 已提交 (tid={sub['tid']}, 板块={sub['section'] or '未知'}) "
+                    f"{sub['note']} {sub['title']}"
+                )
+            else:
+                logger.info(f"   [-] ✅ [下载] {key} 已提交 (tid={sub['tid']}) {sub['title']}")
+            ltx_store.upsert_item(
+                key,
+                source_count=sub["count"],
+                source_tid=sub["tid"],
+                source_title=sub["title"],
+                source_site=sub["site"],
+                source_section=sub["section"],
+                download_state="submitted",
+                download_note=sub["note"],
+                submitted_at=time.time(),
+            )
+            details.append({"fanhao": key, "title": cand["title"], "state": "已提交下载", "note": sub["title"]})
         else:
-            logger.warning(f"   [-] ❌ [下载] {key} 提交失败: {note}")
-            ltx_store.upsert_item(key, download_state="failed", download_note=note)
-            details.append({"fanhao": key, "title": cand["title"], "state": "提交失败", "note": note})
+            logger.warning(f"   [-] ❌ [下载] {key} 提交失败: {sub['error']}")
+            ltx_store.upsert_item(
+                key,
+                source_count=sub["count"],
+                download_state="failed",
+                download_note=sub["error"],
+            )
+            details.append({"fanhao": key, "title": cand["title"], "state": "提交失败", "note": sub["error"]})
 
     elapsed = round(time.time() - started, 1)
     progress.update("ltx", current=len(candidates), detail=f"已查完 {len(candidates)} 个番号")
@@ -1362,10 +1708,10 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
     tid = _num(_first(rows[0], *_TID_KEYS))
     title = str(_first(rows[0], "title", "name", default="") or "")
     site = picked_section or _site_of(rows[0])
-    if not tid:
-        return {"ok": False, "error": "搜索结果里没有 tid", "fanhao": key}
 
     if dry_run:
+        if not tid:
+            return {"ok": False, "error": "搜索结果里没有 tid", "fanhao": key}
         ltx_store.upsert_item(
             key,
             source_state="found",
@@ -1388,33 +1734,42 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
             "count": len(rows),
         }
 
-    ok, note = avdb_submit(cfg, token, tid)
+    sub = submit_with_fallback(cfg, token, key, lib, rows, picked_section)
+    ok = bool(sub["ok"])
     ltx_store.upsert_item(
         key,
         source_state="found",
-        source_count=len(rows),
-        source_tid=tid,
-        source_title=title,
-        source_site=site,
-        source_section=picked_section,
+        source_count=sub["count"],
+        source_tid=sub["tid"],
+        source_title=sub["title"],
+        source_site=sub["site"],
+        source_section=sub["section"],
         download_state="submitted" if ok else "failed",
-        download_note=note,
+        download_note=sub["note"] if ok else sub["error"],
         submitted_at=time.time() if ok else None,
     )
     ltx_store.save_state()
     if ok:
-        logger.info(f"🧩 [LTX] ✅ 手动提交下载 {key} (tid={tid}) {title}")
+        if sub["fallback"]:
+            logger.info(
+                f"🧩 [LTX] ✅ 手动提交下载（回退）{key} (tid={sub['tid']}, 板块={sub['section'] or '未知'}) "
+                f"{sub['note']} {sub['title']}"
+            )
+        else:
+            logger.info(f"🧩 [LTX] ✅ 手动提交下载 {key} (tid={sub['tid']}) {sub['title']}")
     else:
-        logger.warning(f"🧩 [LTX] ❌ 手动提交下载 {key} 失败: {note}")
+        logger.warning(f"🧩 [LTX] ❌ 手动提交下载 {key} 失败: {sub['error']}")
     return {
         "ok": ok,
         "fanhao": key,
-        "tid": tid,
-        "title": title,
-        "section": picked_section,
-        "count": len(rows),
-        "note": note,
-        "error": "" if ok else note,
+        "tid": sub["tid"],
+        "title": sub["title"],
+        "section": sub["section"],
+        "count": sub["count"],
+        "note": sub["note"],
+        "error": sub["error"],
+        "fallback": sub["fallback"],
+        "tried": sub["tried"],
     }
 
 

@@ -4,7 +4,7 @@
 
 ## 1. 现状速览
 
-- 当前版本：`9.33.1`（定义于 `backend/app/__init__.py` 的 `BASE_VERSION`）
+- 当前版本：`9.34.0`（定义于 `backend/app/__init__.py` 的 `BASE_VERSION`）
 - 技术栈：Python 3.12 + Flask 3 + gunicorn（单 worker 多线程）；前端原生 HTML/CSS/JS，零 CDN、无构建步骤
 - 镜像：`ghcr.io/peace2323/9kgwash:latest` / `sha-<commit7>` / `<version>`
 - CI：`.github/workflows/build.yml`（先跑全部 37 套回归测试，全绿才构建推送多架构镜像）
