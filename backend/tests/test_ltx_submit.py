@@ -667,6 +667,276 @@ finally:
     frame_probe.cleanup_temp_file = _orig_cleanup
     frame_inspector.inspect_item_frames = _orig_inspect
 
+# ---------------------------------------------------------------------------
+# 单步游标 JavDBCrawlSession 与严格「抓 1 条 → 闭环处理完 → 再抓下 1 条」回归测试
+# ---------------------------------------------------------------------------
+print("\n=== D2. 单步巡检游标与严格单条闭环调度 ===")
+_s_list_3 = """
+<div class="grid-item column"><a href="/v/SerialM1" class="box"><div class="video-title"><strong>SER-001</strong> 第一部</div></a></div>
+<div class="grid-item column"><a href="/v/SerialM2" class="box"><div class="video-title"><strong>SER-002</strong> 第二部</div></a></div>
+<div class="grid-item column"><a href="/v/SerialM3" class="box"><div class="video-title"><strong>SER-003</strong> 第三部</div></a></div>
+"""
+_s_details = {
+    "SerialM1": (
+        '<html><body><div class="panel-block"><strong>番號:</strong><span class="value">SER-001</span></div>'
+        '<div id="magnets-content">'
+        f'<a data-clipboard-text="ed2k://|file|SER-001-LTX.mp4|1000|{"A" * 31}1|/">dl1</a>'
+        '</div></body></html>'
+    ),
+    "SerialM2": (
+        '<html><body><div class="panel-block"><strong>番號:</strong><span class="value">SER-002</span></div>'
+        '<div id="magnets-content">'
+        f'<a data-clipboard-text="ed2k://|file|SER-002-LTX.mp4|1000|{"A" * 31}2|/">dl2</a>'
+        '</div></body></html>'
+    ),
+    "SerialM3": (
+        '<html><body><div class="panel-block"><strong>番號:</strong><span class="value">SER-003</span></div>'
+        '<div id="magnets-content">'
+        f'<a data-clipboard-text="ed2k://|file|SER-003-LTX.mp4|1000|{"A" * 31}3|/">dl3</a>'
+        '</div></body></html>'
+    ),
+}
+
+
+class _MockSerialSess:
+    def __init__(self, details_map, list_html):
+        self.visited = []
+        self.details_map = details_map
+        self.list_html = list_html
+
+    def get(self, url, timeout=25.0):
+        self.visited.append(url)
+        body = self.list_html
+        for jid, html_d in self.details_map.items():
+            if f"/v/{jid}" in url:
+                body = html_d
+                break
+
+        class _R:
+            status_code = 200
+            text = body
+
+        return _R()
+
+
+# 1) JavDBCrawlSession.fetch_one() 每次仅抓 1 条，绝不提前请求下一部详情页
+ltx_submit_store.clear_state()
+_cur_sess = _MockSerialSess(_s_details, _s_list_3)
+_cursor = javdb_crawler.JavDBCrawlSession(
+    {"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_PAGES": 1},
+    session=_cur_sess,
+)
+_r1 = _cursor.fetch_one()
+check(
+    "JavDBCrawlSession 第 1 次 fetch_one 只获取 SER-001 且未请求 M2/M3",
+    _r1.get("step_added") == 1
+    and _r1.get("fanhao") == "SER-001"
+    and any("/v/SerialM1" in u for u in _cur_sess.visited)
+    and not any("/v/SerialM2" in u or "/v/SerialM3" in u for u in _cur_sess.visited)
+    and not _cursor.done,
+    (_r1, _cur_sess.visited),
+)
+_r2 = _cursor.fetch_one()
+check(
+    "JavDBCrawlSession 第 2 次 fetch_one 只获取 SER-002 且未请求 M3",
+    _r2.get("step_added") == 1
+    and _r2.get("fanhao") == "SER-002"
+    and any("/v/SerialM2" in u for u in _cur_sess.visited)
+    and not any("/v/SerialM3" in u for u in _cur_sess.visited),
+    (_r2, _cur_sess.visited),
+)
+
+# 2) 单详情页含 2 条 LTX ED2K：submitted 跳过第 2 条；skipped_98t 不重抓页面直接出第 2 条
+ltx_submit_store.clear_state()
+_multi_list = '<div class="grid-item column"><a href="/v/MultiEd1" class="box"><div class="video-title"><strong>MUL-001</strong> 多链1</div></a></div>'
+_h_m1a = "B" * 31 + "1"
+_h_m1b = "B" * 31 + "2"
+_multi_detail = {
+    "MultiEd1": (
+        '<html><body><div class="panel-block"><strong>番號:</strong><span class="value">MUL-001</span></div>'
+        '<div id="magnets-content">'
+        f'<a data-clipboard-text="ed2k://|file|MUL-001-LTX-A.mp4|1000|{_h_m1a}|/">a</a>'
+        f'<a data-clipboard-text="ed2k://|file|MUL-001-LTX-B.mp4|2000|{_h_m1b}|/">b</a>'
+        '</div></body></html>'
+    ),
+}
+_ms_sub = _MockSerialSess(_multi_detail, _multi_list)
+_mc_sub = javdb_crawler.JavDBCrawlSession(
+    {"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_PAGES": 1},
+    session=_ms_sub,
+)
+_mr1 = _mc_sub.fetch_one()
+check(
+    "同详情页多 ED2K 先仅入队第 1 条",
+    _mr1.get("step_added") == 1 and _mr1.get("item_id") == _h_m1a and ltx_submit_store.get_item(_h_m1b) is None,
+    _mr1,
+)
+ltx_submit_store.update_item(_h_m1a, status="submitted")
+_mr2 = _mc_sub.fetch_one()
+check(
+    "同详情页第 1 条 submitted 后自动跳过第 2 条并标记 seen",
+    _mr2.get("step_added") == 0 and _mr2.get("done") is True and ltx_submit_store.get_item(_h_m1b) is None and ltx_submit_store.is_javdb_seen("MultiEd1"),
+    _mr2,
+)
+
+ltx_submit_store.clear_state()
+_ms_98t = _MockSerialSess(_multi_detail, _multi_list)
+_mc_98t = javdb_crawler.JavDBCrawlSession(
+    {"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_PAGES": 1},
+    session=_ms_98t,
+)
+_mc_98t.fetch_one()
+ltx_submit_store.update_item(_h_m1a, status="skipped_98t")
+_detail_visits_before = sum(1 for u in _ms_98t.visited if "/v/MultiEd1" in u)
+_mr98 = _mc_98t.fetch_one()
+_detail_visits_after = sum(1 for u in _ms_98t.visited if "/v/MultiEd1" in u)
+check(
+    "同详情页第 1 条 skipped_98t 后不重抓详情页直接吐出第 2 条",
+    _mr98.get("step_added") == 1
+    and _mr98.get("item_id") == _h_m1b
+    and _detail_visits_before == 1
+    and _detail_visits_after == 1,
+    (_mr98, _detail_visits_before, _detail_visits_after),
+)
+
+# 3) 全自动模式严格闭环 + 识图不确定降级 ready_review 不阻塞继续抓取下一条
+ltx_submit_store.clear_state()
+ltx_submit_pipeline.stop_crawl("测试清理")
+ltx_submit_store.save_submit_config({
+    "SUBMIT_MODE": "auto",
+    "DRY_RUN": True,
+    "TG_API_ID": "123",
+    "TG_API_HASH": "hash",
+    "TG_BOT_USERNAME": "bot",
+    "CD2_BASE": "http://127.0.0.1:19798",
+    "CD2_OFFLINE_DIR": "/115open/tmp",
+    "CD2_TOKEN": "tok",
+    "JAVDB_BASE": "https://javdb.com",
+    "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"],
+    "JAVDB_MAX_PAGES": 1,
+    "SUBMIT_GAP_SEC": 0,
+    "DAILY_LIMIT": 10,
+})
+_auto_events = []
+_orig_sub_fn2 = tg_submitter.submit_item_with_bot
+_orig_chk_fn2 = tg_submitter.check_item_with_bot
+_orig_tg_ready2 = ltx_submit_pipeline._tg_ready
+_orig_cd2_ready2 = ltx_submit_pipeline._cd2_ready
+_orig_cd2_cli2 = cd2_client.client_from_config
+_orig_find2 = frame_probe.find_offline_file
+_orig_probe2 = frame_probe.probe_video
+_orig_extract2 = frame_probe.extract_frames
+_orig_cleanup2 = frame_probe.cleanup_temp_file
+_orig_inspect2 = frame_inspector.inspect_item_frames
+try:
+    ltx_submit_pipeline._tg_ready = lambda _cfg: True
+    ltx_submit_pipeline._cd2_ready = lambda _cfg: True
+    tg_submitter.check_item_with_bot = lambda it, _cfg: (_auto_events.append(("check", it["fanhao"])), {"ok": True, "can_submit": True, "bot_reply": "ok"})[1]
+    tg_submitter.submit_item_with_bot = lambda it, _cfg: (_auto_events.append(("submit", it["fanhao"])), {"ok": True, "status": "submitted", "dry_run": True})[1]
+
+    class _DummyCD2b:
+        def add_offline_files(self, *a, **kw):
+            return {"success": True}
+
+    cd2_client.client_from_config = lambda _cfg: _DummyCD2b()
+    frame_probe.find_offline_file = lambda **kw: (os.path.join(MOUNT_DIR, "115open", "tmp", "v.mp4"), "")
+    frame_probe.probe_video = lambda _p: ({"width": 1920, "height": 1080, "fps": 30.0, "duration": 60.0, "is_4k": False, "is_60fps": False, "has_cn_sub_stream": False}, "")
+    frame_probe.extract_frames = lambda _p, _d, duration=0.0: (["frame_1.jpg"], ["corner_tl.jpg"], "")
+    frame_probe.cleanup_temp_file = lambda *a, **kw: (True, "local")
+    frame_inspector.inspect_item_frames = lambda *a, **kw: {"ok": True, "engine": "vlm", "has_98t_watermark": False, "has_other_watermark": False, "has_chinese_subtitle": False, "confidence": "high", "summary": "无水印"}
+
+    _pipe_sess = _MockSerialSess(_s_details, _s_list_3)
+    ok_trig, err_trig = ltx_submit_pipeline.trigger_crawl_async(session=_pipe_sess)
+    check("trigger_crawl_async 挂起单步巡检游标成功", ok_trig and ltx_submit_pipeline.worker_status().get("crawl_active") is True, err_trig)
+
+    # tick1: 抓 M1；tick2: 查重 M1；tick3: 抽帧入队 M1；tick4: 投稿 M1（期间未碰 M2）
+    t1 = ltx_submit_pipeline._worker_tick()
+    check("闭环 tick1 抓 SER-001", t1 is True and ltx_submit_store.get_item("A" * 31 + "1") is not None and not any("/v/SerialM2" in u for u in _pipe_sess.visited), _pipe_sess.visited)
+    ltx_submit_pipeline._worker_tick()
+    ltx_submit_pipeline._worker_tick()
+    ltx_submit_pipeline._worker_tick()
+    check(
+        "闭环 tick2~4 完整处理完 SER-001 前未请求 M2",
+        _auto_events == [("check", "SER-001"), ("submit", "SER-001")]
+        and not any("/v/SerialM2" in u for u in _pipe_sess.visited),
+        (_auto_events, _pipe_sess.visited),
+    )
+
+    # tick5: 抓 M2；M2 识图不确定降级为 ready_review；全自动模式不阻塞，tick9 直接抓 M3
+    frame_inspector.inspect_item_frames = lambda *a, **kw: {"ok": False, "engine": "none", "confidence": "low", "reason": "不确定", "summary": "待审"}
+    ltx_submit_pipeline._worker_tick()
+    ltx_submit_pipeline._worker_tick()
+    ltx_submit_pipeline._worker_tick()
+    m2 = ltx_submit_store.get_item("A" * 31 + "2")
+    check("全自动 SER-002 识图不确定降级为 ready_review", bool(m2 and m2["status"] == "ready_review"), m2)
+    t_next = ltx_submit_pipeline._worker_tick()
+    check(
+        "全自动 ready_review 不阻塞并继续抓取 SER-003",
+        t_next is True and ltx_submit_store.get_item("A" * 31 + "3") is not None,
+        (_pipe_sess.visited, ltx_submit_store.get_item("A" * 31 + "3")),
+    )
+    ltx_submit_pipeline.stop_crawl("测试结束")
+
+    # 4) 手动模式 ready_review 阻塞下一条，人工 skip_98t 后立刻恢复抓下一条
+    ltx_submit_store.clear_state()
+    ltx_submit_store.save_submit_config({
+        **ltx_submit_store.current_submit_config(),
+        "SUBMIT_MODE": "manual",
+    })
+    _man_sess = _MockSerialSess(_s_details, _s_list_3)
+    ltx_submit_pipeline.trigger_crawl_async(session=_man_sess)
+    ltx_submit_pipeline._worker_tick()  # fetch M1
+    ltx_submit_pipeline._worker_tick()  # check M1
+    ltx_submit_pipeline._worker_tick()  # preview M1 -> ready_review
+    m1_man = ltx_submit_store.get_item("A" * 31 + "1")
+    t_blocked = ltx_submit_pipeline._worker_tick()
+    wk_man = ltx_submit_pipeline.worker_status()
+    check(
+        "手动模式 ready_review 暂停抓取下一条",
+        bool(m1_man and m1_man["status"] == "ready_review")
+        and t_blocked is False
+        and not any("/v/SerialM2" in u for u in _man_sess.visited)
+        and "等待人工审核" in str(wk_man.get("action") or ""),
+        (m1_man, t_blocked, _man_sess.visited, wk_man),
+    )
+    ltx_submit_store.update_item("A" * 31 + "1", status="skipped_98t")
+    t_resumed = ltx_submit_pipeline._worker_tick()
+    check(
+        "手动模式处理完 ready_review 后下一 tick 立刻抓 SER-002",
+        t_resumed is True and ltx_submit_store.get_item("A" * 31 + "2") is not None,
+        _man_sess.visited,
+    )
+    ltx_submit_pipeline.stop_crawl("测试结束")
+
+    # 5) 达到每日上限后自动停止巡检游标不再抓取下一条
+    ltx_submit_store.clear_state()
+    ltx_submit_store.save_submit_config({
+        **ltx_submit_store.current_submit_config(),
+        "SUBMIT_MODE": "auto",
+        "DAILY_LIMIT": 1,
+    })
+    ltx_submit_store.inc_daily_submitted()
+    _lim_sess = _MockSerialSess(_s_details, _s_list_3)
+    ltx_submit_pipeline.trigger_crawl_async(session=_lim_sess)
+    t_lim = ltx_submit_pipeline._worker_tick()
+    check(
+        "全自动达每日上限后自动停止巡检游标且不请求详情页",
+        t_lim is False and ltx_submit_pipeline.worker_status().get("crawl_active") is False and not any("/v/" in u for u in _lim_sess.visited),
+        (t_lim, ltx_submit_pipeline.worker_status(), _lim_sess.visited),
+    )
+finally:
+    ltx_submit_pipeline.stop_crawl("finally 清理")
+    tg_submitter.submit_item_with_bot = _orig_sub_fn2
+    tg_submitter.check_item_with_bot = _orig_chk_fn2
+    ltx_submit_pipeline._tg_ready = _orig_tg_ready2
+    ltx_submit_pipeline._cd2_ready = _orig_cd2_ready2
+    cd2_client.client_from_config = _orig_cd2_cli2
+    frame_probe.find_offline_file = _orig_find2
+    frame_probe.probe_video = _orig_probe2
+    frame_probe.extract_frames = _orig_extract2
+    frame_probe.cleanup_temp_file = _orig_cleanup2
+    frame_inspector.inspect_item_frames = _orig_inspect2
+
 # 风控熔断
 ltx_submit_store.clear_state()
 tr_ban = _MockTransport([{"text": "账号违规，暂停使用 24 小时。", "buttons": []}])
@@ -1056,6 +1326,23 @@ r_pause = client.post("/api/ltx/submit/pause", json={"reason": "测试暂停"})
 r_resume = client.post("/api/ltx/submit/resume")
 check("pause / resume 接口正常", r_pause.status_code == 200 and r_resume.status_code == 200)
 
+# POST /api/ltx/submit/crawl -> crawl_active=True -> POST /api/ltx/submit/crawl/stop -> crawl_active=False
+ltx_submit_pipeline.stop_crawl("前置清理")
+r_cr_start_api = client.post("/api/ltx/submit/crawl", json={})
+j_cr_start = r_cr_start_api.get_json() or {}
+r_cr_stop_api = client.post("/api/ltx/submit/crawl/stop", json={})
+j_cr_stop = r_cr_stop_api.get_json() or {}
+r_cr_stop_again = client.post("/api/ltx/submit/crawl/stop", json={})
+check(
+    "API 启动与停止巡检切换 crawl_active 状态",
+    r_cr_start_api.status_code == 200
+    and (j_cr_start.get("worker") or {}).get("crawl_active") is True
+    and r_cr_stop_api.status_code == 200
+    and (j_cr_stop.get("worker") or {}).get("crawl_active") is False
+    and r_cr_stop_again.status_code == 409,
+    (r_cr_start_api.status_code, j_cr_start, r_cr_stop_api.status_code, j_cr_stop, r_cr_stop_again.status_code),
+)
+
 r_del = client.delete(f"/api/ltx/submit/items/{iid}")
 check("DELETE 条目并清理帧目录", r_del.status_code == 200 and not os.path.exists(fdir))
 
@@ -1066,7 +1353,7 @@ js_main = open(os.path.join(BASE, "app", "static", "js", "app.js"), "r", encodin
 js_sub = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), "r", encoding="utf-8").read()
 css = open(os.path.join(BASE, "app", "static", "css", "app.css"), "r", encoding="utf-8").read()
 
-check("版本号已升至 9.37.1", BASE_VERSION == "9.37.1", BASE_VERSION)
+check("版本号已升至 9.37.2", BASE_VERSION == "9.37.2", BASE_VERSION)
 check("HTML 保持恰有 3 个 class=\"progress\"", html.count('class="progress"') == 3, html.count('class="progress"'))
 check("HTML 含频道投稿子页签与面板", 'data-ltx-tab="submit"' in html and 'data-ltx-pane="submit"' in html)
 check("HTML 频道投稿队列含 card-fill、清空按钮与弹窗选项", "ltx-submit-queue-card" in html and 'id="ltxs-clear-btn"' in html and 'id="ltxs-clear-modal"' in html and 'id="ltxs-clear-fanhao"' in html and 'id="ltxs-fanhao-badge"' in html)
@@ -1075,7 +1362,7 @@ check("HTML 投稿配置含模式选择与 VLM 配置", 'id="ltxs-submit-mode"' 
 check("HTML 引入 ltx_submit.js", "js/ltx_submit.js" in html)
 check("app.js switchLtxTab 支持 submit", 'name === "submit"' in js_main and "window.LtxSubmit" in js_main)
 check("CSS 含频道投稿撑满布局、搜索框修复与高密度列表样式", ".ltx-submit-grid" in css and ".ltx-submit-card" in css and ".ltx-submit-list" in css and ".ltx-submit-row" in css and ".ltx-search-wrap .ltx-search" in css and '.ltx-pane[data-ltx-pane="submit"]' in css)
-check("ltx_submit.js 含列表渲染、删除按钮与清空番号记录逻辑", "renderListRow" in js_sub and "clear_fanhao" in js_sub and "/api/ltx/submit/items/clear" in js_sub)
+check("ltx_submit.js 含列表渲染、删除按钮、停止巡检与清空番号记录逻辑", "renderListRow" in js_sub and "clear_fanhao" in js_sub and "/api/ltx/submit/items/clear" in js_sub and "/api/ltx/submit/crawl/stop" in js_sub and "停止巡检" in js_sub)
 
 node_bin = shutil.which("node") or r"C:\Users\zhang\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
 if node_bin and (os.path.exists(node_bin) or shutil.which(node_bin)):

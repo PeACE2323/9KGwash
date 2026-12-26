@@ -6,8 +6,10 @@
    → 双引擎识图（VLM 优先 + RapidOCR 回退）→
    - 全自动模式（``SUBMIT_MODE=auto``）：检出 98Tang.com 水印直接跳过 ``skipped_98t``；确认无水印自动入队 ``queued_submit``；
      识图失败或不确定安全降级为 ``ready_review``；
-   - 手动模式（``SUBMIT_MODE=manual``）：进入 ``ready_review`` 等待人工审图拍板；
-3. ``collected``：仅在不存在 ``queued_submit`` 与 ``need_preview`` 时，取 1 条调用 TG Bot 查重（含图一自动补发番号查图二）。
+   - 手动模式（``SUBMIT_MODE=manual``）：进入 ``ready_review`` 并暂停抓取下一条，等待人工审图拍板；
+3. ``collected``：仅在不存在 ``queued_submit`` 与 ``need_preview`` 时，取 1 条调用 TG Bot 查重（含图一自动补发番号查图二）；
+4. 手动模式 ``ready_review`` 门禁：存在待人工审核条目时暂停抓取下一条（全自动模式不阻塞，保留在待审列表并继续抓下一条）；
+5. JavDB 单步巡检（``_crawl_session.fetch_one``）：仅当前述步骤清空且未暂停、未达今日上限时，获取 1 条新 ED2K 并立刻暂停抓取，待本条闭环处理完再获取下一条。
 
 注意：``ENABLED`` 仅控制后台定时巡检与自动触发；用户在页面手动点审图提交（``queued_submit``）
 与手动巡检（``trigger_crawl_async``）不受 ``ENABLED`` 限制，只受 ``paused`` 安全熔断限制。
@@ -30,6 +32,9 @@ _worker_thread: threading.Thread | None = None
 _wake_event = threading.Event()
 _stop_event = threading.Event()
 
+_crawl_lock = threading.Lock()
+_crawl_session: javdb_crawler.JavDBCrawlSession | None = None
+
 _status_lock = threading.Lock()
 _runtime: dict = {
     "action": "空闲",
@@ -41,6 +46,11 @@ _runtime: dict = {
     "last_crawl_result": None,
     "limit_logged_date": "",
 }
+
+
+def _has_active_crawl() -> bool:
+    with _crawl_lock:
+        return bool(_crawl_session is not None and not _crawl_session.done)
 
 
 def _set_runtime(**kwargs) -> None:
@@ -56,6 +66,7 @@ def worker_status() -> dict:
     limit_hit, submitted_cnt, daily_limit = ltx_submit_store.is_daily_limit_reached(cfg)
     is_auto = str(cfg.get("SUBMIT_MODE") or "manual").strip().lower() == "auto"
     snap["thread_running"] = bool(_worker_thread and _worker_thread.is_alive())
+    snap["crawl_active"] = _has_active_crawl()
     snap["paused"] = paused
     snap["circuit_reason"] = reason
     snap["daily_submitted"] = submitted_cnt
@@ -353,6 +364,7 @@ def _process_preview(item: dict, cfg: dict) -> bool:
 
 
 def _worker_tick() -> bool:
+    global _crawl_session
     paused, reason = ltx_submit_store.is_paused()
     if paused:
         _set_runtime(action=f"已熔断暂停：{reason or '手动暂停'}", current_id="", current_fanhao="")
@@ -362,6 +374,8 @@ def _worker_tick() -> bool:
     is_auto = str(cfg.get("SUBMIT_MODE") or "manual").strip().lower() == "auto"
     limit_hit, submitted_cnt, daily_limit = ltx_submit_store.is_daily_limit_reached(cfg)
     if is_auto and limit_hit:
+        if _has_active_crawl():
+            stop_crawl("已达今日投稿上限，自动结束本轮巡检")
         today = time.strftime("%Y-%m-%d")
         with _status_lock:
             logged_date = str(_runtime.get("limit_logged_date") or "")
@@ -379,7 +393,7 @@ def _worker_tick() -> bool:
     if not limit_hit:
         _set_runtime(limit_logged_date="")
 
-    # 1) 严格下游优先：先消化 queued_submit（未完成前绝不越级查重下一条）
+    # 1) 严格下游优先：先消化 queued_submit（未完成前绝不越级查重或抓取下一条）
     nxt_submit = ltx_submit_store.pop_next_by_status("queued_submit")
     if nxt_submit:
         if cfg.get("DRY_RUN", True) or _tg_ready(cfg):
@@ -387,7 +401,7 @@ def _worker_tick() -> bool:
         _set_runtime(action="等待 Telegram 登录后投稿", current_id="", current_fanhao="")
         return False
 
-    # 2) 再消化 need_preview（完成转存、抽帧、识图后再查重下一条）
+    # 2) 再消化 need_preview（完成转存、抽帧、识图后再查重或抓取下一条）
     nxt_prev = ltx_submit_store.pop_next_by_status("need_preview")
     if nxt_prev:
         if _cd2_ready(cfg):
@@ -402,6 +416,47 @@ def _worker_tick() -> bool:
             _set_runtime(action="等待 Telegram 登录后查重", current_id="", current_fanhao="")
             return False
         return _process_check(nxt_check, cfg)
+
+    # 4) 手动模式下存在待人工审核条目时暂停抓取下一条（全自动模式不阻塞，保留在待审列表继续抓下一条）
+    if not is_auto:
+        nxt_review = ltx_submit_store.pop_next_by_status("ready_review")
+        if nxt_review:
+            fh = nxt_review.get("fanhao") or nxt_review["id"][:8]
+            tip = f"等待人工审核 {fh}（审完后获取下一条）" if _has_active_crawl() else f"等待人工审核 {fh}"
+            _set_runtime(action=tip, current_id=nxt_review["id"], current_fanhao=fh)
+            return False
+
+    # 5) 仅当前面步骤全部清空且存在活跃巡检游标时，才向 JavDB 获取下 1 条 ED2K 链接
+    with _crawl_lock:
+        sess = _crawl_session if (_crawl_session is not None and not _crawl_session.done) else None
+    if sess is not None:
+        if limit_hit:
+            _set_runtime(
+                action=f"已达今日上限（{submitted_cnt}/{daily_limit}），暂停获取新链接",
+                current_id="",
+                current_fanhao="",
+            )
+            return False
+        _set_runtime(crawling=True, action="正在从 JavDB 获取下一条链接…", current_id="", current_fanhao="")
+        res: dict | None = None
+        try:
+            res = sess.fetch_one(cfg)
+            return bool(res.get("step_added"))
+        except Exception as e:  # noqa: BLE001
+            res = {"ok": False, "error": str(e), "added": sess.added, "step_added": 0, "done": True}
+            sess.cancel()
+            logger.error(f"📮 [投稿] JavDB 巡检异常: {e}")
+            return False
+        finally:
+            with _crawl_lock:
+                if _crawl_session is sess and sess.done:
+                    _crawl_session = None
+            _set_runtime(
+                crawling=False,
+                last_crawl_at=time.time(),
+                last_crawl_result=res,
+                action="空闲" if not (res and res.get("step_added")) else f"已获取 {res.get('fanhao') or '新链接'}",
+            )
 
     _set_runtime(action="空闲", current_id="", current_fanhao="")
     return False
@@ -438,25 +493,45 @@ def stop_worker() -> None:
     _wake_event.set()
 
 
-def trigger_crawl_async(force: bool = False, max_pages: int | None = None) -> tuple[bool, str]:
-    with _status_lock:
-        if _runtime.get("crawling"):
-            return False, "已有巡检任务正在运行"
-        _runtime["crawling"] = True
-        _runtime["action"] = "正在巡检 JavDB"
+def trigger_crawl_async(
+    force: bool = False,
+    max_pages: int | None = None,
+    *,
+    session=None,
+) -> tuple[bool, str]:
+    """挂起单步 JavDB 巡检游标并唤醒单 Worker 严格串行推进（抓 1 条 → 处理完 → 再抓下 1 条）。"""
+    global _crawl_session
+    paused, _reason = ltx_submit_store.is_paused()
+    if paused:
+        return False, "队列已暂停，请先点击恢复"
+    cfg = ltx_submit_store.current_submit_config()
+    with _crawl_lock:
+        if _crawl_session is not None and not _crawl_session.done:
+            return False, "已有巡检任务正在运行（单条串行处理中）"
+        _crawl_session = javdb_crawler.JavDBCrawlSession(
+            cfg,
+            force=force,
+            max_pages=max_pages,
+            session=session,
+        )
+    wake_worker()
+    return True, ""
 
-    def _run():
-        try:
-            cfg = ltx_submit_store.current_submit_config()
-            res = javdb_crawler.crawl_entries(cfg, force=force, max_pages=max_pages)
-            _set_runtime(last_crawl_at=time.time(), last_crawl_result=res)
-            if res.get("added"):
-                wake_worker()
-        except Exception as e:  # noqa: BLE001
-            _set_runtime(last_crawl_at=time.time(), last_crawl_result={"ok": False, "error": str(e), "added": 0})
-            logger.error(f"📮 [投稿] JavDB 巡检异常: {e}")
-        finally:
-            _set_runtime(crawling=False, action="空闲")
 
-    threading.Thread(target=_run, name="ltx-submit-crawl", daemon=True).start()
+def stop_crawl(reason: str = "用户手动停止巡检") -> tuple[bool, str]:
+    """停止当前活跃的 JavDB 单步巡检轮次（不影响队列中已有条目）。"""
+    global _crawl_session
+    with _crawl_lock:
+        sess = _crawl_session
+        if sess is None or sess.done:
+            _crawl_session = None
+            return False, "当前没有正在进行的巡检任务"
+        sess.cancel()
+        _crawl_session = None
+    summary = sess.summary()
+    summary["stopped"] = True
+    summary["stop_reason"] = str(reason or "").strip()
+    _set_runtime(last_crawl_at=time.time(), last_crawl_result=summary, crawling=False)
+    logger.info(f"📮 [投稿] {reason}（本轮已新增 ED2K {summary.get('added') or 0} 条）。")
+    wake_worker()
     return True, ""

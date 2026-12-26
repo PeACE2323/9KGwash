@@ -257,6 +257,14 @@ def crawl():
     return jsonify({"ok": True, "worker": ltx_submit_pipeline.worker_status()})
 
 
+@bp.route("/crawl/stop", methods=["POST"])
+def crawl_stop():
+    ok, err = ltx_submit_pipeline.stop_crawl("用户手动停止巡检")
+    if not ok:
+        return jsonify({"ok": False, "error": err}), 409
+    return jsonify({"ok": True, "worker": ltx_submit_pipeline.worker_status()})
+
+
 @bp.route("/import_url", methods=["POST"])
 def import_url():
     data = request.get_json(silent=True) or {}
@@ -371,6 +379,7 @@ def decide(item_id: str):
             error="人工标记含 98T 水印，已跳过防违规",
         )
         ltx_submit_store.remove_frames_dir(item_id)
+        ltx_submit_pipeline.wake_worker()
     elif action == "ignore":
         updated = ltx_submit_store.update_item(
             item_id,
@@ -380,6 +389,7 @@ def decide(item_id: str):
             error="人工忽略",
         )
         ltx_submit_store.remove_frames_dir(item_id)
+        ltx_submit_pipeline.wake_worker()
     else:
         return jsonify({"ok": False, "error": f"不支持的操作: {action}"}), 400
 
@@ -432,6 +442,7 @@ def clear_items():
     scope = status_q or "all"
     extra = f"，同时清空番号记录 {res['cleared_fanhao']} 条" if clear_fanhao else "（保留番号状态记录）"
     logger.info(f"📮 [投稿] 清空记录（范围={scope}，搜索={search_q or '-'}）：删除 {res['deleted']} 条{extra}。")
+    ltx_submit_pipeline.wake_worker()
     return jsonify({"ok": True, **res})
 
 
@@ -441,6 +452,7 @@ def remove(item_id: str):
     ok = ltx_submit_store.delete_item(item_id, clear_fanhao=clear_fanhao)
     if not ok:
         return jsonify({"ok": False, "error": "条目不存在"}), 404
+    ltx_submit_pipeline.wake_worker()
     return jsonify(
         {
             "ok": True,

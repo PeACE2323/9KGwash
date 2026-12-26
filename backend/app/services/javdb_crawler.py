@@ -527,116 +527,363 @@ def crawl_single_url(
     }
 
 
-def crawl_entries(cfg: dict | None = None, *, force: bool = False, max_pages: int | None = None, session=None) -> dict:
-    """按配置的 JavDB 入口页增量巡检采集 LTX ED2K 资源。"""
-    cfg = cfg or ltx_submit_store.current_submit_config()
-    entries = cfg.get("JAVDB_ENTRY_URLS") or []
-    pages = int(max_pages or cfg.get("JAVDB_MAX_PAGES") or 3)
-    pages = max(1, min(20, pages))
-    javdb_base = cfg.get("JAVDB_BASE") or "https://javdb.com"
-    excludes = cfg.get("EXCLUDE_KEYWORDS") or []
+class JavDBCrawlSession:
+    """有状态单步 JavDB 巡检游标：每次 ``fetch_one()`` 最多获取并入队 1 条 ED2K。"""
 
-    sess = session or _build_session(cfg)
-    added = 0
-    scanned_pages = 0
-    visited_details = 0
-    skipped_seen = 0
-    skipped_fanhao = 0
-    errors: list[str] = []
+    def __init__(
+        self,
+        cfg: dict | None = None,
+        *,
+        force: bool = False,
+        max_pages: int | None = None,
+        session=None,
+    ) -> None:
+        base_cfg = dict(cfg or ltx_submit_store.current_submit_config())
+        self.cfg = base_cfg
+        self.force = bool(force)
+        pages = int(max_pages or base_cfg.get("JAVDB_MAX_PAGES") or 3)
+        self.pages = max(1, min(20, pages))
+        self.entries = list(base_cfg.get("JAVDB_ENTRY_URLS") or [])
+        self.javdb_base = base_cfg.get("JAVDB_BASE") or "https://javdb.com"
+        self.excludes = list(base_cfg.get("EXCLUDE_KEYWORDS") or [])
+        self._external_session = session is not None
+        self.session = session or _build_session(base_cfg)
 
-    logger.info(f"📮 [投稿] 开始 JavDB 巡检：入口 {len(entries)} 个，最多翻页 {pages} 页。")
+        self._entry_idx = 0
+        self._page_offset = 0
+        self._prev_page_jids: tuple[str, ...] | None = None
+        self._current_rows: list[dict] = []
+        self._row_idx = 0
+        self._visited_on_page = 0
+        self._page_loaded = False
+        self._started_logged = False
+        self._finished_logged = False
 
-    for entry_url in entries:
-        base_entry = _rewrite_base(entry_url, javdb_base)
-        start_page = _extract_start_page(base_entry)
-        prev_page_jids: tuple[str, ...] | None = None
-        for offset in range(pages):
-            p = start_page + offset
-            page_url = _with_page_param(base_entry, p)
-            html_text, err = _fetch_html(sess, page_url)
-            if err:
-                msg = f"列表页 {page_url} 失败: {err}"
-                errors.append(msg)
-                logger.warning(f"📮 [投稿] {msg}")
+        # 同详情页剩余 ED2K 缓冲：{javdb_id, javdb_url, fanhao, title, cover_url, ed2ks, last_item_id}
+        self._pending_detail: dict | None = None
+
+        self.added = 0
+        self.scanned_pages = 0
+        self.visited_details = 0
+        self.skipped_seen = 0
+        self.skipped_fanhao = 0
+        self.errors: list[str] = []
+        self.aborted_error = ""
+        self.done = False
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        self._cancelled = True
+        self.done = True
+
+    def summary(self) -> dict:
+        ok = (not self.aborted_error) and (len(self.errors) == 0 or self.added > 0)
+        error = self.aborted_error or (self.errors[0] if self.errors and self.added == 0 else "")
+        return {
+            "ok": ok,
+            "added": self.added,
+            "scanned_pages": self.scanned_pages,
+            "visited_details": self.visited_details,
+            "skipped_seen": self.skipped_seen,
+            "skipped_fanhao": self.skipped_fanhao,
+            "errors": self.errors[:10],
+            "error": error,
+            "done": self.done,
+        }
+
+    def _log_finish(self) -> None:
+        if self._finished_logged:
+            return
+        self._finished_logged = True
+        if self.aborted_error:
+            logger.info(
+                f"📮 [投稿] JavDB 巡检中止：扫描列表 {self.scanned_pages} 页，访问详情 {self.visited_details} 部，"
+                f"新增 ED2K {self.added} 条，跳过已看 {self.skipped_seen} 部，跳过已获取番号 {self.skipped_fanhao} 部，"
+                f"错误 {len(self.errors)} 个（原因：{self.aborted_error}）。"
+            )
+            return
+        err_suffix = f"（首个错误：{self.errors[0]}）" if self.errors else ""
+        logger.info(
+            f"📮 [投稿] JavDB 巡检结束：扫描列表 {self.scanned_pages} 页，访问详情 {self.visited_details} 部，"
+            f"新增 ED2K {self.added} 条，跳过已看 {self.skipped_seen} 部，跳过已获取番号 {self.skipped_fanhao} 部，"
+            f"错误 {len(self.errors)} 个{err_suffix}。"
+        )
+
+    def _step_result(self, *, step_added: int = 0, item_id: str = "", item_fanhao: str = "") -> dict:
+        return {
+            **self.summary(),
+            "step_added": step_added,
+            "item_id": item_id,
+            "fanhao": item_fanhao,
+        }
+
+    def _advance_to_next_entry(self) -> None:
+        self._entry_idx += 1
+        self._page_offset = 0
+        self._prev_page_jids = None
+        self._current_rows = []
+        self._row_idx = 0
+        self._visited_on_page = 0
+        self._page_loaded = False
+
+    def _consume_pending_detail(self) -> dict | None:
+        pending = self._pending_detail
+        if not pending:
+            return None
+        last_item_id = str(pending.get("last_item_id") or "")
+        if last_item_id:
+            last_item = ltx_submit_store.get_item(last_item_id)
+            if last_item and last_item.get("status") in ("submitted", "skipped_dup"):
+                if pending.get("javdb_id"):
+                    ltx_submit_store.mark_javdb_seen(pending["javdb_id"])
+                self._pending_detail = None
+                return None
+
+        ed2ks: list[dict] = pending.get("ed2ks") or []
+        while ed2ks and not self._cancelled:
+            ed = ed2ks.pop(0)
+            raw_name = ed.get("raw_filename") or ed["filename"]
+            if _is_excluded(raw_name, self.excludes) or _is_excluded(ed["filename"], self.excludes):
+                continue
+            if ltx_submit_store.get_item(ed["hash"]):
+                continue
+            if self._cancelled:
                 break
-            rows, perr = parse_search_page(html_text, base_url=javdb_base)
-            if perr:
-                msg = f"解析列表页 {page_url} 失败: {perr}"
-                errors.append(msg)
-                logger.warning(f"📮 [投稿] {msg}")
-                break
-            if not rows:
-                break
+            item, created = ltx_submit_store.upsert_item(
+                ed["hash"],
+                ed2k=ed["ed2k"],
+                filename=ed["filename"],
+                raw_filename=raw_name,
+                size=ed["size"],
+                fanhao=pending.get("fanhao") or "",
+                title=pending.get("title") or "",
+                javdb_id=pending.get("javdb_id") or "",
+                javdb_url=pending.get("javdb_url") or "",
+                cover_url=pending.get("cover_url") or "",
+                status="collected",
+            )
+            if created:
+                self.added += 1
+                pending["last_item_id"] = item["id"]
+                if not ed2ks:
+                    if pending.get("javdb_id"):
+                        ltx_submit_store.mark_javdb_seen(pending["javdb_id"])
+                    self._pending_detail = None
+                fh = item.get("fanhao") or item["id"][:8]
+                logger.info(f"📮 [投稿] 已从同详情页缓冲获取 1 条待投链接 {fh}（{ed['filename']}），暂停获取后续链接。")
+                return self._step_result(step_added=1, item_id=item["id"], item_fanhao=item.get("fanhao") or "")
 
-            page_jids = tuple(r["javdb_id"] for r in rows)
-            if prev_page_jids is not None and page_jids == prev_page_jids:
-                break
-            prev_page_jids = page_jids
-            scanned_pages += 1
+        if pending.get("javdb_id") and not self._cancelled:
+            ltx_submit_store.mark_javdb_seen(pending["javdb_id"])
+        self._pending_detail = None
+        return None
 
-            visited_on_page = 0
-            for row in rows:
+    def fetch_one(self, cfg: dict | None = None) -> dict:
+        if self.done or self._cancelled:
+            self.done = True
+            return self._step_result()
+
+        if isinstance(cfg, dict):
+            self.excludes = list(cfg.get("EXCLUDE_KEYWORDS") or [])
+
+        if not self._started_logged:
+            self._started_logged = True
+            logger.info(f"📮 [投稿] 开始 JavDB 巡检：入口 {len(self.entries)} 个，最多翻页 {self.pages} 页。")
+
+        # 1) 优先消费同一详情页尚未尝试的剩余 LTX ED2K
+        pending_res = self._consume_pending_detail()
+        if pending_res is not None:
+            return pending_res
+
+        # 2) 按入口 -> 页码 -> 列表行单步推进
+        while not self._cancelled and self._entry_idx < len(self.entries):
+            if self._page_offset >= self.pages:
+                self._advance_to_next_entry()
+                continue
+
+            entry_url = self.entries[self._entry_idx]
+            base_entry = _rewrite_base(entry_url, self.javdb_base)
+            start_page = _extract_start_page(base_entry)
+
+            if not self._page_loaded:
+                p = start_page + self._page_offset
+                page_url = _with_page_param(base_entry, p)
+                html_text, err = _fetch_html(self.session, page_url)
+                if err:
+                    msg = f"列表页 {page_url} 失败: {err}"
+                    self.errors.append(msg)
+                    logger.warning(f"📮 [投稿] {msg}")
+                    self._advance_to_next_entry()
+                    continue
+                rows, perr = parse_search_page(html_text, base_url=self.javdb_base)
+                if perr:
+                    msg = f"解析列表页 {page_url} 失败: {perr}"
+                    self.errors.append(msg)
+                    logger.warning(f"📮 [投稿] {msg}")
+                    self._advance_to_next_entry()
+                    continue
+                if not rows:
+                    self._advance_to_next_entry()
+                    continue
+                page_jids = tuple(r["javdb_id"] for r in rows)
+                if self._prev_page_jids is not None and page_jids == self._prev_page_jids:
+                    self._advance_to_next_entry()
+                    continue
+                self._prev_page_jids = page_jids
+                self.scanned_pages += 1
+                self._current_rows = rows
+                self._row_idx = 0
+                self._visited_on_page = 0
+                self._page_loaded = True
+
+            while not self._cancelled and self._row_idx < len(self._current_rows):
+                row = self._current_rows[self._row_idx]
+                self._row_idx += 1
                 jid = row["javdb_id"]
-                if not force and ltx_submit_store.is_javdb_seen(jid):
-                    skipped_seen += 1
+                if not self.force and ltx_submit_store.is_javdb_seen(jid):
+                    self.skipped_seen += 1
                     continue
                 row_fh = ltx_submit_store.norm_fanhao(row.get("fanhao") or "")
-                if not force and row_fh and ltx_submit_store.is_fanhao_acquired(row_fh):
-                    skipped_fanhao += 1
+                if not self.force and row_fh and ltx_submit_store.is_fanhao_acquired(row_fh):
+                    self.skipped_fanhao += 1
                     continue
-                visited_details += 1
-                visited_on_page += 1
-                if session is None:
+
+                self.visited_details += 1
+                self._visited_on_page += 1
+                if not self._external_session:
                     time.sleep(random.uniform(1.2, 2.8))
-                d_res = crawl_single_url(
-                    cfg,
-                    row["javdb_url"],
-                    session=sess,
-                    skip_acquired_fanhao=not force,
-                )
-                if not d_res.get("ok"):
-                    msg = f"详情页 {jid} 失败: {d_res.get('error')}"
-                    errors.append(msg)
+                if self._cancelled:
+                    break
+
+                raw_url = _rewrite_base(str(row["javdb_url"] or "").strip(), self.javdb_base)
+                html_text, err = _fetch_html(self.session, raw_url)
+                if not err:
+                    detail, derr = parse_detail_page(html_text, raw_url)
+                    if derr:
+                        err = derr
+                else:
+                    detail = {}
+
+                if err:
+                    msg = f"详情页 {jid} 失败: {err}"
+                    self.errors.append(msg)
                     logger.warning(f"📮 [投稿] {msg}")
-                    # 遇到 Cloudflare/登录墙立即终止，避免持续撞墙
-                    if "Cloudflare" in str(d_res.get("error")) or "登录" in str(d_res.get("error")):
-                        logger.info(
-                            f"📮 [投稿] JavDB 巡检中止：扫描列表 {scanned_pages} 页，访问详情 {visited_details} 部，"
-                            f"新增 ED2K {added} 条，跳过已看 {skipped_seen} 部，跳过已获取番号 {skipped_fanhao} 部，"
-                            f"错误 {len(errors)} 个（原因：{d_res.get('error')}）。"
-                        )
-                        return {
-                            "ok": False,
-                            "added": added,
-                            "scanned_pages": scanned_pages,
-                            "visited_details": visited_details,
-                            "skipped_seen": skipped_seen,
-                            "skipped_fanhao": skipped_fanhao,
-                            "errors": errors,
-                            "error": d_res.get("error"),
-                        }
+                    if "Cloudflare" in str(err) or "登录" in str(err):
+                        self.aborted_error = str(err)
+                        self.done = True
+                        self._log_finish()
+                        return self._step_result()
                     continue
-                skipped_fanhao += int(d_res.get("skipped_fanhao") or 0)
-                added += int(d_res.get("added") or 0)
-            if offset + 1 < pages and session is None:
-                if visited_on_page == 0:
+
+                detail_fh = ltx_submit_store.norm_fanhao(detail.get("fanhao") or "")
+                if not self.force and detail_fh and ltx_submit_store.is_fanhao_acquired(detail_fh):
+                    if detail.get("javdb_id"):
+                        ltx_submit_store.mark_javdb_seen(detail["javdb_id"])
+                    self.skipped_fanhao += 1
+                    continue
+
+                ed2k_items = detail.get("ed2k_items") or []
+                if not ed2k_items and detail.get("ed2k_locked"):
+                    lock_err = "JavDB ED2K 链接需登录后查看（Cookie 未填写或已失效，请在投稿配置中更新 JavDB Cookie）"
+                    msg = f"详情页 {jid} 失败: {lock_err}"
+                    self.errors.append(msg)
+                    logger.warning(f"📮 [投稿] {msg}")
+                    self.aborted_error = lock_err
+                    self.done = True
+                    self._log_finish()
+                    return self._step_result()
+
+                valid_ed2ks: list[dict] = []
+                for ed in ed2k_items:
+                    raw_name = ed.get("raw_filename") or ed["filename"]
+                    if _is_excluded(raw_name, self.excludes) or _is_excluded(ed["filename"], self.excludes):
+                        continue
+                    if ltx_submit_store.get_item(ed["hash"]):
+                        continue
+                    valid_ed2ks.append(ed)
+
+                if not valid_ed2ks:
+                    if detail.get("javdb_id"):
+                        ltx_submit_store.mark_javdb_seen(detail["javdb_id"])
+                    continue
+
+                if self._cancelled:
+                    break
+
+                # 仅先入队第 1 条，其余暂存内存缓冲；待本条处理完再决定是否尝试剩余链接
+                for idx, first in enumerate(valid_ed2ks):
+                    raw_name = first.get("raw_filename") or first["filename"]
+                    item, created = ltx_submit_store.upsert_item(
+                        first["hash"],
+                        ed2k=first["ed2k"],
+                        filename=first["filename"],
+                        raw_filename=raw_name,
+                        size=first["size"],
+                        fanhao=detail.get("fanhao") or "",
+                        title=detail.get("title") or "",
+                        javdb_id=detail.get("javdb_id") or "",
+                        javdb_url=raw_url,
+                        cover_url=detail.get("cover_url") or "",
+                        status="collected",
+                    )
+                    if not created:
+                        continue
+                    self.added += 1
+                    rest = valid_ed2ks[idx + 1 :]
+                    if rest:
+                        self._pending_detail = {
+                            "javdb_id": detail.get("javdb_id") or "",
+                            "javdb_url": raw_url,
+                            "fanhao": detail.get("fanhao") or "",
+                            "title": detail.get("title") or "",
+                            "cover_url": detail.get("cover_url") or "",
+                            "ed2ks": rest,
+                            "last_item_id": item["id"],
+                        }
+                    elif detail.get("javdb_id"):
+                        ltx_submit_store.mark_javdb_seen(detail["javdb_id"])
+                    fh = item.get("fanhao") or item["id"][:8]
+                    logger.info(
+                        f"📮 [投稿] 已获取 1 条待投链接 {fh}（{first['filename']}），暂停获取后续链接，等待本条处理完成。"
+                    )
+                    return self._step_result(step_added=1, item_id=item["id"], item_fanhao=item.get("fanhao") or "")
+
+                if detail.get("javdb_id"):
+                    ltx_submit_store.mark_javdb_seen(detail["javdb_id"])
+
+            if self._cancelled:
+                break
+
+            if self._page_offset + 1 < self.pages and not self._external_session:
+                if self._visited_on_page == 0:
                     time.sleep(random.uniform(1.0, 2.0))
                 else:
                     time.sleep(random.uniform(1.5, 3.0))
+            self._page_offset += 1
+            self._page_loaded = False
+            self._current_rows = []
+            self._row_idx = 0
+            self._visited_on_page = 0
 
-    err_suffix = f"（首个错误：{errors[0]}）" if errors else ""
-    logger.info(
-        f"📮 [投稿] JavDB 巡检结束：扫描列表 {scanned_pages} 页，访问详情 {visited_details} 部，"
-        f"新增 ED2K {added} 条，跳过已看 {skipped_seen} 部，跳过已获取番号 {skipped_fanhao} 部，"
-        f"错误 {len(errors)} 个{err_suffix}。"
-    )
-    return {
-        "ok": len(errors) == 0 or added > 0,
-        "added": added,
-        "scanned_pages": scanned_pages,
-        "visited_details": visited_details,
-        "skipped_seen": skipped_seen,
-        "skipped_fanhao": skipped_fanhao,
-        "errors": errors[:10],
-        "error": errors[0] if errors and added == 0 else "",
-    }
+        self.done = True
+        if not self._cancelled:
+            self._log_finish()
+        return self._step_result()
+
+
+def crawl_entries(
+    cfg: dict | None = None,
+    *,
+    force: bool = False,
+    max_pages: int | None = None,
+    session=None,
+    max_items: int | None = None,
+) -> dict:
+    """按配置的 JavDB 入口页增量巡检采集 LTX ED2K 资源（内部复用 ``JavDBCrawlSession``）。"""
+    cursor = JavDBCrawlSession(cfg, force=force, max_pages=max_pages, session=session)
+    limit = int(max_items) if max_items is not None else 0
+    while not cursor.done:
+        res = cursor.fetch_one(cfg)
+        if limit > 0 and int(res.get("added") or 0) >= limit:
+            break
+    return cursor.summary()

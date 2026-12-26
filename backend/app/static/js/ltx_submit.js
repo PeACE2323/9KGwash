@@ -16,6 +16,7 @@
     counts: {},
     fanhaoStats: {},
     paused: false,
+    crawlActive: false,
     pollTimer: null,
     qrTimer: null,
     cfgLoaded: false,
@@ -196,6 +197,7 @@
     if (data.fanhao_stats) st.fanhaoStats = data.fanhao_stats;
     const wk = data.worker || {};
     st.paused = !!wk.paused;
+    st.crawlActive = !!(wk.crawl_active || wk.crawling);
 
     renderTgState(data.tg);
 
@@ -230,7 +232,18 @@
     }
     const actEl = $("ltxs-worker-action");
     if (actEl) {
-      actEl.textContent = wk.crawling ? "正在巡检 JavDB…" : (wk.action || "空闲");
+      if (wk.crawling) {
+        actEl.textContent = "正在巡检 JavDB（获取下一条）…";
+      } else if (wk.crawl_active && wk.action && wk.action !== "空闲") {
+        actEl.textContent = wk.action.includes("下一条") ? wk.action : `${wk.action} · 巡检等待下一条`;
+      } else {
+        actEl.textContent = wk.action || "空闲";
+      }
+    }
+    const crawlBtn = $("ltxs-crawl-btn");
+    if (crawlBtn) {
+      crawlBtn.textContent = st.crawlActive ? "⏹️ 停止巡检" : "🔍 立即巡检";
+      crawlBtn.className = st.crawlActive ? "btn btn-danger btn-sm" : "btn btn-primary btn-sm";
     }
     const pauseBtn = $("ltxs-pause-btn");
     if (pauseBtn) {
@@ -739,8 +752,13 @@
     }
     if ($("ltxs-crawl-btn")) {
       $("ltxs-crawl-btn").addEventListener("click", async () => {
-        const { okHttp, data } = await api("/api/ltx/submit/crawl", { method: "POST", body: JSON.stringify({}) });
-        showToast(okHttp && data.ok ? "已启动 JavDB 巡检" : (data.error || "巡检启动失败"));
+        if (st.crawlActive) {
+          const { okHttp, data } = await api("/api/ltx/submit/crawl/stop", { method: "POST", body: JSON.stringify({}) });
+          showToast(okHttp && data.ok ? "已停止本轮巡检" : (data.error || "停止巡检失败"));
+        } else {
+          const { okHttp, data } = await api("/api/ltx/submit/crawl", { method: "POST", body: JSON.stringify({}) });
+          showToast(okHttp && data.ok ? "已启动 JavDB 巡检（单条串行）" : (data.error || "巡检启动失败"));
+        }
         loadStatus(false);
       });
     }
