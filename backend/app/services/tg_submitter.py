@@ -1,0 +1,953 @@
+"""LTX 频道投稿：Telegram Userbot（Telethon）登录与投稿 Bot 状态机。
+
+设计要点：
+- 独立后台 ``asyncio`` 事件循环线程运行 ``TelegramClient``，适配 Flask/gunicorn 单 worker 多线程模型。
+- 查重与投稿共用全局互斥锁 ``_bot_lock``，严格串行，防止同一 Bot 会话串台。
+- 回复解析全部拆为纯函数（``parse_check_reply`` / ``parse_verify_reply`` / ``parse_success_reply``），
+  按预期特征文本与番号匹配，自动忽略用户平时用同账号取链触发的无关消息。
+- 任一步命中风控/暂停/封禁文案立刻触发熔断（``ltx_submit_store.set_paused(True, reason)``）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import random
+import re
+import threading
+import time
+from urllib.parse import urlparse
+
+from ..logging_setup import categorized
+from . import ltx_submit_store
+
+logger = categorized("ltx")
+
+try:
+    from telethon import TelegramClient
+    from telethon.errors import (
+        FloodWaitError,
+        PasswordHashInvalidError,
+        PhoneCodeInvalidError,
+        SessionPasswordNeededError,
+    )
+except ImportError:  # pragma: no cover
+    TelegramClient = None  # type: ignore[assignment]
+    FloodWaitError = Exception  # type: ignore[assignment]
+    PasswordHashInvalidError = Exception  # type: ignore[assignment]
+    PhoneCodeInvalidError = Exception  # type: ignore[assignment]
+    SessionPasswordNeededError = Exception  # type: ignore[assignment]
+
+try:
+    import segno
+except ImportError:  # pragma: no cover
+    segno = None  # type: ignore[assignment]
+
+try:
+    import socks
+except ImportError:  # pragma: no cover
+    socks = None  # type: ignore[assignment]
+
+# 全局 Bot 会话互斥锁（查重与投稿串行）
+_bot_lock = threading.Lock()
+
+# 风控 / 封禁 / 违规关键词
+_RISK_KEYWORDS = (
+    "暂停 Bot",
+    "暂停取链",
+    "暂停使用",
+    "24 小时",
+    "24小时",
+    "封禁",
+    "已被封",
+    "违规",
+    "操作过于频繁",
+    "请求过于频繁",
+    "额度不足",
+    "触发限制",
+    "账户受限",
+    "账号受限",
+    "FloodWait",
+)
+
+# 查重「阻塞 / 已收录」判断词
+_DUP_BLOCK_KEYWORDS = (
+    "已收录相同文件",
+    "找到相同文件",
+    "已存在相同文件",
+    "已经收录",
+    "重复投稿",
+    "已有相同投稿",
+    "正在等待发布",
+    "已提交此稿",
+)
+
+
+# ---------------------------------------------------------------------------
+# 通用工具（纯函数）
+# ---------------------------------------------------------------------------
+def parse_proxy_url(proxy_url: str):
+    """将 ``http://`` / ``socks5://`` / ``socks4://`` URL 转为 Telethon 兼容代理元组。"""
+    text = str(proxy_url or "").strip()
+    if not text:
+        return None
+    if socks is None:
+        return None
+    parsed = urlparse(text)
+    scheme = (parsed.scheme or "").lower()
+    host = parsed.hostname
+    port = parsed.port
+    if not host or not port:
+        return None
+    if scheme in ("socks5", "socks5h"):
+        ptype = socks.SOCKS5
+    elif scheme in ("socks4", "socks4a"):
+        ptype = socks.SOCKS4
+    elif scheme in ("http", "https"):
+        ptype = socks.HTTP
+    else:
+        return None
+    rdns = True
+    if parsed.username is not None:
+        return (ptype, host, int(port), rdns, parsed.username, parsed.password or "")
+    return (ptype, host, int(port), rdns)
+
+
+def detect_risk_or_ban(text: str) -> str:
+    """检测 Bot 回复中是否含暂停/封禁/违规/限流等高危文案。命中返回原因，否则空串。"""
+    body = str(text or "")
+    if not body:
+        return ""
+    for kw in _RISK_KEYWORDS:
+        if kw.lower() in body.lower():
+            # 注意：图 2 的常规规则说明里自带「若被举报...将暂停 Bot 取链...24 小时」，
+            # 不能把正常的「搬运投稿」说明当成真实封禁！
+            if "搬运投稿" in body and "请提交搬运资源对应的网站链接" in body:
+                return ""
+            if "核对投稿番号" in body and "请选择水印情况" in body:
+                return ""
+            if "若被举报" in body and "核实违规" in body:
+                continue
+            return f"Bot 返回疑似风控/限制文案（命中「{kw}」）"
+    return ""
+
+
+def _norm_fanhao(text: str) -> str:
+    return re.sub(r"\s+", "", str(text or "")).upper()
+
+
+def _flatten_buttons(buttons) -> list[str]:
+    out: list[str] = []
+    if not buttons:
+        return out
+    for item in buttons:
+        if isinstance(item, (list, tuple)):
+            out.extend(_flatten_buttons(item))
+        elif hasattr(item, "text"):
+            out.append(str(getattr(item, "text") or "").strip())
+        else:
+            t = str(item or "").strip()
+            if t:
+                out.append(t)
+    return out
+
+
+def find_button_text(buttons, keyword: str) -> str:
+    """在按钮文本列表中查找包含 keyword 的按钮，返回原始按钮文本；找不到返回空串。"""
+    kw = str(keyword or "").strip().lower()
+    if not kw:
+        return ""
+    flat = _flatten_buttons(buttons)
+    # 优先精确匹配（去除 emoji 与空白后比较）
+    for btn in flat:
+        cleaned = re.sub(r"[\s✅☑️📌🏠🌸🏷️]+", "", btn).lower()
+        if cleaned == kw:
+            return btn
+    for btn in flat:
+        if kw in btn.lower():
+            return btn
+    return ""
+
+
+def parse_check_reply(text: str, buttons=None, fanhao: str = "") -> dict:
+    """解析图 1 风格的「ED2K 查重」回复。
+
+    返回 ``{"matched": bool, "can_submit": bool, "reason": str, "risk": str}``。
+    """
+    body = str(text or "")
+    flat_btns = _flatten_buttons(buttons)
+    risk = detect_risk_or_ban(body)
+    if risk:
+        return {"matched": True, "can_submit": False, "reason": risk, "risk": risk}
+
+    is_check_msg = ("ED2K 查重" in body) or ("ED2K查重" in body) or ("番号状态" in body)
+    if not is_check_msg:
+        return {"matched": False, "can_submit": False, "reason": "", "risk": ""}
+
+    # 若指定了番号且消息明确写着别的番号，判定为不匹配（防串台）
+    if fanhao:
+        target = _norm_fanhao(fanhao)
+        m_code = re.search(r"([A-Za-z]{2,10}-\d{2,6}(?:-\d+)?)\s*[·・]\s*番号状态", body)
+        if m_code and _norm_fanhao(m_code.group(1)) != target:
+            return {"matched": False, "can_submit": False, "reason": "", "risk": ""}
+
+    # 检查「进行中：...」是否不是「暂无」
+    m_prog = re.search(r"进行中[:：]\s*([^\n]+)", body)
+    if m_prog:
+        prog_val = m_prog.group(1).strip()
+        if prog_val and "暂无" not in prog_val and prog_val not in ("无", "0"):
+            return {
+                "matched": True,
+                "can_submit": False,
+                "reason": f"已有进行中投稿：{prog_val[:60]}",
+                "risk": "",
+            }
+
+    # 明确未找到相同文件
+    no_same_file = (
+        ("未在已收录资源或有效投稿中找到相同文件" in body)
+        or ("未找到相同文件" in body)
+        or ("未收录" in body and "暂未收录" in body)
+    )
+    if not no_same_file:
+        for kw in _DUP_BLOCK_KEYWORDS:
+            if kw in body:
+                return {"matched": True, "can_submit": False, "reason": f"查重命中：{kw}", "risk": ""}
+
+    # 额外检查收录状态行
+    m_col = re.search(r"收录状态[:：]\s*([^\n]+)", body)
+    if m_col:
+        col_val = m_col.group(1).strip()
+        if "已收录" in col_val and "暂未收录" not in col_val and "未收录" not in col_val:
+            return {
+                "matched": True,
+                "can_submit": False,
+                "reason": f"频道已收录：{col_val[:60]}",
+                "risk": "",
+            }
+
+    has_submit_btn = bool(find_button_text(flat_btns, "进行投稿"))
+    if not has_submit_btn:
+        return {
+            "matched": True,
+            "can_submit": False,
+            "reason": "查重回复中未出现「进行投稿」按钮",
+            "risk": "",
+        }
+
+    if not no_same_file:
+        return {
+            "matched": True,
+            "can_submit": False,
+            "reason": "未确认资源未被收录（保守跳过）",
+            "risk": "",
+        }
+
+    return {"matched": True, "can_submit": True, "reason": "未收录，可投稿", "risk": ""}
+
+
+def parse_verify_reply(text: str, buttons=None, expected_fanhao: str = "") -> dict:
+    """解析图 4 风格的「核对投稿番号」回复。"""
+    body = str(text or "")
+    flat_btns = _flatten_buttons(buttons)
+    risk = detect_risk_or_ban(body)
+    if risk:
+        return {"matched": True, "fanhao": "", "fanhao_ok": False, "buttons": flat_btns, "risk": risk}
+
+    if "核对投稿番号" not in body:
+        return {"matched": False, "fanhao": "", "fanhao_ok": False, "buttons": flat_btns, "risk": ""}
+
+    m = re.search(r"番号[:：]\s*([A-Za-z0-9._-]+)", body)
+    got = _norm_fanhao(m.group(1)) if m else ""
+    if expected_fanhao:
+        exp = _norm_fanhao(expected_fanhao)
+        ok = bool(got and got == exp)
+    else:
+        ok = bool(got)
+    return {"matched": True, "fanhao": got, "fanhao_ok": ok, "buttons": flat_btns, "risk": ""}
+
+
+def parse_success_reply(text: str) -> dict:
+    """解析图 5 风格的最终投稿结果回复。
+
+    返回 ``{"matched": bool, "ok": bool, "dup": bool, "reason": str, "risk": str}``。
+    """
+    body = str(text or "")
+    risk = detect_risk_or_ban(body)
+    if risk:
+        return {"matched": True, "ok": False, "dup": False, "reason": risk, "risk": risk}
+
+    if "投稿成功" in body or "已进入发布队列" in body or "ED2K 查重已通过" in body:
+        return {"matched": True, "ok": True, "dup": False, "reason": "投稿成功", "risk": ""}
+
+    for kw in ("重复", "已收录", "已存在", "已有提交", "正在等待发布"):
+        if kw in body:
+            return {"matched": True, "ok": False, "dup": True, "reason": f"提交阶段提示重复（{kw}）", "risk": ""}
+
+    for kw in ("失败", "取消", "超时", "无效", "格式错误", "不支持"):
+        if kw in body:
+            return {"matched": True, "ok": False, "dup": False, "reason": body.strip()[:160], "risk": ""}
+
+    return {"matched": False, "ok": False, "dup": False, "reason": "", "risk": ""}
+
+
+# ---------------------------------------------------------------------------
+# 后台 Telethon 客户端管理器
+# ---------------------------------------------------------------------------
+class _TGManager:
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._client = None
+        self._client_key: tuple | None = None
+        self._qr_login = None
+        self._phone = ""
+        self._phone_code_hash = ""
+        self._auth_state: dict = {
+            "login_state": "idle",  # idle / qr_pending / code_pending / need_2fa / authorized / error
+            "authorized": False,
+            "user": None,
+            "qr_svg_data_uri": "",
+            "error": "",
+        }
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop and self._loop.is_running():
+                return self._loop
+            ready = threading.Event()
+
+            def _runner():
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                self._loop = loop
+                ready.set()
+                loop.run_forever()
+
+            self._thread = threading.Thread(target=_runner, name="tg-submit-loop", daemon=True)
+            self._thread.start()
+            ready.wait(timeout=5)
+            if self._loop is None:
+                raise RuntimeError("Telegram 事件循环启动失败")
+            return self._loop
+
+    def _run_coro(self, coro, timeout: float = 60.0):
+        loop = self._ensure_loop()
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        return fut.result(timeout=timeout)
+
+    def _set_auth(self, **kwargs) -> None:
+        with self._lock:
+            self._auth_state.update(kwargs)
+
+    def snapshot_auth(self) -> dict:
+        with self._lock:
+            snap = dict(self._auth_state)
+            snap["telethon_installed"] = TelegramClient is not None
+            snap["segno_installed"] = segno is not None
+            snap["session_exists"] = os.path.exists(ltx_submit_store.TG_SESSION_BASE + ".session")
+            return snap
+
+    async def _get_or_create_client(self, cfg: dict):
+        if TelegramClient is None:
+            raise RuntimeError("缺少依赖 telethon，请重新构建镜像或安装 requirements.txt")
+        api_id_raw = str(cfg.get("TG_API_ID") or "").strip()
+        api_hash = str(cfg.get("TG_API_HASH") or "").strip()
+        if not api_id_raw.isdigit() or not api_hash:
+            raise RuntimeError("请先填写有效的 Telegram API ID 与 API Hash")
+        proxy_url = str(cfg.get("PROXY_URL") or "").strip()
+        key = (int(api_id_raw), api_hash, proxy_url, ltx_submit_store.TG_SESSION_BASE)
+
+        if self._client is not None and self._client_key != key:
+            try:
+                await self._client.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            self._client = None
+
+        if self._client is None:
+            os.makedirs(os.path.dirname(ltx_submit_store.TG_SESSION_BASE) or ".", exist_ok=True)
+            proxy = parse_proxy_url(proxy_url)
+            self._client = TelegramClient(
+                ltx_submit_store.TG_SESSION_BASE,
+                int(api_id_raw),
+                api_hash,
+                proxy=proxy,
+                connection_retries=3,
+                retry_delay=2,
+            )
+            self._client_key = key
+
+        if not self._client.is_connected():
+            await self._client.connect()
+        return self._client
+
+    async def _refresh_me(self, cfg: dict) -> dict:
+        client = await self._get_or_create_client(cfg)
+        if await client.is_user_authorized():
+            me = await client.get_me()
+            user = {
+                "id": me.id,
+                "username": getattr(me, "username", "") or "",
+                "first_name": getattr(me, "first_name", "") or "",
+            }
+            self._set_auth(
+                login_state="authorized",
+                authorized=True,
+                user=user,
+                qr_svg_data_uri="",
+                error="",
+            )
+            return self.snapshot_auth()
+        self._set_auth(authorized=False, user=None)
+        if self._auth_state.get("login_state") == "authorized":
+            self._set_auth(login_state="idle")
+        return self.snapshot_auth()
+
+    def refresh_status(self, cfg: dict) -> dict:
+        if TelegramClient is None:
+            self._set_auth(login_state="error", authorized=False, error="未安装 telethon")
+            return self.snapshot_auth()
+        if not cfg.get("TG_API_ID") or not cfg.get("TG_API_HASH"):
+            self._set_auth(authorized=False, user=None)
+            return self.snapshot_auth()
+        # 登录流程中不打断 qr_pending / code_pending / need_2fa
+        if self._auth_state.get("login_state") in ("qr_pending", "code_pending", "need_2fa"):
+            return self.snapshot_auth()
+        if not os.path.exists(ltx_submit_store.TG_SESSION_BASE + ".session"):
+            self._set_auth(authorized=False, user=None)
+            return self.snapshot_auth()
+        try:
+            return self._run_coro(self._refresh_me(cfg), timeout=20.0)
+        except Exception as e:  # noqa: BLE001
+            self._set_auth(authorized=False, error=str(e))
+            return self.snapshot_auth()
+
+    async def _wait_qr_result(self, qr_login, cfg: dict) -> None:
+        try:
+            await qr_login.wait(timeout=120)
+            await self._refresh_me(cfg)
+            logger.info("📮 [投稿] Telegram 扫码登录成功。")
+        except SessionPasswordNeededError:
+            self._set_auth(login_state="need_2fa", qr_svg_data_uri="", error="账号已开启两步验证，请输入 2FA 密码")
+            logger.info("📮 [投稿] Telegram 扫码已确认，等待输入 2FA 密码。")
+        except asyncio.TimeoutError:
+            self._set_auth(login_state="error", qr_svg_data_uri="", error="二维码已过期，请重新点击扫码登录")
+        except Exception as e:  # noqa: BLE001
+            self._set_auth(login_state="error", qr_svg_data_uri="", error=f"扫码登录失败: {e}")
+        finally:
+            self._qr_login = None
+
+    async def _start_qr(self, cfg: dict) -> dict:
+        client = await self._get_or_create_client(cfg)
+        if await client.is_user_authorized():
+            return await self._refresh_me(cfg)
+        qr_login = await client.qr_login()
+        self._qr_login = qr_login
+        svg_uri = ""
+        if segno is not None:
+            svg_uri = segno.make(qr_login.url).svg_data_uri(scale=6, border=2)
+        self._set_auth(
+            login_state="qr_pending",
+            authorized=False,
+            user=None,
+            qr_svg_data_uri=svg_uri,
+            error="" if svg_uri else "缺少 segno 依赖，无法渲染二维码",
+        )
+        asyncio.create_task(self._wait_qr_result(qr_login, dict(cfg)))
+        return self.snapshot_auth()
+
+    def start_qr_login(self, cfg: dict) -> tuple[bool, dict | str]:
+        try:
+            res = self._run_coro(self._start_qr(cfg), timeout=30.0)
+            return True, res
+        except Exception as e:  # noqa: BLE001
+            self._set_auth(login_state="error", error=str(e), qr_svg_data_uri="")
+            return False, str(e)
+
+    async def _send_phone(self, cfg: dict, phone: str) -> dict:
+        client = await self._get_or_create_client(cfg)
+        if await client.is_user_authorized():
+            return await self._refresh_me(cfg)
+        sent = await client.send_code_request(phone)
+        self._phone = phone
+        self._phone_code_hash = sent.phone_code_hash
+        self._set_auth(login_state="code_pending", authorized=False, qr_svg_data_uri="", error="")
+        return self.snapshot_auth()
+
+    def start_phone_login(self, cfg: dict, phone: str) -> tuple[bool, dict | str]:
+        phone = str(phone or "").strip()
+        if not phone:
+            return False, "请输入手机号（含国际区号，如 +8613800138000）"
+        try:
+            return True, self._run_coro(self._send_phone(cfg, phone), timeout=30.0)
+        except Exception as e:  # noqa: BLE001
+            self._set_auth(login_state="error", error=str(e))
+            return False, str(e)
+
+    async def _verify_code(self, cfg: dict, code: str) -> dict:
+        client = await self._get_or_create_client(cfg)
+        try:
+            await client.sign_in(phone=self._phone, code=code, phone_code_hash=self._phone_code_hash)
+            return await self._refresh_me(cfg)
+        except SessionPasswordNeededError:
+            self._set_auth(login_state="need_2fa", error="账号已开启两步验证，请输入 2FA 密码")
+            return self.snapshot_auth()
+        except PhoneCodeInvalidError:
+            self._set_auth(error="验证码错误，请重试")
+            raise RuntimeError("验证码错误，请重试")
+
+    def verify_phone_code(self, cfg: dict, code: str) -> tuple[bool, dict | str]:
+        code = str(code or "").strip()
+        if not code:
+            return False, "请输入验证码"
+        try:
+            return True, self._run_coro(self._verify_code(cfg, code), timeout=30.0)
+        except Exception as e:  # noqa: BLE001
+            return False, str(e)
+
+    async def _verify_2fa(self, cfg: dict, password: str) -> dict:
+        client = await self._get_or_create_client(cfg)
+        try:
+            await client.sign_in(password=password)
+            return await self._refresh_me(cfg)
+        except PasswordHashInvalidError:
+            self._set_auth(error="2FA 密码错误，请重试")
+            raise RuntimeError("2FA 密码错误，请重试")
+
+    def verify_2fa(self, cfg: dict, password: str) -> tuple[bool, dict | str]:
+        if not password:
+            return False, "请输入两步验证（2FA）密码"
+        try:
+            return True, self._run_coro(self._verify_2fa(cfg, password), timeout=30.0)
+        except Exception as e:  # noqa: BLE001
+            return False, str(e)
+
+    async def _logout(self) -> None:
+        if self._client is not None:
+            try:
+                if not self._client.is_connected():
+                    await self._client.connect()
+                await self._client.log_out()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                await self._client.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+            self._client = None
+            self._client_key = None
+        for suffix in (".session", ".session-journal"):
+            p = ltx_submit_store.TG_SESSION_BASE + suffix
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        self._set_auth(login_state="idle", authorized=False, user=None, qr_svg_data_uri="", error="")
+
+    def logout(self) -> tuple[bool, dict | str]:
+        try:
+            self._run_coro(self._logout(), timeout=20.0)
+            return True, self.snapshot_auth()
+        except Exception as e:  # noqa: BLE001
+            return False, str(e)
+
+    # -----------------------------------------------------------------------
+    # Telethon 传输层适配器（供 Bot 状态机调用）
+    # -----------------------------------------------------------------------
+    def create_transport(self, cfg: dict) -> "_TelethonTransport":
+        bot_username = str(cfg.get("TG_BOT_USERNAME") or "").strip().lstrip("@")
+        if not bot_username:
+            raise RuntimeError("请先配置目标投稿 Bot 用户名")
+        return _TelethonTransport(self, cfg, bot_username)
+
+
+class _TelethonTransport:
+    """将 Telethon 异步消息收发/点击包装成同步阻塞接口，便于与 Mock Transport 统一。"""
+
+    def __init__(self, manager: _TGManager, cfg: dict, bot_username: str) -> None:
+        self._mgr = manager
+        self._cfg = dict(cfg)
+        self._bot_username = bot_username
+        self._entity = None
+        self._cursor_id = 0
+        self._last_msg = None
+
+    async def _ensure_ready(self):
+        client = await self._mgr._get_or_create_client(self._cfg)  # noqa: SLF001
+        if not await client.is_user_authorized():
+            raise RuntimeError("Telegram 账号未登录")
+        if self._entity is None:
+            self._entity = await client.get_entity(self._bot_username)
+            latest = await client.get_messages(self._entity, limit=1)
+            if latest:
+                self._cursor_id = max(self._cursor_id, int(latest[0].id))
+        return client
+
+    async def _send_and_cursor(self, text: str) -> None:
+        client = await self._ensure_ready()
+        sent = await client.send_message(self._entity, text)
+        self._cursor_id = max(self._cursor_id, int(sent.id))
+
+    async def _click(self, msg_obj, btn_text: str) -> None:
+        client = await self._ensure_ready()
+        target_msg = msg_obj or self._last_msg
+        if target_msg is None:
+            raise RuntimeError(f"没有可点击按钮的消息：{btn_text}")
+        # Telethon 点击前先刷新一次消息以防 InlineKeyboard 已更新
+        fresh = await client.get_messages(self._entity, ids=target_msg.id)
+        if fresh is not None:
+            target_msg = fresh
+        await target_msg.click(text=btn_text)
+
+    async def _wait_reply(self, predicate, timeout: float = 25.0) -> dict | None:
+        client = await self._ensure_ready()
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        seen_sigs: dict[int, tuple[str, tuple[str, ...]]] = {}
+        while time.monotonic() < deadline:
+            msgs = await client.get_messages(self._entity, limit=8)
+            # 从旧到新检查；支持 Bot 编辑原消息（如选中水印后原地刷出 ✅）
+            for m in reversed(list(msgs)):
+                if getattr(m, "out", False):
+                    continue
+                if int(m.id) < self._cursor_id and m.id != getattr(self._last_msg, "id", -1):
+                    continue
+                text = str(getattr(m, "raw_text", "") or getattr(m, "text", "") or "")
+                btns = _flatten_buttons(getattr(m, "buttons", None))
+                sig = (text, tuple(btns))
+                if seen_sigs.get(int(m.id)) == sig:
+                    continue
+                seen_sigs[int(m.id)] = sig
+                if predicate(text, btns):
+                    self._last_msg = m
+                    if int(m.id) > self._cursor_id:
+                        self._cursor_id = int(m.id)
+                    return {"id": int(m.id), "text": text, "buttons": btns, "_raw": m}
+            await asyncio.sleep(1.0)
+        return None
+
+    def send_text(self, text: str) -> None:
+        self._mgr._run_coro(self._send_and_cursor(text), timeout=30.0)  # noqa: SLF001
+
+    def click_button(self, reply: dict, btn_text: str) -> None:
+        raw = reply.get("_raw") if isinstance(reply, dict) else None
+        self._mgr._run_coro(self._click(raw, btn_text), timeout=30.0)  # noqa: SLF001
+
+    def wait_for(self, predicate, timeout: float = 25.0) -> dict | None:
+        return self._mgr._run_coro(self._wait_reply(predicate, timeout=timeout), timeout=timeout + 10.0)  # noqa: SLF001
+
+
+_manager = _TGManager()
+
+
+def get_auth_status(cfg: dict | None = None) -> dict:
+    if cfg is None:
+        cfg = ltx_submit_store.current_submit_config()
+    return _manager.refresh_status(cfg)
+
+
+def get_auth_snapshot() -> dict:
+    """不触发网络连接，直接返回内存登录态快照（供高频状态轮询）。"""
+    return _manager.snapshot_auth()
+
+
+def start_qr_login(cfg: dict) -> tuple[bool, dict | str]:
+    return _manager.start_qr_login(cfg)
+
+
+def start_phone_login(cfg: dict, phone: str) -> tuple[bool, dict | str]:
+    return _manager.start_phone_login(cfg, phone)
+
+
+def verify_phone_code(cfg: dict, code: str) -> tuple[bool, dict | str]:
+    return _manager.verify_phone_code(cfg, code)
+
+
+def verify_2fa(cfg: dict, password: str) -> tuple[bool, dict | str]:
+    return _manager.verify_2fa(cfg, password)
+
+
+def logout() -> tuple[bool, dict | str]:
+    return _manager.logout()
+
+
+# ---------------------------------------------------------------------------
+# 查重与事务化投稿状态机（支持注入 Mock Transport 单测）
+# ---------------------------------------------------------------------------
+def _sleep_step(cfg: dict) -> None:
+    dmin = float(cfg.get("STEP_DELAY_MIN", 1.5) or 0.0)
+    dmax = float(cfg.get("STEP_DELAY_MAX", 3.0) or 0.0)
+    if dmax <= 0:
+        return
+    if dmax < dmin:
+        dmax = dmin
+    time.sleep(random.uniform(dmin, dmax))
+
+
+def _trip_circuit(reason: str) -> None:
+    logger.error(f"📮 [投稿] 触发安全熔断并暂停队列：{reason}")
+    ltx_submit_store.set_paused(True, reason)
+
+
+def check_item_with_bot(
+    item: dict,
+    cfg: dict | None = None,
+    transport=None,
+    timeout: float = 25.0,
+) -> dict:
+    """仅向投稿 Bot 发送 ED2K 执行查重，不点击「进行投稿」。
+
+    返回 ``{"ok": bool, "can_submit": bool, "reason": str, "bot_reply": str, "risk": str}``。
+    """
+    cfg = cfg or ltx_submit_store.current_submit_config()
+    ed2k = str(item.get("ed2k") or "").strip()
+    fanhao = str(item.get("fanhao") or "").strip()
+    if not ed2k:
+        return {"ok": False, "can_submit": False, "reason": "缺少 ED2K 链接", "bot_reply": "", "risk": ""}
+
+    with _bot_lock:
+        try:
+            tr = transport or _manager.create_transport(cfg)
+            tr.send_text(ed2k)
+
+            def _pred(text: str, btns: list[str]) -> bool:
+                return parse_check_reply(text, btns, fanhao=fanhao)["matched"]
+
+            reply = tr.wait_for(_pred, timeout=timeout)
+            if not reply:
+                return {
+                    "ok": False,
+                    "can_submit": False,
+                    "reason": "等待 Bot 查重回复超时",
+                    "bot_reply": "",
+                    "risk": "",
+                }
+            parsed = parse_check_reply(reply.get("text", ""), reply.get("buttons", []), fanhao=fanhao)
+            if parsed.get("risk"):
+                _trip_circuit(parsed["risk"])
+                return {
+                    "ok": False,
+                    "can_submit": False,
+                    "reason": parsed["risk"],
+                    "bot_reply": reply.get("text", ""),
+                    "risk": parsed["risk"],
+                }
+            return {
+                "ok": True,
+                "can_submit": bool(parsed["can_submit"]),
+                "reason": parsed["reason"],
+                "bot_reply": reply.get("text", ""),
+                "risk": "",
+            }
+        except FloodWaitError as e:
+            sec = getattr(e, "seconds", 60)
+            reason = f"Telegram 触发 FloodWait（需等待 {sec} 秒）"
+            _trip_circuit(reason)
+            return {"ok": False, "can_submit": False, "reason": reason, "bot_reply": "", "risk": reason}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "can_submit": False, "reason": str(e), "bot_reply": "", "risk": ""}
+
+
+def submit_item_with_bot(
+    item: dict,
+    cfg: dict | None = None,
+    transport=None,
+    timeout: float = 25.0,
+) -> dict:
+    """执行完整事务化投稿流程（图 1 → 图 5）。
+
+    返回 ``{"ok": bool, "status": "submitted"|"skipped_dup"|"failed", "reason": str, "bot_reply": str, "dry_run": bool}``。
+    """
+    cfg = cfg or ltx_submit_store.current_submit_config()
+    ed2k = str(item.get("ed2k") or "").strip()
+    javdb_url = str(item.get("javdb_url") or "").strip()
+    fanhao = str(item.get("fanhao") or "").strip()
+    decision = item.get("decision") or {}
+    watermark = str(decision.get("watermark") or "none").strip().lower()
+    custom_wm = str(decision.get("custom_watermark") or "").strip()
+    is_4k = bool(decision.get("is_4k", False))
+    is_60fps = bool(decision.get("is_60fps", False))
+    remark = str(decision.get("remark") or "").strip()
+
+    if not ed2k or not javdb_url:
+        return {"ok": False, "status": "failed", "reason": "缺少 ED2K 或 JavDB 详情页链接", "bot_reply": "", "dry_run": False}
+    if watermark not in ("none", "custom"):
+        return {"ok": False, "status": "failed", "reason": f"不支持的水印决策: {watermark}", "bot_reply": "", "dry_run": False}
+
+    if cfg.get("DRY_RUN", True):
+        logger.info(f"📮 [投稿] [Dry Run] 模拟投稿 {fanhao or item.get('id')}（水印={watermark}, 4K={is_4k}, 60帧={is_60fps}）。")
+        return {
+            "ok": True,
+            "status": "submitted",
+            "reason": "Dry Run 模拟投稿完成",
+            "bot_reply": "[Dry Run]",
+            "dry_run": True,
+        }
+
+    with _bot_lock:
+        try:
+            tr = transport or _manager.create_transport(cfg)
+
+            # 1) 发 ED2K 最新查重
+            tr.send_text(ed2k)
+            r1 = tr.wait_for(lambda t, b: parse_check_reply(t, b, fanhao=fanhao)["matched"], timeout=timeout)
+            if not r1:
+                return {"ok": False, "status": "failed", "reason": "步骤1超时：未收到查重回复", "bot_reply": "", "dry_run": False}
+            p1 = parse_check_reply(r1["text"], r1["buttons"], fanhao=fanhao)
+            if p1["risk"]:
+                _trip_circuit(p1["risk"])
+                return {"ok": False, "status": "failed", "reason": p1["risk"], "bot_reply": r1["text"], "dry_run": False}
+            if not p1["can_submit"]:
+                return {"ok": False, "status": "skipped_dup", "reason": p1["reason"], "bot_reply": r1["text"], "dry_run": False}
+
+            btn_start = find_button_text(r1["buttons"], "进行投稿")
+            if not btn_start:
+                return {"ok": False, "status": "failed", "reason": "步骤1缺少「进行投稿」按钮", "bot_reply": r1["text"], "dry_run": False}
+
+            # 2) 点「进行投稿」→ 等待选择资源来源
+            _sleep_step(cfg)
+            tr.click_button(r1, btn_start)
+            r2 = tr.wait_for(
+                lambda t, b: bool(detect_risk_or_ban(t)) or ("资源来源" in t) or bool(find_button_text(b, "搬运")),
+                timeout=timeout,
+            )
+            if not r2:
+                return {"ok": False, "status": "failed", "reason": "步骤2超时：未收到资源来源面板", "bot_reply": "", "dry_run": False}
+            risk = detect_risk_or_ban(r2["text"])
+            if risk:
+                _trip_circuit(risk)
+                return {"ok": False, "status": "failed", "reason": risk, "bot_reply": r2["text"], "dry_run": False}
+            btn_repost = find_button_text(r2["buttons"], "搬运")
+            if not btn_repost:
+                return {"ok": False, "status": "failed", "reason": "步骤2缺少「搬运」按钮", "bot_reply": r2["text"], "dry_run": False}
+
+            # 3) 点「搬运」→ 等待提交网站链接提示
+            _sleep_step(cfg)
+            tr.click_button(r2, btn_repost)
+            r3 = tr.wait_for(
+                lambda t, b: bool(detect_risk_or_ban(t)) or ("搬运投稿" in t) or ("网站链接" in t),
+                timeout=timeout,
+            )
+            if not r3:
+                return {"ok": False, "status": "failed", "reason": "步骤3超时：未收到搬运投稿提示", "bot_reply": "", "dry_run": False}
+            risk = detect_risk_or_ban(r3["text"])
+            if risk:
+                _trip_circuit(risk)
+                return {"ok": False, "status": "failed", "reason": risk, "bot_reply": r3["text"], "dry_run": False}
+
+            # 4) 发送 JavDB 详情页 URL → 等待核对投稿番号
+            _sleep_step(cfg)
+            tr.send_text(javdb_url)
+            r4 = tr.wait_for(lambda t, b: parse_verify_reply(t, b, expected_fanhao=fanhao)["matched"], timeout=timeout)
+            if not r4:
+                return {"ok": False, "status": "failed", "reason": "步骤4超时：未收到核对投稿番号面板", "bot_reply": "", "dry_run": False}
+            p4 = parse_verify_reply(r4["text"], r4["buttons"], expected_fanhao=fanhao)
+            if p4.get("risk"):
+                _trip_circuit(p4["risk"])
+                return {"ok": False, "status": "failed", "reason": p4["risk"], "bot_reply": r4["text"], "dry_run": False}
+            if not p4["fanhao_ok"]:
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "reason": f"步骤4番号不匹配：预期 {fanhao}，Bot 返回 {p4['fanhao'] or '空'}",
+                    "bot_reply": r4["text"],
+                    "dry_run": False,
+                }
+
+            cur = r4
+
+            # 5) 选择水印
+            _sleep_step(cfg)
+            if watermark == "none":
+                btn_wm = find_button_text(cur["buttons"], "无水印")
+                if not btn_wm:
+                    return {"ok": False, "status": "failed", "reason": "步骤5缺少「无水印」按钮", "bot_reply": cur["text"], "dry_run": False}
+                tr.click_button(cur, btn_wm)
+                r_wm = tr.wait_for(lambda t, b: ("核对投稿番号" in t and "无水印" in t) or bool(detect_risk_or_ban(t)), timeout=timeout)
+                if r_wm:
+                    risk = detect_risk_or_ban(r_wm["text"])
+                    if risk:
+                        _trip_circuit(risk)
+                        return {"ok": False, "status": "failed", "reason": risk, "bot_reply": r_wm["text"], "dry_run": False}
+                    cur = r_wm
+            else:
+                btn_wm = find_button_text(cur["buttons"], "自定义水印")
+                if not btn_wm:
+                    return {"ok": False, "status": "failed", "reason": "步骤5缺少「自定义水印」按钮", "bot_reply": cur["text"], "dry_run": False}
+                tr.click_button(cur, btn_wm)
+                r_wm = tr.wait_for(lambda t, b: ("水印" in t) or bool(detect_risk_or_ban(t)), timeout=timeout)
+                if r_wm and custom_wm and ("请输入" in r_wm["text"] or "发送" in r_wm["text"]):
+                    _sleep_step(cfg)
+                    tr.send_text(custom_wm)
+                    r_wm2 = tr.wait_for(lambda t, b: ("核对投稿番号" in t) or bool(detect_risk_or_ban(t)), timeout=timeout)
+                    if r_wm2:
+                        cur = r_wm2
+                elif r_wm:
+                    cur = r_wm
+
+            # 可选勾选 4K / 60帧 / 备注
+            for flag, label in ((is_4k, "4K"), (is_60fps, "60帧")):
+                if not flag:
+                    continue
+                btn_flag = find_button_text(cur["buttons"], label)
+                if btn_flag and "✅" not in btn_flag and "☑" not in btn_flag:
+                    _sleep_step(cfg)
+                    tr.click_button(cur, btn_flag)
+                    r_f = tr.wait_for(lambda t, b: "核对投稿番号" in t, timeout=timeout)
+                    if r_f:
+                        cur = r_f
+
+            if remark:
+                btn_rm = find_button_text(cur["buttons"], "备注")
+                if btn_rm:
+                    _sleep_step(cfg)
+                    tr.click_button(cur, btn_rm)
+                    r_rm = tr.wait_for(lambda t, b: ("备注" in t) or ("请输入" in t), timeout=timeout)
+                    if r_rm:
+                        _sleep_step(cfg)
+                        tr.send_text(remark)
+                        r_rm2 = tr.wait_for(lambda t, b: "核对投稿番号" in t, timeout=timeout)
+                        if r_rm2:
+                            cur = r_rm2
+
+            # 6) 点击「确认」→ 等待「已确认番号 / 10 分钟内发送完整 ED2K」
+            _sleep_step(cfg)
+            btn_ok = find_button_text(cur["buttons"], "确认")
+            if not btn_ok:
+                return {"ok": False, "status": "failed", "reason": "步骤6缺少「确认」按钮", "bot_reply": cur["text"], "dry_run": False}
+            tr.click_button(cur, btn_ok)
+            r6 = tr.wait_for(
+                lambda t, b: bool(detect_risk_or_ban(t)) or ("已确认番号" in t) or ("10 分钟" in t) or ("10分钟" in t),
+                timeout=timeout,
+            )
+            if not r6:
+                return {"ok": False, "status": "failed", "reason": "步骤6超时：未收到已确认番号提示", "bot_reply": "", "dry_run": False}
+            risk = detect_risk_or_ban(r6["text"])
+            if risk:
+                _trip_circuit(risk)
+                return {"ok": False, "status": "failed", "reason": risk, "bot_reply": r6["text"], "dry_run": False}
+
+            # 7) 发送完整 ED2K → 等待投稿成功
+            _sleep_step(cfg)
+            tr.send_text(ed2k)
+            r7 = tr.wait_for(lambda t, b: parse_success_reply(t)["matched"], timeout=timeout)
+            if not r7:
+                return {"ok": False, "status": "failed", "reason": "步骤7超时：未收到投稿成功确认", "bot_reply": "", "dry_run": False}
+            p7 = parse_success_reply(r7["text"])
+            if p7.get("risk"):
+                _trip_circuit(p7["risk"])
+                return {"ok": False, "status": "failed", "reason": p7["risk"], "bot_reply": r7["text"], "dry_run": False}
+            if p7["ok"]:
+                return {"ok": True, "status": "submitted", "reason": p7["reason"], "bot_reply": r7["text"], "dry_run": False}
+            if p7["dup"]:
+                return {"ok": False, "status": "skipped_dup", "reason": p7["reason"], "bot_reply": r7["text"], "dry_run": False}
+            return {"ok": False, "status": "failed", "reason": p7["reason"], "bot_reply": r7["text"], "dry_run": False}
+        except FloodWaitError as e:
+            sec = getattr(e, "seconds", 60)
+            reason = f"Telegram 触发 FloodWait（需等待 {sec} 秒）"
+            _trip_circuit(reason)
+            return {"ok": False, "status": "failed", "reason": reason, "bot_reply": "", "dry_run": False}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "status": "failed", "reason": str(e), "bot_reply": "", "dry_run": False}

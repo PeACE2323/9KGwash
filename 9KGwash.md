@@ -4,10 +4,10 @@
 
 ## 1. 现状速览
 
-- 当前版本：`9.34.0`（定义于 `backend/app/__init__.py` 的 `BASE_VERSION`）
-- 技术栈：Python 3.12 + Flask 3 + gunicorn（单 worker 多线程）；前端原生 HTML/CSS/JS，零 CDN、无构建步骤
+- 当前版本：`9.35.0`（定义于 `backend/app/__init__.py` 的 `BASE_VERSION`）
+- 技术栈：Python 3.12 + Flask 3 + gunicorn（单 worker 多线程）+ Telethon/PySocks/segno（频道投稿 Userbot）+ ffmpeg/ffprobe（抽帧探测）；前端原生 HTML/CSS/JS，零 CDN、无构建步骤
 - 镜像：`ghcr.io/peace2323/9kgwash:latest` / `sha-<commit7>` / `<version>`
-- CI：`.github/workflows/build.yml`（先跑全部 37 套回归测试，全绿才构建推送多架构镜像）
+- CI：`.github/workflows/build.yml`（先跑全部 38 套回归测试，全绿才构建推送多架构镜像）
 - 线上宿主机：Unraid `192.168.6.2`，容器 `9KGwash`，端口 `5050 → 5000`，`/config` 挂载 `/mnt/system_cache/appdata/9KGwash/`
 
 ## 2. 目录与模块边界
@@ -22,16 +22,23 @@ backend/app/
     main.py            洗板/查重/猎犬/日志/进度/webhook 接口
     deliver_api.py     /api/deliver/* 文件投递接口
     ltx_api.py         /api/ltx/* 洗版接口 + 独立 Emby 刷新状态接口（GET/POST /api/ltx/refresh_emby）
+    ltx_submit_api.py  /api/ltx/submit/* 频道投稿接口（审图队列、TG 登录、CD2 自检、JavDB 巡检）
   services/
     emby_cache.py      Emby 同步缓存（/config/emby_cache.json），与 LTX 洗版完全隔离
     ltx.py             LTX 洗版核心 + 独立 refresh_emby()（封面缓存 /config/emby_covers/，兼容旧 ltx_covers/）
     ltx_store.py       LTX 配置/状态（/config/ltx.json、ltx_state.json）+ cron 调度线程
+    ltx_submit_store.py / ltx_submit_pipeline.py   频道投稿配置/队列/熔断状态与单 Worker 调度
+    tg_submitter.py    Telethon Userbot（扫码/手机/2FA 登录）与串行 Bot 状态机
+    cd2_client.py      CloudDrive2 纯 Python gRPC-Web 客户端（离线提交/轮询/删除）
+    frame_probe.py     本地挂载视频定位、ffprobe 4K/60帧探测、ffmpeg 抽 4 帧与四角放大
+    javdb_crawler.py   JavDB 巡检与详情页 LTX ED2K 提取（含 CF data-cfemail 还原）
     deliver.py / deliver_store.py   文件投递规则组与监控线程
     washer.py / webhooks.py / library.py / meta_backup.py / fanhao.py / naming.py / cms.py / progress.py
   templates/index.html 唯一单页模板（8 个视图）
-  static/js/app.js     全部前端逻辑（hash 路由、原生 JS）
+  static/js/app.js     主前端逻辑（hash 路由、原生 JS）
+  static/js/ltx_submit.js  频道投稿审图墙与配置前端模块
   static/css/app.css   深浅双主题样式
-backend/tests/         37 套独立回归脚本（test_*.py）
+backend/tests/         38 套独立回归脚本（test_*.py）
 ```
 
 **核心隔离边界**：
@@ -60,7 +67,7 @@ node --check backend/app/static/js/app.js
 ```
 
 - 跑全套测试：遍历 `backend/tests/test_*.py`，在 `backend/` 下逐个执行 `python -m tests.<套件名>`（`.venv/Scripts/python.exe`）。
-- 发版流程：改代码 → 升 `backend/app/__init__.py` 的 `BASE_VERSION` → 更新测试（如 `test_ui_polish.py` 版本断言）→ 跑全套 37 套回归与 `node --check` → `git commit -F <utf8文件>` → `git push origin main` → 等 Actions `test` & `build` 全绿。
+- 发版流程：改代码 → 升 `backend/app/__init__.py` 的 `BASE_VERSION` → 更新测试（如 `test_ui_polish.py` 版本断言）→ 跑全套 38 套回归与 `node --check` → `git commit -F <utf8文件>` → `git push origin main` → 等 Actions `test` & `build` 全绿。
 - Unraid 部署：直连 `ghcr.io` 拉 `latest` 易超时，必须拉不可变标签 `ghcr.io/peace2323/9kgwash:sha-<commit7>`，再 `docker tag` 为 `latest` 并停旧重建（`docker restart` 不会换镜像）。
 
 ## 4. 常见坑点

@@ -1,0 +1,316 @@
+"""频道投稿：后台流水线协调器。
+
+单后台 Worker 线程按优先级推进状态机：
+1. ``queued_submit``：优先完成人工已拍板的投稿（受 ``DAILY_LIMIT`` / ``SUBMIT_GAP_SEC`` / ``paused`` 保护）；
+2. ``collected``：调用 TG Bot 仅查重（未收录 → ``need_preview``，已收录/进行中 → ``skipped_dup``）；
+3. ``need_preview``：调用 CD2 离线到挂载目录 → ``ffprobe`` 识别 4K/60帧 → ``ffmpeg`` 抽 4 帧 + 四角放大 → 可选清理临时文件 → ``ready_review``。
+
+注意：``ENABLED`` 仅控制后台定时巡检与自动触发；用户在页面手动点审图提交（``queued_submit``）
+与手动巡检（``trigger_crawl_async``）不受 ``ENABLED`` 限制，只受 ``paused`` 安全熔断限制。
+"""
+
+from __future__ import annotations
+
+import os
+import threading
+import time
+
+from .. import config as app_config
+from ..logging_setup import categorized
+from . import cd2_client, frame_probe, javdb_crawler, ltx_submit_store, tg_submitter
+
+logger = categorized("ltx")
+
+_worker_lock = threading.Lock()
+_worker_thread: threading.Thread | None = None
+_wake_event = threading.Event()
+_stop_event = threading.Event()
+
+_status_lock = threading.Lock()
+_runtime: dict = {
+    "action": "空闲",
+    "current_id": "",
+    "current_fanhao": "",
+    "last_submit_at": 0.0,
+    "crawling": False,
+    "last_crawl_at": 0.0,
+    "last_crawl_result": None,
+}
+
+
+def _set_runtime(**kwargs) -> None:
+    with _status_lock:
+        _runtime.update(kwargs)
+
+
+def worker_status() -> dict:
+    with _status_lock:
+        snap = dict(_runtime)
+    paused, reason = ltx_submit_store.is_paused()
+    snap["thread_running"] = bool(_worker_thread and _worker_thread.is_alive())
+    snap["paused"] = paused
+    snap["circuit_reason"] = reason
+    snap["daily_submitted"] = ltx_submit_store.daily_submitted_count()
+    snap["daily_limit"] = ltx_submit_store.current_submit_config().get("DAILY_LIMIT", 30)
+    return snap
+
+
+def wake_worker() -> None:
+    _wake_event.set()
+
+
+def _tg_ready(cfg: dict) -> bool:
+    if not (cfg.get("TG_API_ID") and cfg.get("TG_API_HASH") and cfg.get("TG_BOT_USERNAME")):
+        return False
+    auth = tg_submitter.get_auth_snapshot()
+    return bool(auth.get("authorized")) or bool(auth.get("session_exists"))
+
+
+def _cd2_ready(cfg: dict) -> bool:
+    if not (cfg.get("CD2_BASE") and cfg.get("CD2_OFFLINE_DIR")):
+        return False
+    return bool(cfg.get("CD2_TOKEN") or (cfg.get("CD2_USER") and cfg.get("CD2_PASS")))
+
+
+def _process_submit(item: dict, cfg: dict) -> bool:
+    daily_limit = int(cfg.get("DAILY_LIMIT") or 30)
+    if ltx_submit_store.daily_submitted_count() >= daily_limit:
+        _set_runtime(action=f"已达今日上限（{daily_limit}）", current_id="", current_fanhao="")
+        return False
+
+    gap = int(cfg.get("SUBMIT_GAP_SEC") or 0)
+    with _status_lock:
+        last_at = float(_runtime.get("last_submit_at") or 0.0)
+    if gap > 0 and last_at > 0:
+        remain = gap - (time.time() - last_at)
+        if remain > 0:
+            _set_runtime(action=f"投稿冷却中（{int(remain)}s）", current_id="", current_fanhao="")
+            _wake_event.wait(min(remain, 2.0))
+            return True
+
+    iid = item["id"]
+    fh = item.get("fanhao") or iid[:8]
+    ltx_submit_store.update_item(iid, status="submitting", error="")
+    _set_runtime(action=f"正在投稿 {fh}", current_id=iid, current_fanhao=fh)
+
+    res = tg_submitter.submit_item_with_bot(item, cfg)
+    _set_runtime(last_submit_at=time.time())
+    if res.get("ok") and res.get("status") == "submitted":
+        ltx_submit_store.update_item(
+            iid,
+            status="submitted",
+            submitted_at=time.time(),
+            bot_reply=res.get("bot_reply") or "",
+            error="",
+        )
+        ltx_submit_store.inc_daily_submitted()
+        if not res.get("dry_run"):
+            ltx_submit_store.remove_frames_dir(iid)
+        logger.info(f"📮 [投稿] {fh} 投稿完成（{'Dry Run' if res.get('dry_run') else '实弹'}）。")
+    elif res.get("status") == "skipped_dup":
+        ltx_submit_store.update_item(
+            iid,
+            status="skipped_dup",
+            error=res.get("reason") or "已被他人抢投",
+            bot_reply=res.get("bot_reply") or "",
+        )
+        ltx_submit_store.remove_frames_dir(iid)
+        logger.info(f"📮 [投稿] {fh} 投稿前二次查重跳过：{res.get('reason')}")
+    else:
+        ltx_submit_store.update_item(
+            iid,
+            status="failed",
+            error=res.get("reason") or "投稿失败",
+            bot_reply=res.get("bot_reply") or "",
+        )
+        logger.warning(f"📮 [投稿] {fh} 投稿失败：{res.get('reason')}")
+    return True
+
+
+def _process_check(item: dict, cfg: dict) -> bool:
+    iid = item["id"]
+    fh = item.get("fanhao") or iid[:8]
+    ltx_submit_store.update_item(iid, status="checking", error="")
+    _set_runtime(action=f"正在查重 {fh}", current_id=iid, current_fanhao=fh)
+
+    res = tg_submitter.check_item_with_bot(item, cfg)
+    if res.get("risk"):
+        ltx_submit_store.update_item(iid, status="collected", error=res["risk"], bot_reply=res.get("bot_reply") or "")
+        return False
+    if not res.get("ok"):
+        ltx_submit_store.update_item(iid, status="failed", error=res.get("reason") or "查重失败", bot_reply=res.get("bot_reply") or "")
+        return True
+    if res.get("can_submit"):
+        ltx_submit_store.update_item(
+            iid,
+            status="need_preview",
+            bot_check_text=res.get("bot_reply") or "",
+            error="",
+        )
+        logger.info(f"📮 [投稿] {fh} 查重通过，加入 CD2 离线抽帧队列。")
+    else:
+        ltx_submit_store.update_item(
+            iid,
+            status="skipped_dup",
+            bot_check_text=res.get("bot_reply") or "",
+            error=res.get("reason") or "查重未通过",
+        )
+        logger.info(f"📮 [投稿] {fh} 查重跳过：{res.get('reason')}")
+    return True
+
+
+def _process_preview(item: dict, cfg: dict) -> bool:
+    iid = item["id"]
+    fh = item.get("fanhao") or iid[:8]
+    off_dir = str(cfg.get("CD2_OFFLINE_DIR") or "").strip()
+    local_dir = cd2_client.resolve_mount_dir(app_config.mount_base_path(), off_dir)
+    if not local_dir:
+        ltx_submit_store.update_item(iid, status="failed", error="无法解析 CD2 离线目录对应的本地挂载路径")
+        return True
+
+    ltx_submit_store.update_item(iid, status="previewing", error="")
+    _set_runtime(action=f"正在离线抽帧 {fh}", current_id=iid, current_fanhao=fh)
+
+    try:
+        cli = cd2_client.client_from_config(cfg)
+        add_res = cli.add_offline_files(item.get("ed2k") or "", off_dir, check_after_secs=5)
+        if not add_res.get("success"):
+            ltx_submit_store.update_item(
+                iid,
+                status="failed",
+                error=f"CD2 提交离线失败：{add_res.get('error_message') or '未知错误'}",
+            )
+            return True
+
+        wait_sec = int(cfg.get("OFFLINE_WAIT_SECONDS") or 180)
+        local_file, ferr = frame_probe.find_offline_file(
+            local_dir=local_dir,
+            expected_filename=item.get("filename") or "",
+            expected_size=int(item.get("size") or 0),
+            fanhao=item.get("fanhao") or "",
+            wait_seconds=wait_sec,
+            client=cli,
+            cd2_offline_dir=off_dir,
+            ed2k_url=item.get("ed2k") or "",
+        )
+        if ferr or not local_file:
+            ltx_submit_store.update_item(iid, status="failed", error=ferr or "未找到离线完成文件")
+            return True
+
+        probe, _perr = frame_probe.probe_video(local_file)
+        out_dir = os.path.join(ltx_submit_store.SUBMIT_FRAMES_DIR, iid)
+        frames, corners, xerr = frame_probe.extract_frames(
+            local_file,
+            out_dir,
+            duration=float(probe.get("duration") or 0.0),
+        )
+        if cfg.get("AUTO_CLEAN_OFFLINE", True):
+            ok_del, how = frame_probe.cleanup_temp_file(local_file, local_dir, client=cli, cd2_offline_dir=off_dir)
+            if not ok_del:
+                logger.warning(f"📮 [投稿] {fh} 清理临时离线文件失败: {how}")
+
+        if xerr:
+            ltx_submit_store.update_item(iid, status="failed", error=xerr, probe=probe)
+            return True
+
+        ltx_submit_store.update_item(
+            iid,
+            status="ready_review",
+            frames=frames,
+            corners=corners,
+            probe=probe,
+            decision={
+                "is_4k": bool(probe.get("is_4k", False)),
+                "is_60fps": bool(probe.get("is_60fps", False)),
+            },
+            error="",
+        )
+        logger.info(
+            f"📮 [投稿] {fh} 抽帧完成（{len(frames)} 帧，4K={probe.get('is_4k')}, 60帧={probe.get('is_60fps')}），等待人工审核。"
+        )
+    except Exception as e:  # noqa: BLE001
+        ltx_submit_store.update_item(iid, status="failed", error=f"离线抽帧异常: {e}")
+    return True
+
+
+def _worker_tick() -> bool:
+    paused, reason = ltx_submit_store.is_paused()
+    if paused:
+        _set_runtime(action=f"已熔断暂停：{reason or '手动暂停'}", current_id="", current_fanhao="")
+        return False
+
+    cfg = ltx_submit_store.current_submit_config()
+
+    # 1) 优先处理人工拍板的投稿队列
+    nxt_submit = ltx_submit_store.pop_next_by_status("queued_submit")
+    if nxt_submit:
+        if cfg.get("DRY_RUN", True) or _tg_ready(cfg):
+            return _process_submit(nxt_submit, cfg)
+        _set_runtime(action="等待 Telegram 登录后投稿", current_id="", current_fanhao="")
+        return False
+
+    # 2) 处理查重队列（TG 就绪时自动消化）
+    nxt_check = ltx_submit_store.pop_next_by_status("collected")
+    if nxt_check and _tg_ready(cfg):
+        return _process_check(nxt_check, cfg)
+
+    # 3) 处理离线抽帧队列（CD2 就绪时自动消化）
+    nxt_prev = ltx_submit_store.pop_next_by_status("need_preview")
+    if nxt_prev and _cd2_ready(cfg):
+        return _process_preview(nxt_prev, cfg)
+
+    _set_runtime(action="空闲", current_id="", current_fanhao="")
+    return False
+
+
+def _worker_loop() -> None:
+    logger.info("📮 [投稿] 流水线 Worker 线程已启动。")
+    while not _stop_event.is_set():
+        did = False
+        try:
+            did = _worker_tick()
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"📮 [投稿] Worker 异常: {e}")
+        if not did:
+            _wake_event.wait(3.0)
+            _wake_event.clear()
+    logger.info("📮 [投稿] 流水线 Worker 线程已停止。")
+
+
+def start_worker() -> None:
+    global _worker_thread
+    with _worker_lock:
+        if _worker_thread and _worker_thread.is_alive():
+            return
+        _stop_event.clear()
+        _worker_thread = threading.Thread(target=_worker_loop, name="ltx-submit-worker", daemon=True)
+        _worker_thread.start()
+
+
+def stop_worker() -> None:
+    _stop_event.set()
+    _wake_event.set()
+
+
+def trigger_crawl_async(force: bool = False, max_pages: int | None = None) -> tuple[bool, str]:
+    with _status_lock:
+        if _runtime.get("crawling"):
+            return False, "已有巡检任务正在运行"
+        _runtime["crawling"] = True
+        _runtime["action"] = "正在巡检 JavDB"
+
+    def _run():
+        try:
+            cfg = ltx_submit_store.current_submit_config()
+            res = javdb_crawler.crawl_entries(cfg, force=force, max_pages=max_pages)
+            _set_runtime(last_crawl_at=time.time(), last_crawl_result=res)
+            if res.get("added"):
+                wake_worker()
+        except Exception as e:  # noqa: BLE001
+            _set_runtime(last_crawl_at=time.time(), last_crawl_result={"ok": False, "error": str(e), "added": 0})
+            logger.error(f"📮 [投稿] JavDB 巡检异常: {e}")
+        finally:
+            _set_runtime(crawling=False, action="空闲")
+
+    threading.Thread(target=_run, name="ltx-submit-crawl", daemon=True).start()
+    return True, ""

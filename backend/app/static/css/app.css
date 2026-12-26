@@ -4202,3 +4202,244 @@ html[data-theme="light"] .ms-opt.is-checked .ms-opt-box::after {
 @media (min-width: 3500px) and (min-height: 1850px) {
   :root { --ui-scale: 1.54; }
 }
+
+/* ---------------- LTX 频道投稿 ---------------- */
+.ltx-submit-bar-card {
+  padding: 10px 14px;
+}
+.ltx-submit-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.ltx-submit-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.ltx-submit-action-text {
+  font-size: 12.5px;
+  color: var(--text-dim);
+  margin-left: 4px;
+}
+.ltx-submit-bar-ops {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.ltx-submit-subtabs {
+  display: inline-flex;
+  gap: 4px;
+  margin-right: 4px;
+}
+.ltx-submit-subtabs .is-active {
+  color: var(--pink-soft);
+  border-color: var(--pink);
+  background: rgba(236, 72, 153, 0.14);
+}
+.ltx-submit-alert {
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  color: var(--red-text, #f87171);
+  background: rgba(248, 113, 113, 0.12);
+  border: 1px solid rgba(248, 113, 113, 0.35);
+}
+.ltx-submit-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.ltx-submit-shortcuts-tip {
+  font-size: 12px;
+  color: var(--text-faint);
+  margin-bottom: 10px;
+}
+.ltx-submit-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  gap: 12px;
+}
+.ltx-submit-card {
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 10px;
+  padding: 12px;
+  background: rgba(148, 163, 184, 0.04);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ltx-submit-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ltx-submit-card-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ltx-submit-card-links {
+  display: flex;
+  gap: 4px;
+}
+.ltx-submit-size {
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
+.ltx-submit-fname {
+  font-size: 12px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ltx-submit-err {
+  font-size: 12px;
+  color: var(--red-text, #f87171);
+  background: rgba(248, 113, 113, 0.1);
+  padding: 5px 8px;
+  border-radius: 6px;
+}
+.ltx-submit-frames,
+.ltx-submit-corners {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+}
+.ltx-submit-frames[hidden],
+.ltx-submit-corners[hidden] {
+  display: none;
+}
+.ltx-submit-frame-btn {
+  position: relative;
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  border-radius: 6px;
+  overflow: hidden;
+  padding: 0;
+  background: #000;
+  cursor: zoom-in;
+  aspect-ratio: 16 / 9;
+}
+.ltx-submit-frame-btn img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.ltx-submit-frame-btn span {
+  position: absolute;
+  left: 4px;
+  top: 4px;
+  font-size: 11px;
+  color: #fff;
+  background: rgba(0, 0, 0, 0.62);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.ltx-submit-no-frames {
+  padding: 18px 10px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-faint);
+  border: 1px dashed rgba(148, 163, 184, 0.28);
+  border-radius: 8px;
+}
+.ltx-submit-flags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+.ltx-submit-mini-input {
+  flex: 1 1 110px;
+  min-width: 90px;
+  padding: 4px 7px;
+  font-size: 12px;
+}
+.ltx-submit-ops {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ltx-submit-cfg-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+  gap: 12px;
+}
+.ltx-submit-login-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+.ltx-submit-login-row[hidden] {
+  display: none;
+}
+.ltx-submit-inline-input {
+  flex: 1 1 160px;
+  min-width: 120px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+}
+.ltx-submit-qr-box {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 10px;
+  background: rgba(148, 163, 184, 0.08);
+  text-align: center;
+}
+.ltx-submit-qr-box img {
+  width: 210px;
+  height: 210px;
+  background: #fff;
+  padding: 8px;
+  border-radius: 8px;
+}
+.ltx-submit-qr-box p {
+  font-size: 12px;
+  color: var(--text-dim);
+  margin: 8px 0 0;
+}
+.ltx-submit-hint {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+.ltx-submit-check {
+  margin-top: 8px;
+}
+.ltx-submit-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
+.ltx-submit-full-field {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ltx-submit-lightbox-card {
+  max-width: min(92vw, 1280px);
+}
+.ltx-submit-lightbox-body {
+  text-align: center;
+}
+.ltx-submit-lightbox-body img {
+  max-width: 100%;
+  max-height: 78vh;
+  border-radius: 8px;
+}

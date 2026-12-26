@@ -72,6 +72,9 @@
           <button type="button" class="nav-subitem subnav-item is-active" data-ltx-tab="task" role="tab" aria-selected="true">
             <span class="nav-icon">🎯</span><span class="nav-label">扫描与候选</span>
           </button>
+          <button type="button" class="nav-subitem subnav-item" data-ltx-tab="submit" role="tab" aria-selected="false">
+            <span class="nav-icon">📮</span><span class="nav-label">频道投稿</span>
+          </button>
           <button type="button" class="nav-subitem subnav-item" data-ltx-tab="settings" role="tab" aria-selected="false">
             <span class="nav-icon">⚙️</span><span class="nav-label">媒体库策略</span>
           </button>
@@ -490,6 +493,216 @@
             </div>
           </div>
           </div><!-- /ltx-pane task -->
+
+          <div class="ltx-pane" data-ltx-pane="submit" hidden>
+            <div class="card ltx-submit-bar-card">
+              <div class="ltx-submit-bar">
+                <div class="ltx-submit-badges">
+                  <span class="ltx-badge" id="ltxs-tg-badge">TG: 未登录</span>
+                  <span class="ltx-badge" id="ltxs-cd2-badge">CD2: 未配置</span>
+                  <span class="ltx-badge" id="ltxs-mode-badge">演练模式</span>
+                  <span class="ltx-badge" id="ltxs-daily-badge">今日 0/30</span>
+                  <span class="ltx-submit-action-text" id="ltxs-worker-action">空闲</span>
+                </div>
+                <div class="ltx-submit-bar-ops">
+                  <div class="ltx-submit-subtabs" role="tablist" aria-label="频道投稿子视图">
+                    <button type="button" class="btn btn-ghost btn-sm is-active" data-ltxs-view="queue">🖼️ 审图队列</button>
+                    <button type="button" class="btn btn-ghost btn-sm" data-ltxs-view="config">⚙️ 投稿配置</button>
+                  </div>
+                  <button type="button" class="btn btn-ghost btn-sm" id="ltxs-import-btn">➕ 补录链接</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="ltxs-crawl-btn">🔍 立即巡检</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="ltxs-pause-btn">⏸️ 暂停</button>
+                </div>
+              </div>
+              <div class="ltx-submit-alert" id="ltxs-alert" hidden></div>
+            </div>
+
+            <!-- 审图队列 -->
+            <div id="ltxs-view-queue">
+              <div class="card">
+                <div class="ltx-submit-filter-row">
+                  <div class="ltx-search-wrap">
+                    <span class="ltx-search-ico" aria-hidden="true">🔍</span>
+                    <input type="text" id="ltxs-search" class="ltx-search" placeholder="搜索番号 / 文件名...">
+                  </div>
+                  <div class="ltx-counts ltx-pill-bar" id="ltxs-pills" role="tablist" aria-label="投稿状态筛选"></div>
+                  <span class="ltx-toolbar-spacer"></span>
+                  <button type="button" class="btn btn-ghost btn-sm" id="ltxs-refresh-btn">🔄 刷新</button>
+                </div>
+                <div class="ltx-submit-shortcuts-tip">
+                  快捷键（待审核视图且未在输入框时）：<code>1</code> 无水印投稿 · <code>2</code> 98T水印跳过 · <code>3</code> 忽略（默认作用于当前列表第一张待审卡片）
+                </div>
+                <div id="ltxs-items-box" class="ltx-submit-grid">
+                  <div class="empty-hint">暂无投稿队列条目。先完成配置后点击「立即巡检」或「补录链接」。</div>
+                </div>
+                <div class="ltx-wall-foot">
+                  <div class="ltx-sync-meta" id="ltxs-meta"></div>
+                  <div class="ltx-pager" id="ltxs-pager" hidden></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 投稿配置 -->
+            <div id="ltxs-view-config" hidden>
+              <div class="ltx-submit-cfg-grid">
+                <div class="card">
+                  <div class="card-head">
+                    <h2>📱 Telegram 账号与投稿机器人</h2>
+                    <div class="head-tools">
+                      <span class="status-msg" id="ltxs-tg-status-msg"></span>
+                      <button type="button" class="btn btn-ghost btn-sm" id="ltxs-tg-logout-btn" hidden>退出登录</button>
+                    </div>
+                  </div>
+                  <div class="field-grid">
+                    <label class="field">
+                      <span>API ID</span>
+                      <input type="text" id="ltxs-tg-api-id" placeholder="如 12345678">
+                    </label>
+                    <label class="field">
+                      <span>API Hash</span>
+                      <input type="password" id="ltxs-tg-api-hash" autocomplete="off" placeholder="留空或保持打码表示沿用旧值">
+                    </label>
+                    <label class="field">
+                      <span>投稿 Bot 用户名</span>
+                      <input type="text" id="ltxs-tg-bot" placeholder="如 @ltx_submit_bot">
+                    </label>
+                    <label class="field">
+                      <span>代理地址（TG 与 JavDB 共用）</span>
+                      <input type="text" id="ltxs-proxy-url" placeholder="如 socks5://192.168.6.2:7890 或 http://...">
+                    </label>
+                  </div>
+                  <div class="ltx-submit-login-row">
+                    <button type="button" class="btn btn-primary btn-sm" id="ltxs-tg-qr-btn">📷 扫码登录 TG</button>
+                    <input type="text" id="ltxs-tg-phone" class="ltx-submit-inline-input" placeholder="手机号（可选，如 +86138...）">
+                    <button type="button" class="btn btn-ghost btn-sm" id="ltxs-tg-phone-btn">发验证码</button>
+                  </div>
+                  <div class="ltx-submit-login-row" id="ltxs-tg-code-row" hidden>
+                    <input type="text" id="ltxs-tg-code" class="ltx-submit-inline-input" placeholder="输入 Telegram 验证码">
+                    <button type="button" class="btn btn-primary btn-sm" id="ltxs-tg-code-btn">提交验证码</button>
+                  </div>
+                  <div class="ltx-submit-login-row" id="ltxs-tg-2fa-row" hidden>
+                    <input type="password" id="ltxs-tg-2fa" class="ltx-submit-inline-input" placeholder="输入两步验证（2FA）密码">
+                    <button type="button" class="btn btn-primary btn-sm" id="ltxs-tg-2fa-btn">提交 2FA</button>
+                  </div>
+                  <div id="ltxs-tg-qr-box" class="ltx-submit-qr-box" hidden>
+                    <img id="ltxs-tg-qr-img" alt="Telegram 登录二维码">
+                    <p>打开手机 Telegram → 设置 → 设备 → 链接桌面设备，扫描上方二维码。</p>
+                  </div>
+                </div>
+
+                <div class="card">
+                  <div class="card-head">
+                    <h2>☁️ CloudDrive2 离线与本地抽帧</h2>
+                    <div class="head-tools">
+                      <span class="status-msg" id="ltxs-cd2-msg"></span>
+                      <button type="button" class="btn btn-ghost btn-sm" id="ltxs-cd2-test-btn">🧪 测试 CD2 与目录</button>
+                    </div>
+                  </div>
+                  <div class="field-grid">
+                    <label class="field">
+                      <span>CD2 地址</span>
+                      <input type="text" id="ltxs-cd2-base" placeholder="如 http://192.168.6.2:19798">
+                    </label>
+                    <label class="field">
+                      <span>CD2 离线目标目录（网盘逻辑路径）</span>
+                      <input type="text" id="ltxs-cd2-dir" placeholder="如 /115open/LTX投稿临时">
+                    </label>
+                    <label class="field">
+                      <span>CD2 账号</span>
+                      <input type="text" id="ltxs-cd2-user" placeholder="留空表示使用 API Token">
+                    </label>
+                    <label class="field">
+                      <span>CD2 密码</span>
+                      <input type="password" id="ltxs-cd2-pass" autocomplete="off" placeholder="留空或保持打码表示沿用旧值">
+                    </label>
+                    <label class="field">
+                      <span>CD2 API Token（可选，优先于账号密码）</span>
+                      <input type="password" id="ltxs-cd2-token" autocomplete="off" placeholder="留空或保持打码表示沿用旧值">
+                    </label>
+                    <label class="field">
+                      <span>离线等待超时（秒）</span>
+                      <input type="number" id="ltxs-offline-wait" min="15" max="1800" value="180">
+                    </label>
+                  </div>
+                  <div class="ltx-submit-hint" id="ltxs-mount-preview">本地挂载抽帧目录：尚未配置</div>
+                  <label class="skill-check ltx-submit-check">
+                    <input type="checkbox" id="ltxs-auto-clean" checked>
+                    <span>抽帧完成后自动删除挂载目录中的临时离线视频</span>
+                  </label>
+                </div>
+
+                <div class="card">
+                  <div class="card-head">
+                    <h2>🔎 JavDB 巡检采集</h2>
+                  </div>
+                  <div class="field-grid">
+                    <label class="field">
+                      <span>JavDB 域名（支持镜像）</span>
+                      <input type="text" id="ltxs-javdb-base" placeholder="https://javdb.com">
+                    </label>
+                    <label class="field">
+                      <span>巡检 Cron（5 段，留空关闭定时）</span>
+                      <input type="text" id="ltxs-javdb-cron" placeholder="如 0 */4 * * *">
+                    </label>
+                    <label class="field">
+                      <span>每次最多翻页数</span>
+                      <input type="number" id="ltxs-javdb-pages" min="1" max="20" value="3">
+                    </label>
+                    <label class="field">
+                      <span>排除文件名关键字（逗号分隔，可选）</span>
+                      <input type="text" id="ltxs-exclude-kw" placeholder="如 98t@">
+                    </label>
+                  </div>
+                  <label class="field ltx-submit-full-field">
+                    <span>巡检入口网址（每行一条）</span>
+                    <textarea id="ltxs-javdb-entries" rows="2" placeholder="https://javdb.com/search?from_recent=1&amp;q=LTX"></textarea>
+                  </label>
+                  <label class="field ltx-submit-full-field">
+                    <span>JavDB Cookie（可选，若未登录看不到 ED2K 请填写）</span>
+                    <input type="password" id="ltxs-javdb-cookie" autocomplete="off" placeholder="留空或保持打码表示沿用旧值">
+                  </label>
+                </div>
+
+                <div class="card">
+                  <div class="card-head">
+                    <h2>🛡️ 风控与运行模式</h2>
+                    <div class="head-tools">
+                      <span class="status-msg" id="ltxs-save-msg"></span>
+                      <button type="button" class="btn btn-primary btn-sm" id="ltxs-save-btn">💾 保存投稿配置</button>
+                    </div>
+                  </div>
+                  <div class="field-grid">
+                    <label class="field">
+                      <span>步骤最小间隔（秒）</span>
+                      <input type="number" id="ltxs-delay-min" step="0.5" min="0" max="30" value="1.5">
+                    </label>
+                    <label class="field">
+                      <span>步骤最大间隔（秒）</span>
+                      <input type="number" id="ltxs-delay-max" step="0.5" min="0" max="60" value="3.0">
+                    </label>
+                    <label class="field">
+                      <span>相邻投稿间隔（秒）</span>
+                      <input type="number" id="ltxs-submit-gap" min="0" max="600" value="20">
+                    </label>
+                    <label class="field">
+                      <span>每日投稿上限</span>
+                      <input type="number" id="ltxs-daily-limit" min="1" max="500" value="30">
+                    </label>
+                  </div>
+                  <div class="ltx-submit-checks">
+                    <label class="skill-check">
+                      <input type="checkbox" id="ltxs-dry-run" checked>
+                      <span>演练模式（Dry Run：开启时点击投稿不会真正发给 Bot）</span>
+                    </label>
+                    <label class="skill-check">
+                      <input type="checkbox" id="ltxs-enabled">
+                      <span>启用定时巡检（关闭时仍可手动巡检、补录和审图投稿）</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div><!-- /ltx-pane submit -->
         </section>
 
         <!-- ---------- 视图：洗版配置 ---------- -->
@@ -1014,6 +1227,39 @@
     </div>
   </template>
 
+  <!-- 频道投稿：补录 JavDB 详情页弹窗 -->
+  <div class="modal" id="ltxs-import-modal" hidden>
+    <div class="modal-card modal-card-sm">
+      <div class="modal-head">
+        <h3>➕ 手动补录 JavDB 链接</h3>
+        <button type="button" class="btn btn-ghost btn-xs" id="ltxs-import-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="view-tip">粘贴 JavDB 影片详情页链接（例如 <code>https://javdb.com/v/D29DZa</code>），系统会自动抓取其中带 <code>LTX</code> 的 ED2K 并送入查重队列。</p>
+        <input type="text" id="ltxs-import-url" placeholder="https://javdb.com/v/...">
+        <span class="status-msg" id="ltxs-import-msg"></span>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn btn-ghost btn-sm" id="ltxs-import-cancel">取消</button>
+        <button type="button" class="btn btn-primary btn-sm" id="ltxs-import-confirm">抓取入队</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 频道投稿：帧大图灯箱 -->
+  <div class="modal" id="ltxs-lightbox" hidden>
+    <div class="modal-card ltx-submit-lightbox-card">
+      <div class="modal-head">
+        <h3 id="ltxs-lightbox-title">抽帧预览</h3>
+        <button type="button" class="btn btn-ghost btn-xs" id="ltxs-lightbox-close">✕</button>
+      </div>
+      <div class="modal-body ltx-submit-lightbox-body">
+        <img id="ltxs-lightbox-img" alt="抽帧原图预览">
+      </div>
+    </div>
+  </div>
+
   <script src="{{ url_for('static', filename='js/app.js') }}?v={{ asset_ver }}"></script>
+  <script src="{{ url_for('static', filename='js/ltx_submit.js') }}?v={{ asset_ver }}"></script>
 </body>
 </html>

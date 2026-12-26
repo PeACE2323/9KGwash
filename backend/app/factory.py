@@ -10,6 +10,7 @@ from . import config
 from .logging_setup import setup_logging
 from .routers.deliver_api import bp as deliver_bp
 from .routers.ltx_api import bp as ltx_bp
+from .routers.ltx_submit_api import bp as ltx_submit_bp
 from .routers.main import VERSION_LABEL, bp
 
 
@@ -68,7 +69,7 @@ def _start_deliver_watcher() -> None:
 
 
 def _start_ltx_scheduler() -> None:
-    """启动 LTX 定时扫描线程（daemon）。"""
+    """启动 LTX 定时扫描线程与频道投稿后台线程（daemon）。"""
     try:
         from .services import ltx_store
 
@@ -77,6 +78,16 @@ def _start_ltx_scheduler() -> None:
         from .logging_setup import logger
 
         logger.error(f"🧩 LTX 定时线程启动失败: {e}")
+
+    try:
+        from .services import ltx_submit_pipeline, ltx_submit_store
+
+        ltx_submit_store.start_scheduler()
+        ltx_submit_pipeline.start_worker()
+    except Exception as e:  # noqa: BLE001
+        from .logging_setup import logger
+
+        logger.error(f"📮 频道投稿后台线程启动失败: {e}")
 
 
 def create_app() -> Flask:
@@ -88,7 +99,7 @@ def create_app() -> Flask:
 
     @app.after_request
     def _no_stale_cache(resp):
-        if request.path.startswith("/api/ltx/cover/"):
+        if request.path.startswith("/api/ltx/cover/") or request.path.startswith("/api/ltx/submit/frame/"):
             return resp
         if request.path.startswith("/static/"):
             resp.headers["Cache-Control"] = "no-cache, must-revalidate, max-age=0"
@@ -103,6 +114,7 @@ def create_app() -> Flask:
     app.register_blueprint(bp)
     app.register_blueprint(deliver_bp)
     app.register_blueprint(ltx_bp)
+    app.register_blueprint(ltx_submit_bp)
 
     if os.environ.get("XIBAN_PRINT_BANNER", "1") != "0":
         _print_banner()

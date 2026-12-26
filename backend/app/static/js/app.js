@@ -4213,9 +4213,9 @@
     await refreshLtxItems();
   }
 
-  /* LTX 二级目录：任务 / 设置，二选一显示，选择记在 localStorage */
+  /* LTX 二级目录：任务 / 频道投稿 / 设置，三选一显示，选择记在 localStorage */
   function switchLtxTab(name) {
-    const tab = name === "settings" ? "settings" : "task";
+    const tab = name === "settings" ? "settings" : (name === "submit" ? "submit" : "task");
     state.ltxTab = tab;
     document.querySelectorAll("#ltx-subnav .subnav-item").forEach((btn) => {
       const on = btn.dataset.ltxTab === tab;
@@ -4227,6 +4227,9 @@
     });
     if ($("ltx-task-toolbar")) $("ltx-task-toolbar").hidden = tab !== "task";
     syncLtxStatusStrip();
+    if (window.LtxSubmit && typeof window.LtxSubmit.onTabChange === "function") {
+      window.LtxSubmit.onTabChange(tab === "submit");
+    }
     try {
       localStorage.setItem("xiban.ltxTab", tab);
     } catch (e) {

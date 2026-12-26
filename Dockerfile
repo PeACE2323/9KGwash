@@ -34,9 +34,9 @@ ARG BUILD_TIME=""
 ENV XIBAN_BUILD_COMMIT=${BUILD_COMMIT} \
     XIBAN_BUILD_TIME=${BUILD_TIME}
 
-# tzdata：保证日志时间与宿主机一致（可用 TZ 覆盖）；ca-certificates：Webhook HTTPS 调用
+# tzdata：保证日志时间与宿主机一致（可用 TZ 覆盖）；ca-certificates：Webhook HTTPS 调用；ffmpeg：频道投稿抽帧与视频探测
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends tzdata ca-certificates \
+    && apt-get install -y --no-install-recommends tzdata ca-certificates ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /opt/venv /opt/venv
