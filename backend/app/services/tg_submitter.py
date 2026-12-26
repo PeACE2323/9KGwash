@@ -129,6 +129,13 @@ def detect_risk_or_ban(text: str) -> str:
                 return ""
             if "若被举报" in body and "核实违规" in body:
                 continue
+            # 同账号取链额度不足提示（投稿反而赚取额度），不是风控或封禁
+            if kw == "额度不足" and (
+                "成功投稿可获得额度" in body
+                or "未扣额度" in body
+                or ("本次需" in body and "剩余额度" in body)
+            ):
+                continue
             return f"Bot 返回疑似风控/限制文案（命中「{kw}」）"
     return ""
 
@@ -188,9 +195,16 @@ _NEED_FANHAO_KEYWORDS = (
 )
 
 
-def parse_check_reply(text: str, buttons=None, fanhao: str = "") -> dict:
+def parse_check_reply(
+    text: str,
+    buttons=None,
+    fanhao: str = "",
+    *,
+    expect_fanhao_status: bool = False,
+) -> dict:
     """解析图 1 / 图 2 风格的「ED2K 查重」或「番号状态」回复。
 
+    ``expect_fanhao_status=True`` 时仅匹配「番号状态」面板，忽略纯「ED2K 查重」消息。
     返回 ``{"matched": bool, "can_submit": bool, "need_fanhao": bool, "fatal_error": str, "reason": str, "risk": str}``。
     """
     body = str(text or "")
@@ -218,7 +232,10 @@ def parse_check_reply(text: str, buttons=None, fanhao: str = "") -> dict:
             "risk": "",
         }
 
-    is_check_msg = ("ED2K 查重" in body) or ("ED2K查重" in body) or ("番号状态" in body)
+    if expect_fanhao_status:
+        is_check_msg = "番号状态" in body
+    else:
+        is_check_msg = ("ED2K 查重" in body) or ("ED2K查重" in body) or ("番号状态" in body)
     if not is_check_msg:
         return {
             "matched": False,
@@ -232,7 +249,7 @@ def parse_check_reply(text: str, buttons=None, fanhao: str = "") -> dict:
     # 若指定了番号且消息明确写着别的番号，判定为不匹配（防串台）
     if fanhao:
         target = _norm_fanhao(fanhao)
-        m_code = re.search(r"([A-Za-z]{2,10}-\d{2,6}(?:-\d+)?)\s*[·・]\s*番号状态", body)
+        m_code = re.search(r"([A-Za-z0-9]{1,12}(?:-[A-Za-z0-9]+)+)\s*[·・]\s*番号状态", body)
         if m_code and _norm_fanhao(m_code.group(1)) != target:
             return {
                 "matched": False,
@@ -666,13 +683,22 @@ class _TGManager:
 class _TelethonTransport:
     """将 Telethon 异步消息收发/点击包装成同步阻塞接口，便于与 Mock Transport 统一。"""
 
-    def __init__(self, manager: _TGManager, cfg: dict, bot_username: str) -> None:
+    def __init__(self, manager: _TGManager, cfg: dict, bot_username: str, *, poll_interval: float = 1.0) -> None:
         self._mgr = manager
         self._cfg = dict(cfg)
         self._bot_username = bot_username
         self._entity = None
         self._cursor_id = 0
         self._last_msg = None
+        self._poll_interval = max(0.01, float(poll_interval))
+        self._edit_watch_id: int | None = None
+        self._edit_watch_sig: tuple[str, tuple[str, ...]] | None = None
+
+    @staticmethod
+    def _msg_sig(msg_obj) -> tuple[str, tuple[str, ...]]:
+        text = str(getattr(msg_obj, "raw_text", "") or getattr(msg_obj, "text", "") or "")
+        btns = tuple(_flatten_buttons(getattr(msg_obj, "buttons", None)))
+        return (text, btns)
 
     async def _ensure_ready(self):
         client = await self._mgr._get_or_create_client(self._cfg)  # noqa: SLF001
@@ -689,6 +715,10 @@ class _TelethonTransport:
         client = await self._ensure_ready()
         sent = await client.send_message(self._entity, text)
         self._cursor_id = max(self._cursor_id, int(sent.id))
+        # 发送新文本后严格等待后续新消息，禁止重读上一条 _last_msg 或继续监听旧消息编辑
+        self._last_msg = None
+        self._edit_watch_id = None
+        self._edit_watch_sig = None
 
     async def _click(self, msg_obj, btn_text: str) -> None:
         client = await self._ensure_ready()
@@ -699,6 +729,13 @@ class _TelethonTransport:
         fresh = await client.get_messages(self._entity, ids=target_msg.id)
         if fresh is not None:
             target_msg = fresh
+        # 推进游标到最新消息，避免点击前到达的无关消息被误当成点击响应
+        latest = await client.get_messages(self._entity, limit=1)
+        if latest:
+            self._cursor_id = max(self._cursor_id, int(latest[0].id))
+        # 记录点击前快照，仅在该消息发生原地编辑变化时才允许放行
+        self._edit_watch_id = int(target_msg.id)
+        self._edit_watch_sig = self._msg_sig(target_msg)
         await target_msg.click(text=btn_text)
 
     async def _wait_reply(self, predicate, timeout: float = 25.0) -> dict | None:
@@ -707,24 +744,33 @@ class _TelethonTransport:
         seen_sigs: dict[int, tuple[str, tuple[str, ...]]] = {}
         while time.monotonic() < deadline:
             msgs = await client.get_messages(self._entity, limit=8)
-            # 从旧到新检查；支持 Bot 编辑原消息（如选中水印后原地刷出 ✅）
+            # 从旧到新检查；仅放行新消息，或点击按钮后发生原地编辑变化的目标消息
             for m in reversed(list(msgs)):
                 if getattr(m, "out", False):
                     continue
-                if int(m.id) < self._cursor_id and m.id != getattr(self._last_msg, "id", -1):
+                mid = int(m.id)
+                sig = self._msg_sig(m)
+                is_new = mid > self._cursor_id
+                is_edited = (
+                    self._edit_watch_id is not None
+                    and mid == self._edit_watch_id
+                    and sig != self._edit_watch_sig
+                )
+                if not is_new and not is_edited:
                     continue
-                text = str(getattr(m, "raw_text", "") or getattr(m, "text", "") or "")
-                btns = _flatten_buttons(getattr(m, "buttons", None))
-                sig = (text, tuple(btns))
-                if seen_sigs.get(int(m.id)) == sig:
+                if seen_sigs.get(mid) == sig:
                     continue
-                seen_sigs[int(m.id)] = sig
+                seen_sigs[mid] = sig
+                text, btns_tuple = sig
+                btns = list(btns_tuple)
                 if predicate(text, btns):
                     self._last_msg = m
-                    if int(m.id) > self._cursor_id:
-                        self._cursor_id = int(m.id)
-                    return {"id": int(m.id), "text": text, "buttons": btns, "_raw": m}
-            await asyncio.sleep(1.0)
+                    if mid > self._cursor_id:
+                        self._cursor_id = mid
+                    self._edit_watch_id = None
+                    self._edit_watch_sig = None
+                    return {"id": mid, "text": text, "buttons": btns, "_raw": m}
+            await asyncio.sleep(self._poll_interval)
         return None
 
     def send_text(self, text: str) -> None:
@@ -801,6 +847,14 @@ def _resolve_item_fanhao(item: dict) -> str:
         parsed_fh = fanhao_svc.parse_fanhao_info(val)
         if isinstance(parsed_fh, tuple) and parsed_fh and parsed_fh[0]:
             return str(parsed_fh[0]).strip().upper()
+    ed2k_info = javdb_crawler.parse_ed2k(str(item.get("ed2k") or "").strip())
+    if ed2k_info:
+        for val in (ed2k_info.get("raw_filename"), ed2k_info.get("filename")):
+            if not val:
+                continue
+            parsed_fh = fanhao_svc.parse_fanhao_info(str(val))
+            if isinstance(parsed_fh, tuple) and parsed_fh and parsed_fh[0]:
+                return str(parsed_fh[0]).strip().upper()
     return ""
 
 
@@ -887,7 +941,10 @@ def _bot_check_flow(tr, item: dict, cfg: dict, timeout: float = 25.0) -> dict:
     _sleep_step(cfg)
     tr.send_text(code)
 
-    r2 = tr.wait_for(_pred, timeout=timeout)
+    def _pred_fanhao(text: str, btns: list[str]) -> bool:
+        return parse_check_reply(text, btns, fanhao=code, expect_fanhao_status=True)["matched"]
+
+    r2 = tr.wait_for(_pred_fanhao, timeout=timeout)
     if not r2:
         return {
             "ok": False,
@@ -898,7 +955,7 @@ def _bot_check_flow(tr, item: dict, cfg: dict, timeout: float = 25.0) -> dict:
             "risk": "",
             "fatal": True,
         }
-    p2 = parse_check_reply(r2.get("text", ""), r2.get("buttons", []), fanhao=code)
+    p2 = parse_check_reply(r2.get("text", ""), r2.get("buttons", []), fanhao=code, expect_fanhao_status=True)
     combined = (r1.get("text", "") or "") + "\n---\n" + (r2.get("text", "") or "")
     if p2.get("risk"):
         _trip_circuit(p2["risk"])
@@ -918,6 +975,16 @@ def _bot_check_flow(tr, item: dict, cfg: dict, timeout: float = 25.0) -> dict:
             "parsed": p2,
             "bot_reply": combined,
             "reason": p2["fatal_error"],
+            "risk": "",
+            "fatal": True,
+        }
+    if p2.get("need_fanhao"):
+        return {
+            "ok": False,
+            "reply": r2,
+            "parsed": p2,
+            "bot_reply": combined,
+            "reason": f"已补发番号 {code}，但 Bot 仍未能确定唯一番号",
             "risk": "",
             "fatal": True,
         }
@@ -1102,14 +1169,15 @@ def submit_item_with_bot(
                 btn_wm = find_button_text(cur["buttons"], "无水印")
                 if not btn_wm:
                     return {"ok": False, "status": "failed", "reason": "步骤5缺少「无水印」按钮", "bot_reply": cur["text"], "dry_run": False}
-                tr.click_button(cur, btn_wm)
-                r_wm = tr.wait_for(lambda t, b: ("核对投稿番号" in t and "无水印" in t) or bool(detect_risk_or_ban(t)), timeout=timeout)
-                if r_wm:
-                    risk = detect_risk_or_ban(r_wm["text"])
-                    if risk:
-                        _trip_circuit(risk)
-                        return {"ok": False, "status": "failed", "reason": risk, "bot_reply": r_wm["text"], "dry_run": False}
-                    cur = r_wm
+                if "✅" not in btn_wm and "☑" not in btn_wm:
+                    tr.click_button(cur, btn_wm)
+                    r_wm = tr.wait_for(lambda t, b: ("核对投稿番号" in t and "无水印" in t) or bool(detect_risk_or_ban(t)), timeout=timeout)
+                    if r_wm:
+                        risk = detect_risk_or_ban(r_wm["text"])
+                        if risk:
+                            _trip_circuit(risk)
+                            return {"ok": False, "status": "failed", "reason": risk, "bot_reply": r_wm["text"], "dry_run": False}
+                        cur = r_wm
             else:
                 btn_wm = find_button_text(cur["buttons"], "自定义水印")
                 if not btn_wm:

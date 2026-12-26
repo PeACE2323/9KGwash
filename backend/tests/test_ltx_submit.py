@@ -523,6 +523,225 @@ check(
     (res_sub_rm, tr_sub_cn_rm.sent),
 )
 
+# 回归：额度不足提示不误触发熔断 + expect_fanhao_status + _TelethonTransport 游标与原地编辑
+quota_msg = "⚠️ 额度不足，本次需 1，剩余额度 0。成功投稿可获得额度。\n未扣额度。"
+check("取链「额度不足」提示不误触发风控熔断", tg_submitter.detect_risk_or_ban(quota_msg) == "")
+check(
+    "expect_fanhao_status=True 拒绝纯 ED2K 查重消息",
+    tg_submitter.parse_check_reply(fig1_ask_fh, ["🏠 返回面板"], fanhao="STARS-480", expect_fanhao_status=True)["matched"] is False,
+)
+stars_state_text = (
+    "📋 STARS-480 · 番号状态\n没查询到此稿\n\n"
+    "收录状态：暂未收录\n进行中：暂无"
+)
+p_stars_ok = tg_submitter.parse_check_reply(
+    stars_state_text, ["📮 进行投稿", "🏠 返回面板"], fanhao="STARS-480", expect_fanhao_status=True
+)
+check(
+    "expect_fanhao_status=True 正确匹配目标番号状态面板",
+    p_stars_ok["matched"] and p_stars_ok["can_submit"],
+    p_stars_ok,
+)
+p_stars_mismatch = tg_submitter.parse_check_reply(
+    "📋 300MIUM-999 · 番号状态\n没查询到此稿\n收录状态：暂未收录\n进行中：暂无",
+    ["📮 进行投稿"],
+    fanhao="STARS-480",
+    expect_fanhao_status=True,
+)
+check("番号状态正则兼容数字前缀并防串台", p_stars_mismatch["matched"] is False, p_stars_mismatch)
+check(
+    "_resolve_item_fanhao 可从仅含 ed2k 的条目提取番号",
+    tg_submitter._resolve_item_fanhao({  # noqa: SLF001
+        "ed2k": "ed2k://|file|avfan10.com@STARS-480_restored.mp4|7415651599|A95068EAB38030B9A28C9B37731DC4E2|/",
+    }) == "STARS-480",
+)
+
+stars_item = {
+    "id": "A95068EAB38030B9A28C9B37731DC4E2",
+    "ed2k": "ed2k://|file|avfan10.com@STARS-480_restored.mp4|7415651599|A95068EAB38030B9A28C9B37731DC4E2|/",
+    "javdb_url": "https://javdb.com/v/Stars480",
+    "fanhao": "STARS-480",
+    "decision": {"watermark": "none", "is_4k": False, "is_60fps": False, "is_cn_sub": False, "remark": ""},
+}
+tr_still_need_fh = _MockTransport([
+    {"text": fig1_ask_fh, "buttons": ["🏠 返回面板"]},
+    {"text": "📋 STARS-480 · 番号状态\n未能确定唯一番号，请直接发送番号查看影片状态。", "buttons": ["🏠 返回面板"]},
+])
+res_still_need = tg_submitter.check_item_with_bot(stars_item, live_cfg, transport=tr_still_need_fh)
+check(
+    "补发番号后仍返回 need_fanhao 时返回失败而非跳过",
+    (not res_still_need["ok"]) and ("未能确定唯一番号" in res_still_need["reason"]),
+    res_still_need,
+)
+
+
+class _FakeBtn:
+    def __init__(self, text):
+        self.text = text
+
+
+class _FakeMsg:
+    def __init__(self, client, msg_id, text, buttons=None, out=False):
+        self._client = client
+        self.id = msg_id
+        self.raw_text = text
+        self.text = text
+        self.buttons = [[_FakeBtn(b) for b in (buttons or [])]] if buttons else None
+        self.out = out
+
+    async def click(self, text=None):
+        await self._client._on_click(self, text)  # noqa: SLF001
+
+
+class _FakeTelethonClient:
+    def __init__(self, scenario):
+        self._scenario = scenario
+        self._next_id = 100
+        self.messages: list[_FakeMsg] = []
+        self.sent: list[str] = []
+        self.clicked: list[str] = []
+        self._pending_edits: list[tuple[int, int, str, list[str]]] = []
+        self._pending_replies: list[tuple[int, str, list[str]]] = []
+
+    def push_bot(self, text, buttons=None):
+        self._next_id += 1
+        m = _FakeMsg(self, self._next_id, text, buttons=buttons, out=False)
+        self.messages.append(m)
+        return m
+
+    async def is_user_authorized(self):
+        return True
+
+    async def get_entity(self, username):
+        return username
+
+    async def send_message(self, entity, text):
+        self.sent.append(text)
+        self._next_id += 1
+        m = _FakeMsg(self, self._next_id, text, out=True)
+        self.messages.append(m)
+        self._scenario["on_send"](self, text)
+        return m
+
+    async def get_messages(self, entity, limit=8, ids=None):
+        if ids is not None:
+            for m in self.messages:
+                if m.id == ids:
+                    return m
+            return None
+        # 每次轮询推进延迟到达的新消息与原地编辑（模拟 Bot 异步响应）
+        rem_edits = []
+        for ticks, mid, new_text, new_btns in self._pending_edits:
+            if ticks <= 0:
+                for m in self.messages:
+                    if m.id == mid:
+                        m.raw_text = new_text
+                        m.text = new_text
+                        m.buttons = [[_FakeBtn(b) for b in new_btns]] if new_btns else None
+                        break
+            else:
+                rem_edits.append((ticks - 1, mid, new_text, new_btns))
+        self._pending_edits = rem_edits
+
+        rem_replies = []
+        for ticks, r_text, r_btns in self._pending_replies:
+            if ticks <= 0:
+                self.push_bot(r_text, r_btns)
+            else:
+                rem_replies.append((ticks - 1, r_text, r_btns))
+        self._pending_replies = rem_replies
+
+        return list(reversed(self.messages[-limit:]))
+
+    async def _on_click(self, msg, btn_text):
+        self.clicked.append(btn_text)
+        self._scenario["on_click"](self, msg, btn_text)
+
+
+class _FakeTGMgr:
+    def __init__(self, fake_client):
+        self._fake_client = fake_client
+
+    async def _get_or_create_client(self, cfg):
+        return self._fake_client
+
+    def _run_coro(self, coro, timeout=60.0):
+        import asyncio
+        return asyncio.run(coro)
+
+
+def _make_stars_scenario():
+    def _on_send(cli: _FakeTelethonClient, text: str):
+        if text.startswith("ed2k://") and len(cli.sent) == 1:
+            cli.push_bot(fig1_ask_fh, ["🏠 返回面板"])
+        elif text == "STARS-480":
+            # 先穿插一条额度不足，再延迟 1 次轮询返回真正的番号状态面板
+            cli.push_bot(quota_msg, [])
+            cli._pending_replies.append((1, stars_state_text, ["📮 进行投稿", "🏠 返回面板"]))  # noqa: SLF001
+        elif text.startswith("https://javdb.com/"):
+            cli.push_bot(
+                "📋 核对投稿番号\n来源：搬运\n番号: STARS-480\n请选择水印情况。",
+                ["无水印", "98T 水印", "确认"],
+            )
+        elif text.startswith("ed2k://"):
+            cli.push_bot("✅ 投稿成功\n番号: STARS-480\nED2K 查重已通过。", ["继续投稿"])
+
+    def _on_click(cli: _FakeTelethonClient, msg: _FakeMsg, btn_text: str):
+        if "进行投稿" in btn_text:
+            cli.push_bot("📮 投稿\n请选择资源来源。", ["色花堂", "搬运"])
+        elif btn_text == "搬运":
+            cli.push_bot(p_fig2_rule, ["🏠 返回面板"])
+        elif btn_text == "无水印":
+            # 模拟点击后延迟 1 次轮询才原地编辑出 ✅ 无水印
+            cli._pending_edits.append((  # noqa: SLF001
+                1,
+                msg.id,
+                "📋 核对投稿番号\n来源：搬运\n番号: STARS-480\n水印: 无水印",
+                ["✅ 无水印", "98T 水印", "确认"],
+            ))
+        elif btn_text == "确认":
+            cli.push_bot("✅ 已确认番号: STARS-480\n请在 10 分钟内发送对应的完整 ED2K。", [])
+
+    return {"on_send": _on_send, "on_click": _on_click}
+
+
+ltx_submit_store.set_paused(False, "")
+_fc_chk = _FakeTelethonClient(_make_stars_scenario())
+_tr_chk_real = tg_submitter._TelethonTransport(_FakeTGMgr(_fc_chk), live_cfg, "bot", poll_interval=0.01)  # noqa: SLF001
+_res_fc_chk = tg_submitter.check_item_with_bot(stars_item, live_cfg, transport=_tr_chk_real, timeout=2.0)
+_paused_fc_chk, _ = ltx_submit_store.is_paused()
+check(
+    "_TelethonTransport 查重二段补发 STARS-480 不重读旧 ED2K 查重且忽略额度不足",
+    _res_fc_chk["ok"]
+    and _res_fc_chk["can_submit"]
+    and not _paused_fc_chk
+    and _fc_chk.sent == [
+        "ed2k://|file|avfan10.com@STARS-480_restored.mp4|7415651599|A95068EAB38030B9A28C9B37731DC4E2|/",
+        "STARS-480",
+    ]
+    and "STARS-480 · 番号状态" in _res_fc_chk["bot_reply"],
+    (_res_fc_chk, _fc_chk.sent, _paused_fc_chk),
+)
+
+_fc_sub = _FakeTelethonClient(_make_stars_scenario())
+_tr_sub_real = tg_submitter._TelethonTransport(_FakeTGMgr(_fc_sub), live_cfg, "bot", poll_interval=0.01)  # noqa: SLF001
+_res_fc_sub = tg_submitter.submit_item_with_bot(stars_item, live_cfg, transport=_tr_sub_real, timeout=2.0)
+_paused_fc_sub, _ = ltx_submit_store.is_paused()
+check(
+    "_TelethonTransport 完整投稿（含补发番号/额度不足忽略/原地编辑等待）成功",
+    _res_fc_sub["ok"]
+    and _res_fc_sub["status"] == "submitted"
+    and not _paused_fc_sub
+    and _fc_sub.sent == [
+        "ed2k://|file|avfan10.com@STARS-480_restored.mp4|7415651599|A95068EAB38030B9A28C9B37731DC4E2|/",
+        "STARS-480",
+        "https://javdb.com/v/Stars480",
+        "ed2k://|file|avfan10.com@STARS-480_restored.mp4|7415651599|A95068EAB38030B9A28C9B37731DC4E2|/",
+    ]
+    and _fc_sub.clicked == ["📮 进行投稿", "搬运", "无水印", "确认"],
+    (_res_fc_sub, _fc_sub.sent, _fc_sub.clicked, _paused_fc_sub),
+)
+
 # 严格单条闭环调度 & 全自动模式 3 分支
 ltx_submit_store.clear_state()
 ltx_submit_store.save_submit_config({
@@ -1353,7 +1572,7 @@ js_main = open(os.path.join(BASE, "app", "static", "js", "app.js"), "r", encodin
 js_sub = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), "r", encoding="utf-8").read()
 css = open(os.path.join(BASE, "app", "static", "css", "app.css"), "r", encoding="utf-8").read()
 
-check("版本号已升至 9.37.2", BASE_VERSION == "9.37.2", BASE_VERSION)
+check("版本号已升至 9.37.3", BASE_VERSION == "9.37.3", BASE_VERSION)
 check("HTML 保持恰有 3 个 class=\"progress\"", html.count('class="progress"') == 3, html.count('class="progress"'))
 check("HTML 含频道投稿子页签与面板", 'data-ltx-tab="submit"' in html and 'data-ltx-pane="submit"' in html)
 check("HTML 频道投稿队列含 card-fill、清空按钮与弹窗选项", "ltx-submit-queue-card" in html and 'id="ltxs-clear-btn"' in html and 'id="ltxs-clear-modal"' in html and 'id="ltxs-clear-fanhao"' in html and 'id="ltxs-fanhao-badge"' in html)
