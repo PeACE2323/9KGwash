@@ -11,14 +11,33 @@
     search: "",
     page: 1,
     pageSize: 12,
+    lastTotal: 0,
     items: [],
     counts: {},
+    fanhaoStats: {},
     paused: false,
     pollTimer: null,
     qrTimer: null,
     cfgLoaded: false,
     tgAuthorized: false,
   };
+
+  function currentPageSize() {
+    return st.filterStatus === "ready_review" ? 12 : 50;
+  }
+
+  function pillLabel(key) {
+    const hit = PILLS.find(([k]) => k === key);
+    return hit ? hit[1] : (key || "全部");
+  }
+
+  function fmtTimeShort(ts) {
+    const n = Number(ts || 0);
+    if (!n) return "-";
+    const d = new Date(n * 1000);
+    const p = (x) => String(x).padStart(2, "0");
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
 
   const STATUS_LABELS = {
     collected: "待查重",
@@ -174,6 +193,7 @@
   function renderStatus(data) {
     if (!data) return;
     st.counts = data.counts || st.counts;
+    if (data.fanhao_stats) st.fanhaoStats = data.fanhao_stats;
     const wk = data.worker || {};
     st.paused = !!wk.paused;
 
@@ -197,7 +217,16 @@
     }
     const dailyBadge = $("ltxs-daily-badge");
     if (dailyBadge) {
-      dailyBadge.textContent = `今日 ${wk.daily_submitted || 0}/${wk.daily_limit || 30}`;
+      const ds = wk.daily_submitted || 0;
+      const dl = wk.daily_limit || 30;
+      dailyBadge.textContent = `今日 ${ds}/${dl}` + (wk.auto_stopped_by_limit ? " (已停)" : "");
+      dailyBadge.className = "ltx-badge" + (wk.daily_limit_reached ? " warn" : "");
+    }
+    const fhBadge = $("ltxs-fanhao-badge");
+    if (fhBadge) {
+      const fs = st.fanhaoStats || {};
+      fhBadge.textContent = `已记录番号 ${fs.total || 0}`;
+      fhBadge.title = `已投稿 ${fs.submitted || 0} · 已跳过 ${fs.skipped || 0} · 失败 ${fs.failed || 0} · 进行中 ${fs.active || 0}（清空列表默认保留，用于 JavDB 自动跳过）`;
     }
     const actEl = $("ltxs-worker-action");
     if (actEl) {
@@ -211,6 +240,9 @@
     if (alertEl) {
       if (st.paused) {
         alertEl.textContent = "⛔ 队列已暂停：" + (wk.circuit_reason || "手动暂停");
+        alertEl.hidden = false;
+      } else if (wk.auto_stopped_by_limit) {
+        alertEl.textContent = `🛑 已达今日投稿上限（${wk.daily_submitted || 0}/${wk.daily_limit || 30}），全自动投稿已自动停止；次日零点自动恢复，或调高上限保存后继续。`;
         alertEl.hidden = false;
       } else if (wk.last_crawl_result && wk.last_crawl_result.ok === false && wk.last_crawl_result.error) {
         alertEl.textContent = "⚠️ 最近一次 JavDB 巡检失败：" + wk.last_crawl_result.error;
@@ -246,22 +278,32 @@
     if (!box) return;
     st.items = res.items || [];
     st.counts = res.counts || st.counts;
+    st.lastTotal = Number(res.total || 0);
     renderPills();
+
+    const isReview = st.filterStatus === "ready_review";
+    if ($("ltxs-shortcuts-tip")) {
+      $("ltxs-shortcuts-tip").hidden = !isReview;
+    }
+    box.className = isReview ? "ltx-submit-grid" : "ltx-submit-list";
 
     if (!st.items.length) {
       box.innerHTML = `<div class="empty-hint">当前筛选下没有条目。</div>`;
     } else {
-      box.innerHTML = st.items.map(renderCard).join("");
-      bindCardEvents(box);
+      box.innerHTML = isReview
+        ? st.items.map(renderCard).join("")
+        : st.items.map(renderListRow).join("");
+      bindItemEvents(box);
     }
 
+    const ps = res.page_size || currentPageSize();
     const meta = $("ltxs-meta");
     if (meta) {
-      meta.textContent = `共 ${res.total || 0} 条 · 第 ${res.page || 1} 页`;
+      meta.textContent = `共 ${st.lastTotal} 条 · 第 ${res.page || 1} 页`;
     }
     const pager = $("ltxs-pager");
     if (pager) {
-      const totalPages = Math.max(1, Math.ceil((res.total || 0) / (res.page_size || st.pageSize)));
+      const totalPages = Math.max(1, Math.ceil(st.lastTotal / ps));
       if (totalPages <= 1) {
         pager.hidden = true;
       } else {
@@ -276,6 +318,13 @@
     }
   }
 
+  function statusBadgeCls(status) {
+    if (status === "submitted") return "ok";
+    if (status === "failed") return "bad";
+    if (status === "ready_review" || status === "queued_submit" || status === "submitting") return "warn";
+    return "";
+  }
+
   function renderCard(it) {
     const id = esc(it.id);
     const dec = it.decision || {};
@@ -283,10 +332,7 @@
     const frames = it.frames || [];
     const corners = it.corners || [];
     const statusText = STATUS_LABELS[it.status] || it.status;
-    const badgeCls =
-      it.status === "submitted" ? "ok" :
-      it.status === "failed" ? "bad" :
-      (it.status === "ready_review" || it.status === "queued_submit" || it.status === "submitting") ? "warn" : "";
+    const badgeCls = statusBadgeCls(it.status);
 
     const probeText = probe.width
       ? `${probe.width}×${probe.height} · ${probe.fps || "?"}fps`
@@ -330,6 +376,8 @@
            <button type="button" class="btn btn-ghost btn-xs" data-act="submit_custom">🏷️ 自定义水印</button>
            <button type="button" class="btn btn-ghost btn-xs" data-act="skip_98t">🌸 98T跳过</button>
            <button type="button" class="btn btn-ghost btn-xs" data-act="ignore">⏭️ 忽略</button>
+           ${it.status === "failed" ? `<button type="button" class="btn btn-ghost btn-xs" data-retry="1">🔁 重试</button>` : ""}
+           <button type="button" class="btn btn-ghost btn-xs" data-del="1">🗑️ 删除</button>
          </div>`
       : `<div class="ltx-submit-ops">
            ${it.status === "failed" ? `<button type="button" class="btn btn-primary btn-xs" data-retry="1">🔁 重试</button>` : ""}
@@ -357,14 +405,57 @@
       </article>`;
   }
 
-  function bindCardEvents(root) {
-    root.querySelectorAll(".ltx-submit-card").forEach((card) => {
-      const id = card.dataset.itemId;
-      const toggleBtn = card.querySelector(".js-toggle-corners");
+  function renderListRow(it) {
+    const id = esc(it.id);
+    const dec = it.decision || {};
+    const insp = it.inspect || {};
+    const statusText = STATUS_LABELS[it.status] || it.status;
+    const badgeCls = statusBadgeCls(it.status);
+    const tags = [];
+    if (dec.is_4k) tags.push(`<span class="ltx-submit-tag">4K</span>`);
+    if (dec.is_60fps) tags.push(`<span class="ltx-submit-tag">60帧</span>`);
+    if (dec.is_cn_sub) tags.push(`<span class="ltx-submit-tag">中字</span>`);
+
+    const noteText = it.error || insp.summary || it.bot_reply || "";
+    const noteCls = it.error
+      ? (it.status === "failed" ? " is-err" : " is-warn")
+      : "";
+    const ts = it.status === "submitted" && it.submitted_at ? it.submitted_at : (it.updated_at || it.created_at);
+
+    const ops = [];
+    if (it.status === "failed") {
+      ops.push(`<button type="button" class="btn btn-primary btn-xs" data-retry="1">🔁 重试</button>`);
+    } else if (it.status === "ready_review") {
+      ops.push(`<button type="button" class="btn btn-ghost btn-xs" data-goto-review="1">👁️ 去审核</button>`);
+    }
+    ops.push(`<button type="button" class="btn btn-ghost btn-xs" data-del="1">🗑️ 删除</button>`);
+
+    return `
+      <div class="ltx-submit-row" data-item-id="${id}">
+        <div class="ltx-submit-row-code">
+          <strong class="ltx-fanhao" title="${esc(it.fanhao || it.id)}">${esc(it.fanhao || it.id.slice(0, 8))}</strong>
+          ${it.javdb_url ? `<a class="ltx-submit-row-link" href="${esc(it.javdb_url)}" target="_blank" rel="noopener" title="打开 JavDB">↗</a>` : ""}
+        </div>
+        <div class="ltx-submit-row-status"><span class="ltx-badge ${badgeCls}">${esc(statusText)}</span></div>
+        <div class="ltx-submit-row-file">
+          ${tags.join("")}
+          <span class="ltx-submit-row-fname" title="${esc(it.raw_filename || it.filename || it.title || "")}">${esc(it.filename || it.title || "-")}</span>
+          <span class="ltx-submit-row-size">${esc(fmtSize(it.size))}</span>
+        </div>
+        <div class="ltx-submit-row-note${noteCls}" title="${esc(noteText)}">${esc(noteText || "-")}</div>
+        <div class="ltx-submit-row-time">${esc(fmtTimeShort(ts))}</div>
+        <div class="ltx-submit-row-ops">${ops.join("")}</div>
+      </div>`;
+  }
+
+  function bindItemEvents(root) {
+    root.querySelectorAll("[data-item-id]").forEach((el) => {
+      const id = el.dataset.itemId;
+      const toggleBtn = el.querySelector(".js-toggle-corners");
       if (toggleBtn) {
         toggleBtn.addEventListener("click", () => {
-          const f = card.querySelector(".ltx-submit-frames");
-          const c = card.querySelector(".ltx-submit-corners");
+          const f = el.querySelector(".ltx-submit-frames");
+          const c = el.querySelector(".ltx-submit-corners");
           if (!f || !c) return;
           const showCorners = c.hidden;
           c.hidden = !showCorners;
@@ -372,32 +463,44 @@
           toggleBtn.textContent = showCorners ? "🖼️ 四帧全览" : "🔍 四角放大";
         });
       }
-      card.querySelectorAll("[data-zoom]").forEach((btn) => {
+      el.querySelectorAll("[data-zoom]").forEach((btn) => {
         btn.addEventListener("click", () => openLightbox(btn.dataset.zoom, btn.dataset.title || "抽帧预览"));
       });
-      card.querySelectorAll("[data-act]").forEach((btn) => {
-        btn.addEventListener("click", () => submitDecision(id, btn.dataset.act, card));
+      el.querySelectorAll("[data-act]").forEach((btn) => {
+        btn.addEventListener("click", () => submitDecision(id, btn.dataset.act, el));
       });
-      const retryBtn = card.querySelector("[data-retry]");
+      const gotoBtn = el.querySelector("[data-goto-review]");
+      if (gotoBtn) {
+        gotoBtn.addEventListener("click", () => {
+          st.filterStatus = "ready_review";
+          st.page = 1;
+          renderPills();
+          loadItems();
+        });
+      }
+      const retryBtn = el.querySelector("[data-retry]");
       if (retryBtn) {
         retryBtn.addEventListener("click", async () => {
           const { okHttp, data } = await api(`/api/ltx/submit/items/${encodeURIComponent(id)}/retry`, { method: "POST", body: "{}" });
           if (okHttp && data.ok) {
             showToast("已重新入队");
             loadItems();
+            loadStatus(false);
           } else {
             showToast("重试失败: " + (data.error || ""));
           }
         });
       }
-      const delBtn = card.querySelector("[data-del]");
+      const delBtn = el.querySelector("[data-del]");
       if (delBtn) {
         delBtn.addEventListener("click", async () => {
-          if (!confirm("确认删除这条投稿队列记录吗？")) return;
+          if (!confirm("确认删除这条记录吗？（默认保留番号投稿状态记录，JavDB 巡检仍会自动跳过该番号）")) return;
           const { okHttp, data } = await api(`/api/ltx/submit/items/${encodeURIComponent(id)}`, { method: "DELETE" });
           if (okHttp && data.ok) {
+            if (data.fanhao_stats) st.fanhaoStats = data.fanhao_stats;
             showToast("已删除");
             loadItems();
+            loadStatus(false);
           } else {
             showToast("删除失败: " + (data.error || ""));
           }
@@ -439,7 +542,7 @@
       status: st.filterStatus,
       q: st.search,
       page: String(st.page),
-      page_size: String(st.pageSize),
+      page_size: String(currentPageSize()),
     });
     const { okHttp, data } = await api("/api/ltx/submit/items?" + params.toString());
     if (okHttp && data.ok) renderItems(data);
@@ -592,6 +695,31 @@
     if ($("ltxs-import-modal")) $("ltxs-import-modal").hidden = true;
   }
 
+  function openClearModal() {
+    const label = pillLabel(st.filterStatus);
+    const searchTip = st.search ? `（搜索「${st.search}」）` : "";
+    const fhTotal = (st.fanhaoStats && st.fanhaoStats.total) || 0;
+    if ($("ltxs-clear-desc")) {
+      $("ltxs-clear-desc").textContent =
+        `将清空「${label}」${searchTip}筛选下的队列记录（当前共 ${st.lastTotal} 条）。`;
+    }
+    if ($("ltxs-clear-fanhao")) {
+      $("ltxs-clear-fanhao").checked = false;
+    }
+    if ($("ltxs-clear-fanhao-label")) {
+      $("ltxs-clear-fanhao-label").textContent =
+        st.filterStatus || st.search
+          ? `同时清空该筛选范围内对应的番号投稿状态记录（清空后 JavDB 巡检将不再自动跳过这些番号）`
+          : `同时清空全部番号投稿状态记录（当前已记录 ${fhTotal} 个，清空后 JavDB 巡检将重新抓取）`;
+    }
+    setMsg("ltxs-clear-msg", "", "");
+    if ($("ltxs-clear-modal")) $("ltxs-clear-modal").hidden = false;
+  }
+
+  function closeClearModal() {
+    if ($("ltxs-clear-modal")) $("ltxs-clear-modal").hidden = true;
+  }
+
   function bindEvents() {
     document.querySelectorAll("[data-ltxs-view]").forEach((btn) => {
       btn.addEventListener("click", () => switchSubView(btn.dataset.ltxsView));
@@ -701,6 +829,43 @@
       });
     }
 
+    // 清空记录弹窗
+    if ($("ltxs-clear-btn")) $("ltxs-clear-btn").addEventListener("click", openClearModal);
+    if ($("ltxs-clear-close")) $("ltxs-clear-close").addEventListener("click", closeClearModal);
+    if ($("ltxs-clear-cancel")) $("ltxs-clear-cancel").addEventListener("click", closeClearModal);
+    if ($("ltxs-clear-modal")) {
+      $("ltxs-clear-modal").addEventListener("click", (e) => {
+        if (e.target === $("ltxs-clear-modal")) closeClearModal();
+      });
+    }
+    if ($("ltxs-clear-confirm")) {
+      $("ltxs-clear-confirm").addEventListener("click", async () => {
+        const clearFanhao = !!($("ltxs-clear-fanhao") && $("ltxs-clear-fanhao").checked);
+        setMsg("ltxs-clear-msg", "清空中…", "");
+        const { okHttp, data } = await api("/api/ltx/submit/items/clear", {
+          method: "POST",
+          body: JSON.stringify({
+            status: st.filterStatus,
+            q: st.search,
+            clear_fanhao: clearFanhao,
+          }),
+        });
+        if (okHttp && data.ok) {
+          if (data.fanhao_stats) st.fanhaoStats = data.fanhao_stats;
+          const msg = clearFanhao
+            ? `已清空 ${data.deleted || 0} 条记录，同时清空番号记录 ${data.cleared_fanhao || 0} 条`
+            : `已清空 ${data.deleted || 0} 条记录（保留番号状态记录）`;
+          showToast(msg);
+          st.page = 1;
+          closeClearModal();
+          loadItems();
+          loadStatus(false);
+        } else {
+          setMsg("ltxs-clear-msg", data.error || "清空失败", "err");
+        }
+      });
+    }
+
     // 补录弹窗
     if ($("ltxs-import-btn")) $("ltxs-import-btn").addEventListener("click", openImport);
     if ($("ltxs-import-close")) $("ltxs-import-close").addEventListener("click", closeImport);
@@ -735,12 +900,13 @@
       if (e.key === "Escape") {
         closeLightbox();
         closeImport();
+        closeClearModal();
         return;
       }
       if (!st.active || st.subView !== "queue" || st.filterStatus !== "ready_review") return;
       const tag = (e.target && e.target.tagName) || "";
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (!$("ltxs-lightbox").hidden || !$("ltxs-import-modal").hidden) return;
+      if (!$("ltxs-lightbox").hidden || !$("ltxs-import-modal").hidden || ($("ltxs-clear-modal") && !$("ltxs-clear-modal").hidden)) return;
       const firstCard = document.querySelector("#ltxs-items-box .ltx-submit-card[data-item-id]");
       if (!firstCard) return;
       const id = firstCard.dataset.itemId;

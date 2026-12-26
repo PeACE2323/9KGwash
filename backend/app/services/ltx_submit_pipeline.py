@@ -39,6 +39,7 @@ _runtime: dict = {
     "crawling": False,
     "last_crawl_at": 0.0,
     "last_crawl_result": None,
+    "limit_logged_date": "",
 }
 
 
@@ -51,11 +52,16 @@ def worker_status() -> dict:
     with _status_lock:
         snap = dict(_runtime)
     paused, reason = ltx_submit_store.is_paused()
+    cfg = ltx_submit_store.current_submit_config()
+    limit_hit, submitted_cnt, daily_limit = ltx_submit_store.is_daily_limit_reached(cfg)
+    is_auto = str(cfg.get("SUBMIT_MODE") or "manual").strip().lower() == "auto"
     snap["thread_running"] = bool(_worker_thread and _worker_thread.is_alive())
     snap["paused"] = paused
     snap["circuit_reason"] = reason
-    snap["daily_submitted"] = ltx_submit_store.daily_submitted_count()
-    snap["daily_limit"] = ltx_submit_store.current_submit_config().get("DAILY_LIMIT", 30)
+    snap["daily_submitted"] = submitted_cnt
+    snap["daily_limit"] = daily_limit
+    snap["daily_limit_reached"] = bool(limit_hit)
+    snap["auto_stopped_by_limit"] = bool(is_auto and limit_hit)
     return snap
 
 
@@ -105,16 +111,31 @@ def _process_submit(item: dict, cfg: dict) -> bool:
             status="submitted",
             submitted_at=time.time(),
             bot_reply=res.get("bot_reply") or "",
+            frames=[],
+            corners=[],
             error="",
         )
-        ltx_submit_store.inc_daily_submitted()
-        if not res.get("dry_run"):
-            ltx_submit_store.remove_frames_dir(iid)
+        ltx_submit_store.remove_frames_dir(iid)
+        new_cnt = ltx_submit_store.inc_daily_submitted()
         logger.info(f"📮 [投稿] {fh} 投稿完成（{'Dry Run' if res.get('dry_run') else '实弹'}）。")
+        is_auto = str(cfg.get("SUBMIT_MODE") or "manual").strip().lower() == "auto"
+        if is_auto and new_cnt >= daily_limit:
+            today = time.strftime("%Y-%m-%d")
+            _set_runtime(
+                action=f"已达今日上限（{new_cnt}/{daily_limit}），自动投稿已停止",
+                current_id="",
+                current_fanhao="",
+                limit_logged_date=today,
+            )
+            logger.info(
+                f"📮 [投稿] 已达今日投稿上限（{new_cnt}/{daily_limit}），全自动投稿已自动停止，次日自动恢复（或调高上限保存后继续）。"
+            )
     elif res.get("status") == "skipped_dup":
         ltx_submit_store.update_item(
             iid,
             status="skipped_dup",
+            frames=[],
+            corners=[],
             error=res.get("reason") or "已被他人抢投",
             bot_reply=res.get("bot_reply") or "",
         )
@@ -124,9 +145,12 @@ def _process_submit(item: dict, cfg: dict) -> bool:
         ltx_submit_store.update_item(
             iid,
             status="failed",
+            frames=[],
+            corners=[],
             error=res.get("reason") or "投稿失败",
             bot_reply=res.get("bot_reply") or "",
         )
+        ltx_submit_store.remove_frames_dir(iid)
         logger.warning(f"📮 [投稿] {fh} 投稿失败：{res.get('reason')}")
     return True
 
@@ -215,7 +239,8 @@ def _process_preview(item: dict, cfg: dict) -> bool:
                 logger.warning(f"📮 [投稿] {fh} 清理临时离线文件失败: {how}")
 
         if xerr:
-            ltx_submit_store.update_item(iid, status="failed", error=xerr, probe=probe)
+            ltx_submit_store.remove_frames_dir(iid)
+            ltx_submit_store.update_item(iid, status="failed", frames=[], corners=[], error=xerr, probe=probe)
             return True
 
         inspect_res = frame_inspector.inspect_item_frames(
@@ -237,8 +262,8 @@ def _process_preview(item: dict, cfg: dict) -> bool:
                 ltx_submit_store.update_item(
                     iid,
                     status="skipped_98t",
-                    frames=frames,
-                    corners=corners,
+                    frames=[],
+                    corners=[],
                     probe=probe,
                     inspect=inspect_res,
                     decision={
@@ -263,8 +288,8 @@ def _process_preview(item: dict, cfg: dict) -> bool:
                 ltx_submit_store.update_item(
                     iid,
                     status="queued_submit",
-                    frames=frames,
-                    corners=corners,
+                    frames=[],
+                    corners=[],
                     probe=probe,
                     inspect=inspect_res,
                     decision={
@@ -277,6 +302,7 @@ def _process_preview(item: dict, cfg: dict) -> bool:
                     },
                     error="",
                 )
+                ltx_submit_store.remove_frames_dir(iid)
                 logger.info(
                     f"📮 [投稿] {fh} 全自动识图确认无 98T 水印（中字={is_cn_sub}, 4K={is_4k}, 60帧={is_60fps}），"
                     f"已加入投稿队列等待 Bot 完成。"
@@ -321,7 +347,8 @@ def _process_preview(item: dict, cfg: dict) -> bool:
             f"等待人工审核。{summary}"
         )
     except Exception as e:  # noqa: BLE001
-        ltx_submit_store.update_item(iid, status="failed", error=f"离线抽帧异常: {e}")
+        ltx_submit_store.remove_frames_dir(iid)
+        ltx_submit_store.update_item(iid, status="failed", frames=[], corners=[], error=f"离线抽帧异常: {e}")
     return True
 
 
@@ -332,6 +359,25 @@ def _worker_tick() -> bool:
         return False
 
     cfg = ltx_submit_store.current_submit_config()
+    is_auto = str(cfg.get("SUBMIT_MODE") or "manual").strip().lower() == "auto"
+    limit_hit, submitted_cnt, daily_limit = ltx_submit_store.is_daily_limit_reached(cfg)
+    if is_auto and limit_hit:
+        today = time.strftime("%Y-%m-%d")
+        with _status_lock:
+            logged_date = str(_runtime.get("limit_logged_date") or "")
+        if logged_date != today:
+            _set_runtime(limit_logged_date=today)
+            logger.info(
+                f"📮 [投稿] 已达今日投稿上限（{submitted_cnt}/{daily_limit}），全自动投稿已自动停止，次日自动恢复（或调高上限保存后继续）。"
+            )
+        _set_runtime(
+            action=f"已达今日上限（{submitted_cnt}/{daily_limit}），自动投稿已停止",
+            current_id="",
+            current_fanhao="",
+        )
+        return False
+    if not limit_hit:
+        _set_runtime(limit_logged_date="")
 
     # 1) 严格下游优先：先消化 queued_submit（未完成前绝不越级查重下一条）
     nxt_submit = ltx_submit_store.pop_next_by_status("queued_submit")
@@ -352,11 +398,6 @@ def _worker_tick() -> bool:
     # 3) 仅当前面两条流水线清空时，才取 1 条 collected 向 Bot 查重
     nxt_check = ltx_submit_store.pop_next_by_status("collected")
     if nxt_check:
-        if str(cfg.get("SUBMIT_MODE") or "manual").lower() == "auto":
-            daily_limit = int(cfg.get("DAILY_LIMIT") or 30)
-            if ltx_submit_store.daily_submitted_count() >= daily_limit:
-                _set_runtime(action=f"已达今日上限（{daily_limit}），暂停新查重", current_id="", current_fanhao="")
-                return False
         if not _tg_ready(cfg):
             _set_runtime(action="等待 Telegram 登录后查重", current_id="", current_fanhao="")
             return False

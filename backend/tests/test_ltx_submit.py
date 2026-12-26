@@ -592,6 +592,69 @@ try:
     ltx_submit_pipeline._worker_tick()
     u1 = ltx_submit_store.get_item("4" * 32)
     check("全自动识图不确定安全降级为 ready_review", u1["status"] == "ready_review", u1)
+
+    # 3) 验证全自动模式下非 ready_review 不保留抽帧（frames/corners 为空）
+    c1_after = ltx_submit_store.get_item("1" * 32)
+    p1_after = ltx_submit_store.get_item("2" * 32)
+    check(
+        "全自动 98T 跳过与入队均不保留 frames/corners",
+        not p1_after.get("frames") and not p1_after.get("corners"),
+        (p1_after, c1_after),
+    )
+
+    # 4) 验证全自动达到每日上限后自动停止全部阶段（含 queued_submit / need_preview / collected）
+    ltx_submit_store.save_submit_config({
+        "ENABLED": True,
+        "JAVDB_CRON": "* * * * *",
+        "SUBMIT_MODE": "auto",
+        "DRY_RUN": True,
+        "TG_API_ID": "123",
+        "TG_API_HASH": "hash",
+        "TG_BOT_USERNAME": "bot",
+        "CD2_BASE": "http://127.0.0.1:19798",
+        "CD2_OFFLINE_DIR": "/115open/tmp",
+        "CD2_TOKEN": "tok",
+        "DAILY_LIMIT": 1,
+    })
+    ltx_submit_store.inc_daily_submitted()
+    ltx_submit_store.upsert_item("5" * 32, fanhao="LIM-1", status="queued_submit")
+    ltx_submit_store.upsert_item("6" * 32, fanhao="LIM-2", status="need_preview", ed2k="ed2k://|file|LIM-2.mp4|1000|" + "6" * 32 + "|/")
+    ltx_submit_store.upsert_item("7" * 32, fanhao="LIM-3", status="collected")
+    called_order.clear()
+    tick_res = ltx_submit_pipeline._worker_tick()
+    wk_lim = ltx_submit_pipeline.worker_status()
+    check(
+        "全自动达每日上限后阻断全部阶段并标记 auto_stopped_by_limit",
+        (tick_res is False)
+        and called_order == []
+        and wk_lim.get("auto_stopped_by_limit") is True
+        and wk_lim.get("daily_limit_reached") is True,
+        (tick_res, called_order, wk_lim),
+    )
+    # 定时巡检在达上限时也不应触发
+    _orig_trig = ltx_submit_pipeline.trigger_crawl_async
+    sched_triggered = []
+    try:
+        ltx_submit_pipeline.trigger_crawl_async = lambda **kw: (sched_triggered.append(kw), (True, ""))[1]
+        ltx_submit_store._sched_tick()
+        check("全自动达上限时定时巡检自动跳过", len(sched_triggered) == 0, sched_triggered)
+    finally:
+        ltx_submit_pipeline.trigger_crawl_async = _orig_trig
+    # 调高上限后自动恢复推进
+    ltx_submit_store.save_submit_config({
+        **ltx_submit_store.current_submit_config(),
+        "DAILY_LIMIT": 5,
+        "SUBMIT_GAP_SEC": 0,
+    })
+    tick_after_raise = ltx_submit_pipeline._worker_tick()
+    wk_after_raise = ltx_submit_pipeline.worker_status()
+    check(
+        "调高每日上限后全自动流水线自动恢复",
+        tick_after_raise is True
+        and ("submit", "LIM-1") in called_order
+        and wk_after_raise.get("auto_stopped_by_limit") is False,
+        (tick_after_raise, called_order, wk_after_raise),
+    )
 finally:
     tg_submitter.submit_item_with_bot = _orig_sub_fn
     tg_submitter.check_item_with_bot = _orig_chk_fn
@@ -628,11 +691,38 @@ check("敏感字段脱敏回显", masked["TG_API_HASH"].endswith("9999") and mas
 ok_bad_cron, err_cron = ltx_submit_store.save_submit_config({"JAVDB_CRON": "99 99 * * *"})
 check("非法 cron 保存被拒绝", not ok_bad_cron and "Cron" in str(err_cron), err_cron)
 
-# 写入 submitting 中间态并重加载验证恢复为 failed
-ltx_submit_store.upsert_item("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", fanhao="TEST-001", status="submitting")
+# 写入 submitting 中间态并重加载验证恢复为 failed，同时验证历史遗留非待审帧清理与番号回填
+ltx_submit_store.upsert_item(
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    fanhao="TEST-001",
+    status="submitting",
+    frames=["frame_0.jpg"],
+    corners=["corner_tl.jpg"],
+)
+legacy_fdir = os.path.join(ltx_submit_store.SUBMIT_FRAMES_DIR, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+os.makedirs(legacy_fdir, exist_ok=True)
+with open(os.path.join(legacy_fdir, "frame_0.jpg"), "wb") as f:
+    f.write(b"\xff\xd8\xff\xe0OLD")
+orphan_fdir = os.path.join(ltx_submit_store.SUBMIT_FRAMES_DIR, "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC")
+os.makedirs(orphan_fdir, exist_ok=True)
+with open(os.path.join(orphan_fdir, "frame_0.jpg"), "wb") as f:
+    f.write(b"\xff\xd8\xff\xe0ORPHAN")
+# 人工构造无 fanhao_records 的旧状态文件，验证启动回填
+import json as _json
+with open(ltx_submit_store.SUBMIT_STATE_FILE, "r", encoding="utf-8") as f:
+    _raw_st = _json.load(f)
+_raw_st.pop("fanhao_records", None)
+with open(ltx_submit_store.SUBMIT_STATE_FILE, "w", encoding="utf-8") as f:
+    _json.dump(_raw_st, f, ensure_ascii=False)
 ltx_submit_store.reset_store()
 rec_item = ltx_submit_store.get_item("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
 check("进程重启将 submitting 恢复为 failed 防盲投", rec_item is not None and rec_item["status"] == "failed", rec_item)
+check(
+    "重启自动清理非待审条目抽帧与孤儿帧目录",
+    not rec_item.get("frames") and not os.path.exists(legacy_fdir) and not os.path.exists(orphan_fdir),
+    (rec_item.get("frames"), os.path.exists(legacy_fdir), os.path.exists(orphan_fdir)),
+)
+check("重启自动回填历史番号记录 fanhao_records", ltx_submit_store.is_fanhao_acquired("test-001"), ltx_submit_store.fanhao_stats())
 
 # ===========================================================================
 print("\n=== F. Flask API 全量闭环与帧安全访问 ===")
@@ -717,10 +807,124 @@ r_bad_frame = client.get(f"/api/ltx/submit/frame/{iid}/../../etc/passwd")
 check("帧路由拒绝路径穿越", r_bad_frame.status_code in (400, 404), r_bad_frame.status_code)
 
 r_dec = client.post(f"/api/ltx/submit/items/{iid}/decide", json={"action": "submit_none", "is_4k": True})
-check("POST decide submit_none 入队成功", r_dec.status_code == 200 and (r_dec.get_json() or {})["item"]["status"] == "queued_submit")
+dec_item = (r_dec.get_json() or {})["item"]
+check(
+    "POST decide submit_none 入队成功并清理抽帧",
+    r_dec.status_code == 200
+    and dec_item["status"] == "queued_submit"
+    and not dec_item.get("frames")
+    and not os.path.exists(fdir),
+    (dec_item, os.path.exists(fdir)),
+)
+
+# 失败重试：已审图清空帧的条目 retry 仍直接回到 queued_submit
+ltx_submit_store.update_item(iid, status="failed", error="模拟网络错误")
+r_retry = client.post(f"/api/ltx/submit/items/{iid}/retry", json={})
+check(
+    "已审图失败条目 retry 仍直接回到 queued_submit",
+    r_retry.status_code == 200 and (r_retry.get_json() or {})["item"]["status"] == "queued_submit",
+    r_retry.get_json(),
+)
 
 r_items = client.get("/api/ltx/submit/items?status=queued")
 check("GET /api/ltx/submit/items 按排队筛选", r_items.status_code == 200 and (r_items.get_json() or {})["total"] == 1)
+
+# 验证 status 接口暴露 fanhao_stats
+r_st = client.get("/api/ltx/submit/status")
+st_json = r_st.get_json() or {}
+check("GET /api/ltx/submit/status 包含 fanhao_stats", r_st.status_code == 200 and "fanhao_stats" in st_json and st_json["fanhao_stats"].get("total", 0) >= 1, st_json)
+
+# 验证清空接口：clear_fanhao=False 保留番号记录，JavDB 仍跳过
+ltx_submit_store.upsert_item(
+    "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+    ed2k="ed2k://|file|SKIP-888_LTX.mp4|1000|DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD|/",
+    filename="SKIP-888_LTX.mp4",
+    size=1000,
+    fanhao="SKIP-888",
+    javdb_id="Skip888",
+    javdb_url="https://javdb.com/v/Skip888",
+    status="submitted",
+)
+r_clr_keep = client.post("/api/ltx/submit/items/clear", json={"status": "submitted", "q": "", "clear_fanhao": False})
+clr_keep_j = r_clr_keep.get_json() or {}
+check(
+    "清空已投稿记录（保留番号记录）后 is_fanhao_acquired 仍为 True",
+    r_clr_keep.status_code == 200
+    and clr_keep_j.get("deleted") == 1
+    and clr_keep_j.get("cleared_fanhao") == 0
+    and ltx_submit_store.is_fanhao_acquired("SKIP-888"),
+    clr_keep_j,
+)
+
+# 巡检列表页命中已记录番号时跳过，不再请求详情页
+_list_html_skip = """
+<div class="grid-item column">
+  <a href="/v/Skip888New" class="box">
+    <div class="video-title"><strong>SKIP-888</strong> 同番号新条目</div>
+  </a>
+</div>
+"""
+_detail_html_skip = """
+<html><body>
+  <div class="panel-block"><strong>番號:</strong><span class="value">SKIP-888</span></div>
+  <div id="magnets-content">
+    <a data-clipboard-text="ed2k://|file|SKIP-888-LTX.mp4|2000|EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE|/">dl</a>
+  </div>
+</body></html>
+"""
+class _MockSkipSess:
+    def __init__(self):
+        self.visited = []
+    def get(self, url, timeout=25.0):
+        self.visited.append(url)
+        class _R:
+            status_code = 200
+            text = _detail_html_skip if "/v/" in url else _list_html_skip
+        return _R()
+
+_skip_sess = _MockSkipSess()
+_cr_res = javdb_crawler.crawl_entries({"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_PAGES": 1}, session=_skip_sess)
+check(
+    "JavDB 巡检列表页按已获取番号直接跳过且不访问详情页",
+    _cr_res.get("skipped_fanhao") == 1
+    and _cr_res.get("visited_details") == 0
+    and _cr_res.get("added") == 0
+    and not any("/v/" in u for u in _skip_sess.visited),
+    (_cr_res, _skip_sess.visited),
+)
+
+# 详情页兜底按番号跳过（列表页无番号时）
+_list_html_nofh = """
+<div class="grid-item column">
+  <a href="/v/Skip888Alt" class="box">
+    <div class="video-title">无番号标题</div>
+  </a>
+</div>
+"""
+class _MockSkipDetailSess:
+    def get(self, url, timeout=25.0):
+        class _R:
+            status_code = 200
+            text = _detail_html_skip if "/v/" in url else _list_html_nofh
+        return _R()
+
+_cr_det = javdb_crawler.crawl_entries({"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_PAGES": 1}, session=_MockSkipDetailSess())
+check(
+    "JavDB 详情页兜底按番号跳过且不重复入队",
+    _cr_det.get("skipped_fanhao") == 1 and _cr_det.get("added") == 0,
+    _cr_det,
+)
+
+# 清空接口携带 clear_fanhao=True 后可释放已记录番号并允许重新抓取
+r_clr_fh = client.post("/api/ltx/submit/items/clear", json={"status": "submitted", "q": "SKIP-888", "clear_fanhao": True})
+clr_fh_j = r_clr_fh.get_json() or {}
+check(
+    "清空勾选 clear_fanhao 后同步清除番号记录",
+    r_clr_fh.status_code == 200
+    and clr_fh_j.get("cleared_fanhao") == 1
+    and not ltx_submit_store.is_fanhao_acquired("SKIP-888"),
+    clr_fh_j,
+)
 
 r_pause = client.post("/api/ltx/submit/pause", json={"reason": "测试暂停"})
 r_resume = client.post("/api/ltx/submit/resume")
@@ -736,14 +940,16 @@ js_main = open(os.path.join(BASE, "app", "static", "js", "app.js"), "r", encodin
 js_sub = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), "r", encoding="utf-8").read()
 css = open(os.path.join(BASE, "app", "static", "css", "app.css"), "r", encoding="utf-8").read()
 
-check("版本号已升至 9.36.0", BASE_VERSION == "9.36.0", BASE_VERSION)
+check("版本号已升至 9.37.0", BASE_VERSION == "9.37.0", BASE_VERSION)
 check("HTML 保持恰有 3 个 class=\"progress\"", html.count('class="progress"') == 3, html.count('class="progress"'))
 check("HTML 含频道投稿子页签与面板", 'data-ltx-tab="submit"' in html and 'data-ltx-pane="submit"' in html)
+check("HTML 频道投稿队列含 card-fill、清空按钮与弹窗选项", "ltx-submit-queue-card" in html and 'id="ltxs-clear-btn"' in html and 'id="ltxs-clear-modal"' in html and 'id="ltxs-clear-fanhao"' in html and 'id="ltxs-fanhao-badge"' in html)
 check("HTML 日志标签含独立频道投稿按钮", 'data-cat="submit"' in html)
 check("HTML 投稿配置含模式选择与 VLM 配置", 'id="ltxs-submit-mode"' in html and 'id="ltxs-vlm-base"' in html and 'id="ltxs-inspector-test-btn"' in html)
 check("HTML 引入 ltx_submit.js", "js/ltx_submit.js" in html)
 check("app.js switchLtxTab 支持 submit", 'name === "submit"' in js_main and "window.LtxSubmit" in js_main)
-check("CSS 含频道投稿网格样式", ".ltx-submit-grid" in css and ".ltx-submit-card" in css)
+check("CSS 含频道投稿撑满布局、搜索框修复与高密度列表样式", ".ltx-submit-grid" in css and ".ltx-submit-card" in css and ".ltx-submit-list" in css and ".ltx-submit-row" in css and ".ltx-search-wrap .ltx-search" in css and '.ltx-pane[data-ltx-pane="submit"]' in css)
+check("ltx_submit.js 含列表渲染、删除按钮与清空番号记录逻辑", "renderListRow" in js_sub and "clear_fanhao" in js_sub and "/api/ltx/submit/items/clear" in js_sub)
 
 node_bin = shutil.which("node") or r"C:\Users\zhang\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
 if node_bin and (os.path.exists(node_bin) or shutil.which(node_bin)):

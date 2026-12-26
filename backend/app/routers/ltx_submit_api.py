@@ -124,6 +124,7 @@ def status():
         {
             "ok": True,
             "counts": ltx_submit_store.counts(),
+            "fanhao_stats": ltx_submit_store.fanhao_stats(),
             "worker": ltx_submit_pipeline.worker_status(),
             "scheduler": ltx_submit_store.scheduler_status(),
             "tg": tg_state,
@@ -334,8 +335,11 @@ def decide(item_id: str):
                 "is_cn_sub": is_cn_sub,
                 "remark": remark,
             },
+            frames=[],
+            corners=[],
             error="",
         )
+        ltx_submit_store.remove_frames_dir(item_id)
         ltx_submit_pipeline.wake_worker()
     elif action == "submit_custom":
         if not custom_wm:
@@ -351,24 +355,42 @@ def decide(item_id: str):
                 "is_cn_sub": is_cn_sub,
                 "remark": remark,
             },
+            frames=[],
+            corners=[],
             error="",
         )
+        ltx_submit_store.remove_frames_dir(item_id)
         ltx_submit_pipeline.wake_worker()
     elif action == "skip_98t":
         updated = ltx_submit_store.update_item(
             item_id,
             status="skipped_98t",
             decision={"watermark": "98t", "is_4k": is_4k, "is_60fps": is_60fps, "is_cn_sub": is_cn_sub, "remark": remark},
+            frames=[],
+            corners=[],
             error="人工标记含 98T 水印，已跳过防违规",
         )
         ltx_submit_store.remove_frames_dir(item_id)
     elif action == "ignore":
-        updated = ltx_submit_store.update_item(item_id, status="ignored", error="人工忽略")
+        updated = ltx_submit_store.update_item(
+            item_id,
+            status="ignored",
+            frames=[],
+            corners=[],
+            error="人工忽略",
+        )
         ltx_submit_store.remove_frames_dir(item_id)
     else:
         return jsonify({"ok": False, "error": f"不支持的操作: {action}"}), 400
 
-    return jsonify({"ok": True, "item": updated, "counts": ltx_submit_store.counts()})
+    return jsonify(
+        {
+            "ok": True,
+            "item": updated,
+            "counts": ltx_submit_store.counts(),
+            "fanhao_stats": ltx_submit_store.fanhao_stats(),
+        }
+    )
 
 
 @bp.route("/items/<item_id>/retry", methods=["POST"])
@@ -380,7 +402,7 @@ def retry(item_id: str):
     target = str(data.get("stage") or "").strip().lower()
     if target not in ("collected", "need_preview", "ready_review", "queued_submit"):
         dec = item.get("decision") or {}
-        if item.get("frames") and dec.get("watermark") in ("none", "custom"):
+        if dec.get("watermark") in ("none", "custom"):
             target = "queued_submit"
         elif item.get("frames"):
             target = "ready_review"
@@ -390,15 +412,42 @@ def retry(item_id: str):
             target = "collected"
     updated = ltx_submit_store.update_item(item_id, status=target, error="")
     ltx_submit_pipeline.wake_worker()
-    return jsonify({"ok": True, "item": updated, "counts": ltx_submit_store.counts()})
+    return jsonify(
+        {
+            "ok": True,
+            "item": updated,
+            "counts": ltx_submit_store.counts(),
+            "fanhao_stats": ltx_submit_store.fanhao_stats(),
+        }
+    )
+
+
+@bp.route("/items/clear", methods=["POST"])
+def clear_items():
+    data = request.get_json(silent=True) or {}
+    status_q = str(data.get("status") or "").strip().lower()
+    search_q = str(data.get("q") or "").strip()
+    clear_fanhao = bool(data.get("clear_fanhao", False))
+    res = ltx_submit_store.clear_items(status=status_q, search=search_q, clear_fanhao=clear_fanhao)
+    scope = status_q or "all"
+    extra = f"，同时清空番号记录 {res['cleared_fanhao']} 条" if clear_fanhao else "（保留番号状态记录）"
+    logger.info(f"📮 [投稿] 清空记录（范围={scope}，搜索={search_q or '-'}）：删除 {res['deleted']} 条{extra}。")
+    return jsonify({"ok": True, **res})
 
 
 @bp.route("/items/<item_id>", methods=["DELETE"])
 def remove(item_id: str):
-    ok = ltx_submit_store.delete_item(item_id)
+    clear_fanhao = request.args.get("clear_fanhao") in ("1", "true", "True")
+    ok = ltx_submit_store.delete_item(item_id, clear_fanhao=clear_fanhao)
     if not ok:
         return jsonify({"ok": False, "error": "条目不存在"}), 404
-    return jsonify({"ok": True, "counts": ltx_submit_store.counts()})
+    return jsonify(
+        {
+            "ok": True,
+            "counts": ltx_submit_store.counts(),
+            "fanhao_stats": ltx_submit_store.fanhao_stats(),
+        }
+    )
 
 
 # ---------------------------------------------------------------------------

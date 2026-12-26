@@ -503,6 +503,7 @@
                   <span class="ltx-badge" id="ltxs-mode-badge">演练模式</span>
                   <span class="ltx-badge" id="ltxs-submit-mode-badge">手动投稿</span>
                   <span class="ltx-badge" id="ltxs-daily-badge">今日 0/30</span>
+                  <span class="ltx-badge" id="ltxs-fanhao-badge" title="已持久记录的番号状态（删除列表时默认保留，用于 JavDB 自动跳过）">已记录番号 0</span>
                   <span class="ltx-submit-action-text" id="ltxs-worker-action">空闲</span>
                 </div>
                 <div class="ltx-submit-bar-ops">
@@ -520,7 +521,7 @@
 
             <!-- 审图队列 -->
             <div id="ltxs-view-queue">
-              <div class="card">
+              <div class="card card-fill ltx-submit-queue-card">
                 <div class="ltx-submit-filter-row">
                   <div class="ltx-search-wrap">
                     <span class="ltx-search-ico" aria-hidden="true">🔍</span>
@@ -528,9 +529,10 @@
                   </div>
                   <div class="ltx-counts ltx-pill-bar" id="ltxs-pills" role="tablist" aria-label="投稿状态筛选"></div>
                   <span class="ltx-toolbar-spacer"></span>
+                  <button type="button" class="btn btn-ghost btn-sm" id="ltxs-clear-btn">🗑️ 清空记录</button>
                   <button type="button" class="btn btn-ghost btn-sm" id="ltxs-refresh-btn">🔄 刷新</button>
                 </div>
-                <div class="ltx-submit-shortcuts-tip">
+                <div class="ltx-submit-shortcuts-tip" id="ltxs-shortcuts-tip">
                   快捷键（待审核视图且未在输入框时）：<code>1</code> 无水印投稿 · <code>2</code> 98T水印跳过 · <code>3</code> 忽略（默认作用于当前列表第一张待审卡片）
                 </div>
                 <div id="ltxs-items-box" class="ltx-submit-grid">
@@ -1276,6 +1278,28 @@
       <div class="modal-foot">
         <button type="button" class="btn btn-ghost btn-sm" id="ltxs-import-cancel">取消</button>
         <button type="button" class="btn btn-primary btn-sm" id="ltxs-import-confirm">抓取入队</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 频道投稿：清空记录确认弹窗 -->
+  <div class="modal" id="ltxs-clear-modal" hidden>
+    <div class="modal-card modal-card-sm">
+      <div class="modal-head">
+        <h3>🗑️ 清空投稿记录</h3>
+        <button type="button" class="btn btn-ghost btn-xs" id="ltxs-clear-close">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="view-tip" id="ltxs-clear-desc">确认清空当前筛选下的记录吗？</p>
+        <label class="skill-check ltx-submit-clear-opt">
+          <input type="checkbox" id="ltxs-clear-fanhao">
+          <span id="ltxs-clear-fanhao-label">同时清空对应番号的投稿状态记录（清空后 JavDB 巡检将不再自动跳过这些番号）</span>
+        </label>
+        <span class="status-msg" id="ltxs-clear-msg"></span>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn btn-ghost btn-sm" id="ltxs-clear-cancel">取消</button>
+        <button type="button" class="btn btn-primary btn-sm" id="ltxs-clear-confirm">确认清空</button>
       </div>
     </div>
   </div>
