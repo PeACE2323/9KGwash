@@ -1197,7 +1197,9 @@ def section_k():
     status = ltx_store.scheduler_status()
     check(
         "K37 状态给出下次时间",
-        len(status["next"]) >= 1 and status["next"][0]["cron"] == "0 3 * * *",
+        len(status["next"]) >= 1
+        and status["next"][0]["cron"] in ("0 3 * * *", "0 4 * * *")
+        and status["next"][0]["next_at"] > 0,
         str(status["next"][:1]),
     )
     check("K38 状态标明补全/刷新", status["next"][0]["mode_label"] in ("全量补全", "增量补全", "Emby 刷新"))

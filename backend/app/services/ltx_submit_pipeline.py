@@ -264,7 +264,8 @@ def _worker_tick() -> bool:
 
 
 def _worker_loop() -> None:
-    logger.info("📮 [投稿] 流水线 Worker 线程已启动。")
+    if os.environ.get("XIBAN_PRINT_BANNER", "1") != "0":
+        logger.info("📮 [投稿] 流水线 Worker 线程已启动。")
     while not _stop_event.is_set():
         did = False
         try:
@@ -274,7 +275,8 @@ def _worker_loop() -> None:
         if not did:
             _wake_event.wait(3.0)
             _wake_event.clear()
-    logger.info("📮 [投稿] 流水线 Worker 线程已停止。")
+    if os.environ.get("XIBAN_PRINT_BANNER", "1") != "0":
+        logger.info("📮 [投稿] 流水线 Worker 线程已停止。")
 
 
 def start_worker() -> None:

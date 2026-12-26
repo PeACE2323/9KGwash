@@ -718,7 +718,8 @@ def _sched_tick() -> None:
 
 
 def _sched_loop() -> None:
-    logger.info("📮 [投稿] 定时巡检线程已启动。")
+    if os.environ.get("XIBAN_PRINT_BANNER", "1") != "0":
+        logger.info("📮 [投稿] 定时巡检线程已启动。")
     while not _sched_stop.is_set():
         try:
             _sched_tick()
@@ -727,7 +728,8 @@ def _sched_loop() -> None:
         _sched_state["last_tick"] = time.time()
         _sched_stop.wait(20)
     _sched_state["running"] = False
-    logger.info("📮 [投稿] 定时巡检线程已停止。")
+    if os.environ.get("XIBAN_PRINT_BANNER", "1") != "0":
+        logger.info("📮 [投稿] 定时巡检线程已停止。")
 
 
 def start_scheduler() -> None:
