@@ -87,6 +87,67 @@ cf_block_html = "<html><title>Just a moment...</title><script src='/cdn-cgi/chal
 _, b_err = javdb_crawler.parse_search_page(cf_block_html)
 check("识别 Cloudflare 质询页", "Cloudflare" in b_err, b_err)
 
+# 正常 JavDB HTTP 200 页面底部注入被动 challenge-platform/scripts/jsd/main.js 不应误判
+passive_jsd_search_html = (
+    search_html
+    + "<script>var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=abc123';</script>"
+)
+p_rows, p_err = javdb_crawler.parse_search_page(passive_jsd_search_html, "https://javdb.com")
+check("被动 CF jsd 脚本不误判正常列表页", not p_err and len(p_rows) == 1, (p_rows, p_err))
+
+# 真实 JavDB 详情页：<strong>番號:</strong> &nbsp;<span class="value"><a ...>SSIS</a>-985</span>
+real_code_html = """
+<html><body>
+  <div class="panel-block first-block">
+    <strong>番號:</strong> &nbsp;<span class="value"><a href="/video_codes/SSIS">SSIS</a>-985</span>
+  </div>
+  <strong class="current-title">働く巨乳お姉さん</strong>
+  <div id="magnets-content"></div>
+</body></html>
+"""
+det_code, det_code_err = javdb_crawler.parse_detail_page(real_code_html, "https://javdb.com/v/D29DZa")
+check("真实详情页 &nbsp; 与 <a> 拆分番号提取", not det_code_err and det_code["fanhao"] == "SSIS-985", (det_code, det_code_err))
+
+# ED2K 登录锁状态识别，且 crawl_single_url 不写入 seen_javdb
+locked_ed2k_html = """
+<html><body>
+  <div class="panel-block first-block">
+    <strong>番號:</strong> &nbsp;<span class="value"><a href="/video_codes/SSIS">SSIS</a>-985</span>
+  </div>
+  <div id="magnets-content">
+    <div class="item" data-type="ed2k">
+      <a href="/login" data-auth-open="signin" data-auth-notice="ED2K 鏈接需登入後複製">
+        <span class="name">avfan10.com@SSIS-985-U-LTX-4K.mp4</span>
+      </a>
+      <button class="button magnet-locked-button" data-auth-open="signin">登入</button>
+    </div>
+  </div>
+</body></html>
+"""
+
+
+class _MockLockedSession:
+    def get(self, url, timeout=25.0):
+        class _Resp:
+            status_code = 200
+            text = locked_ed2k_html
+        return _Resp()
+
+
+ltx_submit_store.clear_state()
+res_locked = javdb_crawler.crawl_single_url(
+    {"JAVDB_BASE": "https://javdb.com"},
+    "https://javdb.com/v/LOCKED1",
+    session=_MockLockedSession(),
+)
+check(
+    "ED2K 被登录锁时返回失败且不标记 seen_javdb",
+    not res_locked.get("ok")
+    and ("登录" in str(res_locked.get("error")) or "Cookie" in str(res_locked.get("error")))
+    and not ltx_submit_store.is_javdb_seen("LOCKED1"),
+    res_locked,
+)
+
 detail_html = f"""
 <html>
 <head><title>SSIS-985 示例标题 | JavDB</title></head>
@@ -418,7 +479,7 @@ js_main = open(os.path.join(BASE, "app", "static", "js", "app.js"), "r", encodin
 js_sub = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), "r", encoding="utf-8").read()
 css = open(os.path.join(BASE, "app", "static", "css", "app.css"), "r", encoding="utf-8").read()
 
-check("版本号已升至 9.35.1", BASE_VERSION == "9.35.1", BASE_VERSION)
+check("版本号已升至 9.35.2", BASE_VERSION == "9.35.2", BASE_VERSION)
 check("HTML 保持恰有 3 个 class=\"progress\"", html.count('class="progress"') == 3, html.count('class="progress"'))
 check("HTML 含频道投稿子页签与面板", 'data-ltx-tab="submit"' in html and 'data-ltx-pane="submit"' in html)
 check("HTML 引入 ltx_submit.js", "js/ltx_submit.js" in html)

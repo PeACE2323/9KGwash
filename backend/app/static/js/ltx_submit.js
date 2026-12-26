@@ -206,6 +206,9 @@
       if (st.paused) {
         alertEl.textContent = "⛔ 队列已暂停：" + (wk.circuit_reason || "手动暂停");
         alertEl.hidden = false;
+      } else if (wk.last_crawl_result && wk.last_crawl_result.ok === false && wk.last_crawl_result.error) {
+        alertEl.textContent = "⚠️ 最近一次 JavDB 巡检失败：" + wk.last_crawl_result.error;
+        alertEl.hidden = false;
       } else {
         alertEl.hidden = true;
       }

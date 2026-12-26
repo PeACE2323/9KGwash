@@ -90,17 +90,57 @@ def parse_ed2k(uri: str) -> dict | None:
     return {"ed2k": canonical, "filename": filename, "size": size, "hash": h}
 
 
+_CF_NORMAL_PAGE_MARKERS = (
+    "movie-list",
+    "video-title",
+    "magnets-content",
+    "magnet-links",
+    "grid-item",
+    "panel-block",
+    "navbar-item",
+    "empty-message",
+)
+_LOGIN_EXEMPT_MARKERS = (
+    "movie-list",
+    "video-title",
+    "magnets-content",
+    "magnet-links",
+    "grid-item",
+    "panel-block",
+)
+
+
 def detect_block_page(html_text: str, status_code: int = 200) -> str:
     """检测 Cloudflare 质询或 JavDB 登录墙，命中返回说明，否则空串。"""
     body = str(html_text or "")
     low = body.lower()
-    if status_code in (403, 503) and ("cf-challenge" in low or "just a moment" in low or "cloudflare" in low):
+    if status_code in (403, 503) and (
+        "cf-challenge" in low
+        or "just a moment" in low
+        or "cloudflare" in low
+        or "challenge-platform" in low
+        or "attention required" in low
+    ):
         return f"触发 Cloudflare 防护（HTTP {status_code}），请检查代理节点或补充 Cookie"
-    if "just a moment..." in low and "cf-browser-verification" in low:
+    if "just a moment..." in low and (
+        "cf-browser-verification" in low
+        or "challenge-platform" in low
+        or "_cf_chl_opt" in low
+        or "cf-challenge" in low
+    ):
         return "触发 Cloudflare 浏览器验证，请更换代理节点"
-    if "challenge-platform" in low and "/cdn-cgi/challenge-platform" in low:
+    # Cloudflare 会在正常 HTTP 200 页面底部注入被动 JS 检测脚本 (/cdn-cgi/challenge-platform/scripts/jsd/main.js)，
+    # 仅在没有正常 JavDB 页面特征或出现明确质询表单/标记时才判定为质询拦截。
+    has_normal_page = any(marker in low for marker in _CF_NORMAL_PAGE_MARKERS)
+    if (
+        "challenge-running" in low
+        or 'id="challenge-form"' in low
+        or "_cf_chl_opt" in low
+        or ("/cdn-cgi/challenge-platform" in low and not has_normal_page)
+    ):
         return "触发 Cloudflare 质询，请更换代理节点或稍后重试"
-    if "登入" in body and "/login" in low and "magnet-links" not in low and "grid-item" not in low:
+    has_content_page = any(marker in low for marker in _LOGIN_EXEMPT_MARKERS)
+    if "登入" in body and "/login" in low and not has_content_page:
         if "需要登入" in body or "請先登入" in body or "please sign in" in low:
             return "JavDB 要求登录，请在投稿配置中填写 JavDB Cookie"
     return ""
@@ -168,12 +208,12 @@ def parse_detail_page(html_text: str, javdb_url: str, *, keyword: str = "ltx") -
     # 番号：优先从 panel-block 的 番號 行提取，其次从 <title> 兜底
     code = ""
     m_code = re.search(
-        r"(?:番號|番号)[^<]*</strong>\s*<span[^>]*class=[\"'][^\"']*value[^\"']*[\"'][^>]*>(.*?)</span>",
+        r"(?:番號|番号)[^<]*</strong>(?:&nbsp;|\s)*<span[^>]*class=[\"'][^\"']*value[^\"']*[\"'][^>]*>(.*?)</span>",
         cleaned,
         re.IGNORECASE | re.DOTALL,
     )
     if m_code:
-        code = _strip_tags(m_code.group(1)).upper()
+        code = re.sub(r"\s+", "", html_lib.unescape(_TAG_RE.sub("", m_code.group(1)))).upper()
     title = ""
     m_h2 = re.search(r'<strong[^>]*class=["\']current-title["\'][^>]*>(.*?)</strong>', cleaned, re.IGNORECASE | re.DOTALL)
     if m_h2:
@@ -224,6 +264,18 @@ def parse_detail_page(html_text: str, javdb_url: str, *, keyword: str = "ltx") -
         seen_hashes.add(parsed["hash"])
         ed2k_items.append(parsed)
 
+    # 检测磁链区是否存在被登录墙锁住的 ED2K 条目（未登录或 Cookie 失效）
+    ed2k_locked = bool(
+        re.search(r'data-type=["\']ed2k["\']', scope, re.IGNORECASE)
+        and (
+            "ED2K 鏈接需登入" in scope
+            or "ED2K 链接需登录" in scope
+            or "magnet-locked-button" in scope
+            or 'data-auth-open="signin"' in scope
+            or "data-auth-open='signin'" in scope
+        )
+    )
+
     # 若详情页标题未拿到番号，从首个命中 ED2K 文件名提取
     if not code and ed2k_items:
         parsed_fh = fanhao.parse_fanhao_info(ed2k_items[0]["filename"])
@@ -239,6 +291,7 @@ def parse_detail_page(html_text: str, javdb_url: str, *, keyword: str = "ltx") -
             "cover_url": cover_url,
             "ed2k_items": ed2k_items,
             "has_magnets_section": bool(m_mag),
+            "ed2k_locked": ed2k_locked,
         },
         "",
     )
@@ -353,6 +406,15 @@ def crawl_single_url(cfg: dict | None, url: str, *, session=None) -> dict:
         if created:
             added_ids.append(item["id"])
 
+    # 未登录或 Cookie 失效时 ED2K 会被锁住：不标记 seen，方便补 Cookie 后重抓
+    if not detail.get("ed2k_items") and detail.get("ed2k_locked"):
+        return {
+            "ok": False,
+            "error": "JavDB ED2K 链接需登录后查看（Cookie 未填写或已失效，请在投稿配置中更新 JavDB Cookie）",
+            "added": 0,
+            "items": [],
+        }
+
     if detail.get("javdb_id"):
         ltx_submit_store.mark_javdb_seen(detail["javdb_id"])
 
@@ -395,17 +457,23 @@ def crawl_entries(cfg: dict | None = None, *, force: bool = False, max_pages: in
     skipped_seen = 0
     errors: list[str] = []
 
+    logger.info(f"📮 [投稿] 开始 JavDB 巡检：入口 {len(entries)} 个，最多翻页 {pages} 页。")
+
     for entry_url in entries:
         base_entry = _rewrite_base(entry_url, javdb_base)
         for p in range(1, pages + 1):
             page_url = _with_page_param(base_entry, p)
             html_text, err = _fetch_html(sess, page_url)
             if err:
-                errors.append(f"列表页 {page_url} 失败: {err}")
+                msg = f"列表页 {page_url} 失败: {err}"
+                errors.append(msg)
+                logger.warning(f"📮 [投稿] {msg}")
                 break
             rows, perr = parse_search_page(html_text, base_url=javdb_base)
             if perr:
-                errors.append(f"解析列表页 {page_url} 失败: {perr}")
+                msg = f"解析列表页 {page_url} 失败: {perr}"
+                errors.append(msg)
+                logger.warning(f"📮 [投稿] {msg}")
                 break
             if not rows:
                 break
@@ -422,9 +490,16 @@ def crawl_entries(cfg: dict | None = None, *, force: bool = False, max_pages: in
                     time.sleep(random.uniform(1.2, 2.8))
                 d_res = crawl_single_url(cfg, row["javdb_url"], session=sess)
                 if not d_res.get("ok"):
-                    errors.append(f"详情页 {jid} 失败: {d_res.get('error')}")
+                    msg = f"详情页 {jid} 失败: {d_res.get('error')}"
+                    errors.append(msg)
+                    logger.warning(f"📮 [投稿] {msg}")
                     # 遇到 Cloudflare/登录墙立即终止，避免持续撞墙
                     if "Cloudflare" in str(d_res.get("error")) or "登录" in str(d_res.get("error")):
+                        logger.info(
+                            f"📮 [投稿] JavDB 巡检中止：访问详情 {visited_details} 部，"
+                            f"新增 ED2K {added} 条，跳过已看 {skipped_seen} 部，错误 {len(errors)} 个"
+                            f"（原因：{d_res.get('error')}）。"
+                        )
                         return {
                             "ok": False,
                             "added": added,
@@ -441,9 +516,10 @@ def crawl_entries(cfg: dict | None = None, *, force: bool = False, max_pages: in
             if p < pages and session is None:
                 time.sleep(random.uniform(1.5, 3.0))
 
+    err_suffix = f"（首个错误：{errors[0]}）" if errors else ""
     logger.info(
         f"📮 [投稿] JavDB 巡检结束：访问详情 {visited_details} 部，"
-        f"新增 ED2K {added} 条，跳过已看 {skipped_seen} 部，错误 {len(errors)} 个。"
+        f"新增 ED2K {added} 条，跳过已看 {skipped_seen} 部，错误 {len(errors)} 个{err_suffix}。"
     )
     return {
         "ok": len(errors) == 0 or added > 0,
