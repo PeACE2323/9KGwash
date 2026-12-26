@@ -129,6 +129,53 @@ safe_dir = cd2_client.resolve_mount_dir(MOUNT_DIR, "/115open/tmp")
 check("resolve_mount_dir 正常拼接", safe_dir.endswith(os.path.join("115open", "tmp")), safe_dir)
 check("resolve_mount_dir 拦截 .. 穿越", cd2_client.resolve_mount_dir(MOUNT_DIR, "/115open/../../etc") == "")
 
+# MOUNT_BASE_PATH 尾部与 CD2_OFFLINE_DIR 头部重叠时自动去重
+overlap_base = os.path.join(MOUNT_DIR, "115open")
+dedup_single = cd2_client.resolve_mount_dir(overlap_base, "/115open/9KG/LTX投稿")
+check(
+    "resolve_mount_dir 单层重叠去重（不重复 115open）",
+    os.path.normpath(dedup_single) == os.path.normpath(os.path.join(overlap_base, "9KG", "LTX投稿")),
+    dedup_single,
+)
+multi_base = os.path.join(MOUNT_DIR, "115open", "9KG")
+dedup_multi = cd2_client.resolve_mount_dir(multi_base, "/115open/9KG/LTX投稿")
+check(
+    "resolve_mount_dir 多层重叠去重",
+    os.path.normpath(dedup_multi) == os.path.normpath(os.path.join(multi_base, "LTX投稿")),
+    dedup_multi,
+)
+
+
+class _MockFailCD2:
+    def get_system_info(self):
+        return {"username": "tester"}
+
+    def ensure_token(self):
+        return "tok"
+
+    def list_offline_files(self, path):
+        raise RuntimeError('CD2 gRPC 错误 5: get_subfiles of "/9KG" error: not found "9KG" under "/"')
+
+
+_orig_client_from_cfg = cd2_client.client_from_config
+_orig_mount_base_fn = config.mount_base_path
+try:
+    cd2_client.client_from_config = lambda _cfg: _MockFailCD2()
+    config.mount_base_path = lambda: overlap_base
+    r_cd2_hint = cd2_client.test_cd2_and_mount({
+        "CD2_BASE": "http://127.0.0.1:19798",
+        "CD2_OFFLINE_DIR": "/9KG/LTX投稿",
+        "CD2_TOKEN": "tok",
+    })
+    check(
+        "test_cd2_and_mount 对 gRPC 5 给出完整路径提示",
+        not r_cd2_hint["ok"] and "完整逻辑路径" in r_cd2_hint["error"],
+        r_cd2_hint,
+    )
+finally:
+    cd2_client.client_from_config = _orig_client_from_cfg
+    config.mount_base_path = _orig_mount_base_fn
+
 # ===========================================================================
 print("\n=== C. ffprobe 探测解析与安全文件清理 ===")
 p_4k60 = frame_probe.parse_ffprobe_json({
@@ -286,6 +333,48 @@ r_post = client.post("/api/ltx/submit/config", json={
 })
 check("POST /api/ltx/submit/config 保留打码凭据", r_post.status_code == 200 and ltx_submit_store.current_submit_config()["TG_API_HASH"] == "supersecrethash9999")
 
+# 存在 session 但缺少 API ID / Hash 时，refresh_status 明确暴露 error 状态
+sess_path = ltx_submit_store.TG_SESSION_BASE + ".session"
+with open(sess_path, "wb") as f:
+    f.write(b"fake-session")
+try:
+    st_missing_creds = tg_submitter.get_auth_status({"TG_API_ID": "", "TG_API_HASH": ""})
+    check(
+        "有 session 但缺 API 凭据时暴露 error 提示",
+        st_missing_creds.get("login_state") == "error"
+        and not st_missing_creds.get("authorized")
+        and st_missing_creds.get("session_exists") is True
+        and "API ID" in (st_missing_creds.get("error") or ""),
+        st_missing_creds,
+    )
+finally:
+    if os.path.exists(sess_path):
+        os.remove(sess_path)
+    tg_submitter._manager._set_auth(login_state="idle", authorized=False, user=None, error="")
+
+# POST /api/ltx/submit/tg/qr 自动持久化非空 TG 凭据
+_orig_start_qr = tg_submitter.start_qr_login
+try:
+    tg_submitter.start_qr_login = lambda _cfg: (True, {"login_state": "qr_pending", "authorized": False})
+    r_qr = client.post("/api/ltx/submit/tg/qr", json={
+        "TG_API_ID": "888888",
+        "TG_API_HASH": "autosavedhash1234",
+        "TG_BOT_USERNAME": "@demo_submit_bot",
+        "PROXY_URL": "socks5://127.0.0.1:7890",
+    })
+    cur_after_qr = ltx_submit_store.current_submit_config()
+    check(
+        "POST /api/ltx/submit/tg/qr 自动持久化 TG 凭据",
+        r_qr.status_code == 200
+        and cur_after_qr["TG_API_ID"] == "888888"
+        and cur_after_qr["TG_API_HASH"] == "autosavedhash1234"
+        and cur_after_qr["TG_BOT_USERNAME"] == "demo_submit_bot"
+        and cur_after_qr["PROXY_URL"] == "socks5://127.0.0.1:7890",
+        cur_after_qr,
+    )
+finally:
+    tg_submitter.start_qr_login = _orig_start_qr
+
 # 准备带帧图片的待审条目
 iid = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
 ltx_submit_store.upsert_item(
@@ -329,7 +418,7 @@ js_main = open(os.path.join(BASE, "app", "static", "js", "app.js"), "r", encodin
 js_sub = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), "r", encoding="utf-8").read()
 css = open(os.path.join(BASE, "app", "static", "css", "app.css"), "r", encoding="utf-8").read()
 
-check("版本号已升至 9.35.0", BASE_VERSION == "9.35.0", BASE_VERSION)
+check("版本号已升至 9.35.1", BASE_VERSION == "9.35.1", BASE_VERSION)
 check("HTML 保持恰有 3 个 class=\"progress\"", html.count('class="progress"') == 3, html.count('class="progress"'))
 check("HTML 含频道投稿子页签与面板", 'data-ltx-tab="submit"' in html and 'data-ltx-pane="submit"' in html)
 check("HTML 引入 ltx_submit.js", "js/ltx_submit.js" in html)

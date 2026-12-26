@@ -136,13 +136,35 @@ def status():
     )
 
 
+def _persist_tg_creds_from_request(data: dict) -> dict:
+    """合并请求体中的 TG 凭据，并把非空变更自动持久化到 ltx_submit.json。"""
+    merged = _merged_creds_from_request(data)
+    cur = ltx_submit_store.current_submit_config()
+    to_save = dict(cur)
+    changed = False
+    for key in ("TG_API_ID", "TG_API_HASH", "TG_BOT_USERNAME", "PROXY_URL"):
+        val = str(merged.get(key) or "").strip()
+        if not val:
+            continue
+        if key == "TG_API_ID" and not val.isdigit():
+            continue
+        if val != str(cur.get(key) or "").strip():
+            to_save[key] = val
+            changed = True
+    if changed:
+        ok, res = ltx_submit_store.save_submit_config(to_save)
+        if not ok:
+            logger.warning(f"📮 [投稿] 自动保存 TG 登录配置失败: {res}")
+    return merged
+
+
 # ---------------------------------------------------------------------------
 # Telegram 登录控制
 # ---------------------------------------------------------------------------
 @bp.route("/tg/qr", methods=["POST"])
 def tg_qr():
     data = request.get_json(silent=True) or {}
-    cfg = _merged_creds_from_request(data)
+    cfg = _persist_tg_creds_from_request(data)
     ok, res = tg_submitter.start_qr_login(cfg)
     if not ok:
         return jsonify({"ok": False, "error": res}), 400
@@ -152,7 +174,7 @@ def tg_qr():
 @bp.route("/tg/phone", methods=["POST"])
 def tg_phone():
     data = request.get_json(silent=True) or {}
-    cfg = _merged_creds_from_request(data)
+    cfg = _persist_tg_creds_from_request(data)
     phone = str(data.get("phone") or "").strip()
     ok, res = tg_submitter.start_phone_login(cfg, phone)
     if not ok:
@@ -163,7 +185,7 @@ def tg_phone():
 @bp.route("/tg/code", methods=["POST"])
 def tg_code():
     data = request.get_json(silent=True) or {}
-    cfg = _merged_creds_from_request(data)
+    cfg = _persist_tg_creds_from_request(data)
     code = str(data.get("code") or "").strip()
     ok, res = tg_submitter.verify_phone_code(cfg, code)
     if not ok:
@@ -174,7 +196,7 @@ def tg_code():
 @bp.route("/tg/2fa", methods=["POST"])
 def tg_2fa():
     data = request.get_json(silent=True) or {}
-    cfg = _merged_creds_from_request(data)
+    cfg = _persist_tg_creds_from_request(data)
     password = str(data.get("password") or "")
     ok, res = tg_submitter.verify_2fa(cfg, password)
     if not ok:

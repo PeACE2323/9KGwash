@@ -262,7 +262,12 @@ def decode_offline_file_list(payload: bytes) -> dict:
 # 路径映射与防穿越
 # ---------------------------------------------------------------------------
 def resolve_mount_dir(mount_base: str, cd2_offline_dir: str) -> str:
-    """把 CD2 逻辑离线目录映射为容器本地挂载路径，严格防止目录穿越。"""
+    """把 CD2 逻辑离线目录映射为容器本地挂载路径，严格防止目录穿越。
+
+    当 ``MOUNT_BASE_PATH`` 尾部与 ``cd2_offline_dir`` 头部存在重叠路径段
+    （例如 ``/clouddrive/115open`` + ``/115open/9KG/LTX投稿``）且直接拼接目录
+    不存在时，自动去重重叠段，避免拼出 ``/clouddrive/115open/115open/...``。
+    """
     base = str(mount_base or "").strip()
     rel = str(cd2_offline_dir or "").strip().replace("\\", "/")
     if not base or not rel:
@@ -271,8 +276,19 @@ def resolve_mount_dir(mount_base: str, cd2_offline_dir: str) -> str:
     parts = [p for p in rel.split("/") if p and p != "."]
     if any(p == ".." for p in parts):
         return ""
+    base_parts = [p for p in base.replace("\\", "/").split("/") if p and p != "."]
     base_real = os.path.realpath(base)
-    joined = os.path.normpath(os.path.join(base, *parts))
+    direct = os.path.normpath(os.path.join(base, *parts))
+    overlap = 0
+    for k in range(min(len(base_parts), len(parts)), 0, -1):
+        if base_parts[-k:] == parts[:k]:
+            overlap = k
+            break
+    if overlap > 0 and not os.path.isdir(direct):
+        dedup_parts = parts[overlap:]
+        joined = os.path.normpath(os.path.join(base, *dedup_parts)) if dedup_parts else os.path.normpath(base)
+    else:
+        joined = direct
     joined_real = os.path.realpath(joined)
     if joined_real != base_real and not joined_real.startswith(base_real + os.sep):
         return ""
@@ -435,7 +451,10 @@ def test_cd2_and_mount(cfg: dict) -> dict:
         result["quota"] = lst.get("quota", 0)
         result["total"] = lst.get("total", 0)
     except Exception as e:  # noqa: BLE001
-        result["error"] = f"CD2 连接失败: {e}"
+        err_msg = str(e)
+        if "grpc 错误 5" in err_msg.lower() and 'under "/"' in err_msg:
+            err_msg += "（请填写含 CD2 根目录云盘名的完整逻辑路径，如 /115open/你的目录）"
+        result["error"] = f"CD2 连接失败: {err_msg}"
         return result
 
     if not os.path.isdir(mount_dir):

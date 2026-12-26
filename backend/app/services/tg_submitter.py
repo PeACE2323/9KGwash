@@ -401,27 +401,38 @@ class _TGManager:
             )
             return self.snapshot_auth()
         self._set_auth(authorized=False, user=None)
-        if self._auth_state.get("login_state") == "authorized":
-            self._set_auth(login_state="idle")
+        if self._auth_state.get("login_state") in ("authorized", "error"):
+            self._set_auth(login_state="idle", error="")
         return self.snapshot_auth()
 
     def refresh_status(self, cfg: dict) -> dict:
         if TelegramClient is None:
             self._set_auth(login_state="error", authorized=False, error="未安装 telethon")
             return self.snapshot_auth()
+        session_exists = os.path.exists(ltx_submit_store.TG_SESSION_BASE + ".session")
         if not cfg.get("TG_API_ID") or not cfg.get("TG_API_HASH"):
-            self._set_auth(authorized=False, user=None)
+            if session_exists:
+                self._set_auth(
+                    login_state="error",
+                    authorized=False,
+                    user=None,
+                    error="本地已有会话文件，但尚未保存 API ID / API Hash，请填写后保存配置",
+                )
+            else:
+                self._set_auth(authorized=False, user=None)
+                if self._auth_state.get("login_state") in ("authorized", "error"):
+                    self._set_auth(login_state="idle", error="")
             return self.snapshot_auth()
         # 登录流程中不打断 qr_pending / code_pending / need_2fa
         if self._auth_state.get("login_state") in ("qr_pending", "code_pending", "need_2fa"):
             return self.snapshot_auth()
-        if not os.path.exists(ltx_submit_store.TG_SESSION_BASE + ".session"):
+        if not session_exists:
             self._set_auth(authorized=False, user=None)
             return self.snapshot_auth()
         try:
             return self._run_coro(self._refresh_me(cfg), timeout=20.0)
         except Exception as e:  # noqa: BLE001
-            self._set_auth(authorized=False, error=str(e))
+            self._set_auth(login_state="error", authorized=False, error=f"连接 Telegram 失败: {e}")
             return self.snapshot_auth()
 
     async def _wait_qr_result(self, qr_login, cfg: dict) -> None:

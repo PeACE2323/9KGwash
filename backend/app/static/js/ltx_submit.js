@@ -17,6 +17,7 @@
     pollTimer: null,
     qrTimer: null,
     cfgLoaded: false,
+    tgAuthorized: false,
   };
 
   const STATUS_LABELS = {
@@ -95,7 +96,7 @@
     }
   }
 
-  function renderTgState(tg) {
+  function renderTgState(tg, opts) {
     tg = tg || {};
     const badge = $("ltxs-tg-badge");
     const msg = $("ltxs-tg-status-msg");
@@ -106,6 +107,8 @@
     const twofaRow = $("ltxs-tg-2fa-row");
 
     if (tg.authorized && tg.user) {
+      const wasAuthed = st.tgAuthorized;
+      st.tgAuthorized = true;
       const label = tg.user.username ? "@" + tg.user.username : (tg.user.first_name || tg.user.id);
       if (badge) {
         badge.textContent = "TG: " + label;
@@ -117,8 +120,16 @@
       if (codeRow) codeRow.hidden = true;
       if (twofaRow) twofaRow.hidden = true;
       stopQrPoll();
+      if (!wasAuthed && st.cfgLoaded) {
+        loadConfig({ skipTgRender: true });
+      }
       return;
     }
+
+    if (opts && opts.fromSnapshotOnly && st.tgAuthorized) {
+      return;
+    }
+    st.tgAuthorized = false;
 
     if (logoutBtn) logoutBtn.hidden = true;
     if (badge) {
@@ -149,11 +160,13 @@
       if (twofaRow) twofaRow.hidden = false;
       setMsg("ltxs-tg-status-msg", "需要输入 2FA 两步验证密码", "warn");
       stopQrPoll();
-    } else if (tg.login_state === "error" && tg.error) {
+    } else if (tg.error) {
       if (qrBox) qrBox.hidden = true;
       if (msg) setMsg("ltxs-tg-status-msg", tg.error, "err");
       stopQrPoll();
-    } else if (msg && !msg.textContent) {
+    } else if (tg.session_exists) {
+      setMsg("ltxs-tg-status-msg", "本地有会话，等待连接校验…", "");
+    } else {
       setMsg("ltxs-tg-status-msg", "未登录", "");
     }
   }
@@ -443,7 +456,7 @@
     };
   }
 
-  async function loadConfig() {
+  async function loadConfig(opts) {
     const { okHttp, data } = await api("/api/ltx/submit/config");
     if (!okHttp || !data.ok) return;
     st.cfgLoaded = true;
@@ -480,7 +493,9 @@
         ? "本地挂载抽帧目录：" + data.resolved_mount_dir
         : "本地挂载抽帧目录：尚未配置（基于网盘根目录 " + (data.mount_base || "") + "）";
     }
-    renderTgState(data.tg);
+    if (!(opts && opts.skipTgRender)) {
+      renderTgState(data.tg, { fromSnapshotOnly: true });
+    }
   }
 
   async function saveConfig() {
