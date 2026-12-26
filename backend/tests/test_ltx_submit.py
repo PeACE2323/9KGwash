@@ -915,6 +915,132 @@ check(
     _cr_det,
 )
 
+# 第 1 页全部已看时应继续翻到第 2 页采集未看条目，遇到空页停止
+ltx_submit_store.mark_javdb_seen("Page1SeenA")
+ltx_submit_store.mark_javdb_seen("Page1SeenB")
+_page2_hash = "F" * 32
+_list_p1 = """
+<div class="grid-item column"><a href="/v/Page1SeenA" class="box"><div class="video-title"><strong>SEEN-001</strong> 已看A</div></a></div>
+<div class="grid-item column"><a href="/v/Page1SeenB" class="box"><div class="video-title"><strong>SEEN-002</strong> 已看B</div></a></div>
+"""
+_list_p2 = """
+<div class="grid-item column"><a href="/v/Page2NewC" class="box"><div class="video-title"><strong>NEW-202</strong> 新片C</div></a></div>
+"""
+_detail_p2 = f"""
+<html><body>
+  <div class="panel-block"><strong>番號:</strong><span class="value">NEW-202</span></div>
+  <div id="magnets-content">
+    <a data-clipboard-text="ed2k://|file|NEW-202-LTX.mp4|3000|{_page2_hash}|/">dl</a>
+  </div>
+</body></html>
+"""
+
+
+class _MockPageWalkSess:
+    def __init__(self):
+        self.visited = []
+
+    def get(self, url, timeout=25.0):
+        self.visited.append(url)
+
+        class _R:
+            status_code = 200
+            if "/v/" in url:
+                text = _detail_p2
+            elif "page=2" in url:
+                text = _list_p2
+            elif "page=3" in url:
+                text = "<html><body><div class='empty-message'>no more</div></body></html>"
+            else:
+                text = _list_p1
+
+        return _R()
+
+
+_walk_sess = _MockPageWalkSess()
+_cr_walk = javdb_crawler.crawl_entries(
+    {"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_PAGES": 3},
+    session=_walk_sess,
+)
+check(
+    "第 1 页全部已看时继续翻页并新增第 2 页条目",
+    _cr_walk.get("scanned_pages") == 2
+    and _cr_walk.get("skipped_seen") == 2
+    and _cr_walk.get("visited_details") == 1
+    and _cr_walk.get("added") == 1,
+    (_cr_walk, _walk_sess.visited),
+)
+# 清理新增测试条目及 seen 记录，避免干扰后续断言
+ltx_submit_store.delete_item(_page2_hash, clear_fanhao=True)
+with ltx_submit_store._lock:  # noqa: SLF001
+    _st_clean = ltx_submit_store._ensure_state_loaded_locked()  # noqa: SLF001
+    for _k_seen in ("Page1SeenA", "Page1SeenB", "Page2NewC"):
+        (_st_clean.get("seen_javdb") or {}).pop(_k_seen, None)
+    ltx_submit_store._save_state_locked()  # noqa: SLF001
+
+# 重复页保护：各页返回相同 javdb_id 列表时，第 2 页检测重复即停
+class _MockDupPageSess:
+    def __init__(self):
+        self.visited = []
+
+    def get(self, url, timeout=25.0):
+        self.visited.append(url)
+
+        class _R:
+            status_code = 200
+            text = _list_p1
+
+        return _R()
+
+
+ltx_submit_store.mark_javdb_seen("Page1SeenA")
+ltx_submit_store.mark_javdb_seen("Page1SeenB")
+_dup_sess = _MockDupPageSess()
+_cr_dup = javdb_crawler.crawl_entries(
+    {"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_PAGES": 5},
+    session=_dup_sess,
+)
+check(
+    "重复页保护在连续两页相同时停止翻页",
+    _cr_dup.get("scanned_pages") == 1 and len(_dup_sess.visited) == 2,
+    (_cr_dup, _dup_sess.visited),
+)
+
+# 入口链接自带 page=5 时，从 page=5 起翻到 page=6
+class _MockStartPageSess:
+    def __init__(self):
+        self.visited = []
+
+    def get(self, url, timeout=25.0):
+        self.visited.append(url)
+
+        class _R:
+            status_code = 200
+            text = _list_p1 if "page=5" in url else _list_p2
+
+        return _R()
+
+
+ltx_submit_store.mark_javdb_seen("Page2NewC")
+_start_sess = _MockStartPageSess()
+_cr_start = javdb_crawler.crawl_entries(
+    {"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX&page=5"], "JAVDB_MAX_PAGES": 2},
+    session=_start_sess,
+)
+check(
+    "入口链接带 page=5 时依次请求 page=5 和 page=6",
+    _cr_start.get("scanned_pages") == 2
+    and len(_start_sess.visited) == 2
+    and "page=5" in _start_sess.visited[0]
+    and "page=6" in _start_sess.visited[1],
+    (_cr_start, _start_sess.visited),
+)
+with ltx_submit_store._lock:  # noqa: SLF001
+    _st_clean = ltx_submit_store._ensure_state_loaded_locked()  # noqa: SLF001
+    for _k_seen in ("Page1SeenA", "Page1SeenB", "Page2NewC"):
+        (_st_clean.get("seen_javdb") or {}).pop(_k_seen, None)
+    ltx_submit_store._save_state_locked()  # noqa: SLF001
+
 # 清空接口携带 clear_fanhao=True 后可释放已记录番号并允许重新抓取
 r_clr_fh = client.post("/api/ltx/submit/items/clear", json={"status": "submitted", "q": "SKIP-888", "clear_fanhao": True})
 clr_fh_j = r_clr_fh.get_json() or {}
@@ -940,7 +1066,7 @@ js_main = open(os.path.join(BASE, "app", "static", "js", "app.js"), "r", encodin
 js_sub = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), "r", encoding="utf-8").read()
 css = open(os.path.join(BASE, "app", "static", "css", "app.css"), "r", encoding="utf-8").read()
 
-check("版本号已升至 9.37.0", BASE_VERSION == "9.37.0", BASE_VERSION)
+check("版本号已升至 9.37.1", BASE_VERSION == "9.37.1", BASE_VERSION)
 check("HTML 保持恰有 3 个 class=\"progress\"", html.count('class="progress"') == 3, html.count('class="progress"'))
 check("HTML 含频道投稿子页签与面板", 'data-ltx-tab="submit"' in html and 'data-ltx-pane="submit"' in html)
 check("HTML 频道投稿队列含 card-fill、清空按钮与弹窗选项", "ltx-submit-queue-card" in html and 'id="ltxs-clear-btn"' in html and 'id="ltxs-clear-modal"' in html and 'id="ltxs-clear-fanhao"' in html and 'id="ltxs-fanhao-badge"' in html)

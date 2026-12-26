@@ -348,6 +348,17 @@ def parse_detail_page(html_text: str, javdb_url: str, *, keyword: str = "ltx") -
     )
 
 
+def _extract_start_page(url: str) -> int:
+    qs = dict(parse_qsl(urlparse(url).query, keep_blank_values=True))
+    raw = str(qs.get("page") or "").strip()
+    if not raw:
+        return 1
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 1
+
+
 def _with_page_param(url: str, page: int) -> str:
     parsed = urlparse(url)
     qs = dict(parse_qsl(parsed.query, keep_blank_values=True))
@@ -527,6 +538,7 @@ def crawl_entries(cfg: dict | None = None, *, force: bool = False, max_pages: in
 
     sess = session or _build_session(cfg)
     added = 0
+    scanned_pages = 0
     visited_details = 0
     skipped_seen = 0
     skipped_fanhao = 0
@@ -536,7 +548,10 @@ def crawl_entries(cfg: dict | None = None, *, force: bool = False, max_pages: in
 
     for entry_url in entries:
         base_entry = _rewrite_base(entry_url, javdb_base)
-        for p in range(1, pages + 1):
+        start_page = _extract_start_page(base_entry)
+        prev_page_jids: tuple[str, ...] | None = None
+        for offset in range(pages):
+            p = start_page + offset
             page_url = _with_page_param(base_entry, p)
             html_text, err = _fetch_html(sess, page_url)
             if err:
@@ -553,7 +568,13 @@ def crawl_entries(cfg: dict | None = None, *, force: bool = False, max_pages: in
             if not rows:
                 break
 
-            all_seen_on_page = True
+            page_jids = tuple(r["javdb_id"] for r in rows)
+            if prev_page_jids is not None and page_jids == prev_page_jids:
+                break
+            prev_page_jids = page_jids
+            scanned_pages += 1
+
+            visited_on_page = 0
             for row in rows:
                 jid = row["javdb_id"]
                 if not force and ltx_submit_store.is_javdb_seen(jid):
@@ -563,8 +584,8 @@ def crawl_entries(cfg: dict | None = None, *, force: bool = False, max_pages: in
                 if not force and row_fh and ltx_submit_store.is_fanhao_acquired(row_fh):
                     skipped_fanhao += 1
                     continue
-                all_seen_on_page = False
                 visited_details += 1
+                visited_on_page += 1
                 if session is None:
                     time.sleep(random.uniform(1.2, 2.8))
                 d_res = crawl_single_url(
@@ -580,13 +601,14 @@ def crawl_entries(cfg: dict | None = None, *, force: bool = False, max_pages: in
                     # 遇到 Cloudflare/登录墙立即终止，避免持续撞墙
                     if "Cloudflare" in str(d_res.get("error")) or "登录" in str(d_res.get("error")):
                         logger.info(
-                            f"📮 [投稿] JavDB 巡检中止：访问详情 {visited_details} 部，"
+                            f"📮 [投稿] JavDB 巡检中止：扫描列表 {scanned_pages} 页，访问详情 {visited_details} 部，"
                             f"新增 ED2K {added} 条，跳过已看 {skipped_seen} 部，跳过已获取番号 {skipped_fanhao} 部，"
                             f"错误 {len(errors)} 个（原因：{d_res.get('error')}）。"
                         )
                         return {
                             "ok": False,
                             "added": added,
+                            "scanned_pages": scanned_pages,
                             "visited_details": visited_details,
                             "skipped_seen": skipped_seen,
                             "skipped_fanhao": skipped_fanhao,
@@ -596,21 +618,22 @@ def crawl_entries(cfg: dict | None = None, *, force: bool = False, max_pages: in
                     continue
                 skipped_fanhao += int(d_res.get("skipped_fanhao") or 0)
                 added += int(d_res.get("added") or 0)
-            # 非强制模式下，整页都已经扫过就提前结束翻页
-            if not force and all_seen_on_page:
-                break
-            if p < pages and session is None:
-                time.sleep(random.uniform(1.5, 3.0))
+            if offset + 1 < pages and session is None:
+                if visited_on_page == 0:
+                    time.sleep(random.uniform(1.0, 2.0))
+                else:
+                    time.sleep(random.uniform(1.5, 3.0))
 
     err_suffix = f"（首个错误：{errors[0]}）" if errors else ""
     logger.info(
-        f"📮 [投稿] JavDB 巡检结束：访问详情 {visited_details} 部，"
+        f"📮 [投稿] JavDB 巡检结束：扫描列表 {scanned_pages} 页，访问详情 {visited_details} 部，"
         f"新增 ED2K {added} 条，跳过已看 {skipped_seen} 部，跳过已获取番号 {skipped_fanhao} 部，"
         f"错误 {len(errors)} 个{err_suffix}。"
     )
     return {
         "ok": len(errors) == 0 or added > 0,
         "added": added,
+        "scanned_pages": scanned_pages,
         "visited_details": visited_details,
         "skipped_seen": skipped_seen,
         "skipped_fanhao": skipped_fanhao,
