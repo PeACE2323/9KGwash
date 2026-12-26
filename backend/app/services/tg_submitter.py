@@ -52,6 +52,22 @@ except ImportError:  # pragma: no cover
 # 全局 Bot 会话互斥锁（查重与投稿串行）
 _bot_lock = threading.Lock()
 
+# Bot 单步回复默认等待超时（秒）；该 Bot 后台查重常需 20~35s
+DEFAULT_BOT_REPLY_TIMEOUT = 90.0
+
+
+def _resolve_bot_timeout(cfg: dict | None, timeout: float | None = None) -> float:
+    """解析 Bot 等待超时：显式传参优先，否则读取配置 BOT_REPLY_TIMEOUT（10~300s），默认 90s。"""
+    if timeout is not None:
+        return max(0.1, float(timeout))
+    raw = (cfg or {}).get("BOT_REPLY_TIMEOUT")
+    if raw is not None and str(raw).strip() != "":
+        try:
+            return max(10.0, min(300.0, float(raw)))
+        except (TypeError, ValueError):
+            pass
+    return DEFAULT_BOT_REPLY_TIMEOUT
+
 # 风控 / 封禁 / 违规关键词
 _RISK_KEYWORDS = (
     "暂停 Bot",
@@ -738,12 +754,12 @@ class _TelethonTransport:
         self._edit_watch_sig = self._msg_sig(target_msg)
         await target_msg.click(text=btn_text)
 
-    async def _wait_reply(self, predicate, timeout: float = 25.0) -> dict | None:
+    async def _wait_reply(self, predicate, timeout: float = DEFAULT_BOT_REPLY_TIMEOUT) -> dict | None:
         client = await self._ensure_ready()
-        deadline = time.monotonic() + max(1.0, float(timeout))
+        deadline = time.monotonic() + max(0.1, float(timeout))
         seen_sigs: dict[int, tuple[str, tuple[str, ...]]] = {}
         while time.monotonic() < deadline:
-            msgs = await client.get_messages(self._entity, limit=8)
+            msgs = await client.get_messages(self._entity, limit=15)
             # 从旧到新检查；仅放行新消息，或点击按钮后发生原地编辑变化的目标消息
             for m in reversed(list(msgs)):
                 if getattr(m, "out", False):
@@ -780,8 +796,8 @@ class _TelethonTransport:
         raw = reply.get("_raw") if isinstance(reply, dict) else None
         self._mgr._run_coro(self._click(raw, btn_text), timeout=30.0)  # noqa: SLF001
 
-    def wait_for(self, predicate, timeout: float = 25.0) -> dict | None:
-        return self._mgr._run_coro(self._wait_reply(predicate, timeout=timeout), timeout=timeout + 10.0)  # noqa: SLF001
+    def wait_for(self, predicate, timeout: float = DEFAULT_BOT_REPLY_TIMEOUT) -> dict | None:
+        return self._mgr._run_coro(self._wait_reply(predicate, timeout=timeout), timeout=timeout + 15.0)  # noqa: SLF001
 
 
 _manager = _TGManager()
@@ -858,11 +874,12 @@ def _resolve_item_fanhao(item: dict) -> str:
     return ""
 
 
-def _bot_check_flow(tr, item: dict, cfg: dict, timeout: float = 25.0) -> dict:
+def _bot_check_flow(tr, item: dict, cfg: dict, timeout: float | None = None) -> dict:
     """统一二段式查重流程（发优化 ED2K → 若 Bot 要求则补发番号查图二）。
 
     返回 ``{"ok": bool, "reply": dict|None, "parsed": dict, "bot_reply": str, "reason": str, "risk": str, "fatal": bool}``。
     """
+    wait_timeout = _resolve_bot_timeout(cfg, timeout)
     ed2k = javdb_crawler.optimize_ed2k(str(item.get("ed2k") or "").strip())
     code = _resolve_item_fanhao(item)
     if not ed2k:
@@ -881,14 +898,14 @@ def _bot_check_flow(tr, item: dict, cfg: dict, timeout: float = 25.0) -> dict:
     def _pred(text: str, btns: list[str]) -> bool:
         return parse_check_reply(text, btns, fanhao=code)["matched"]
 
-    r1 = tr.wait_for(_pred, timeout=timeout)
+    r1 = tr.wait_for(_pred, timeout=wait_timeout)
     if not r1:
         return {
             "ok": False,
             "reply": None,
             "parsed": {},
             "bot_reply": "",
-            "reason": "等待 Bot 查重回复超时",
+            "reason": f"等待 Bot 查重回复超时（已等待 {int(round(wait_timeout))}s）",
             "risk": "",
             "fatal": True,
         }
@@ -944,14 +961,14 @@ def _bot_check_flow(tr, item: dict, cfg: dict, timeout: float = 25.0) -> dict:
     def _pred_fanhao(text: str, btns: list[str]) -> bool:
         return parse_check_reply(text, btns, fanhao=code, expect_fanhao_status=True)["matched"]
 
-    r2 = tr.wait_for(_pred_fanhao, timeout=timeout)
+    r2 = tr.wait_for(_pred_fanhao, timeout=wait_timeout)
     if not r2:
         return {
             "ok": False,
             "reply": None,
             "parsed": {},
             "bot_reply": r1.get("text", ""),
-            "reason": f"已补发番号 {code}，等待 Bot 番号状态回复超时",
+            "reason": f"已补发番号 {code}，等待 Bot 番号状态回复超时（已等待 {int(round(wait_timeout))}s）",
             "risk": "",
             "fatal": True,
         }
@@ -1003,13 +1020,14 @@ def check_item_with_bot(
     item: dict,
     cfg: dict | None = None,
     transport=None,
-    timeout: float = 25.0,
+    timeout: float | None = None,
 ) -> dict:
     """仅向投稿 Bot 发送优化后的 ED2K 执行查重（必要时补发番号），不点击「进行投稿」。
 
     返回 ``{"ok": bool, "can_submit": bool, "reason": str, "bot_reply": str, "risk": str}``。
     """
     cfg = cfg or ltx_submit_store.current_submit_config()
+    wait_timeout = _resolve_bot_timeout(cfg, timeout)
     ed2k = javdb_crawler.optimize_ed2k(str(item.get("ed2k") or "").strip())
     if not ed2k:
         return {"ok": False, "can_submit": False, "reason": "缺少 ED2K 链接", "bot_reply": "", "risk": ""}
@@ -1017,7 +1035,7 @@ def check_item_with_bot(
     with _bot_lock:
         try:
             tr = transport or _manager.create_transport(cfg)
-            chk = _bot_check_flow(tr, item, cfg, timeout=timeout)
+            chk = _bot_check_flow(tr, item, cfg, timeout=wait_timeout)
             if not chk["ok"]:
                 return {
                     "ok": False,
@@ -1046,13 +1064,14 @@ def submit_item_with_bot(
     item: dict,
     cfg: dict | None = None,
     transport=None,
-    timeout: float = 25.0,
+    timeout: float | None = None,
 ) -> dict:
     """执行完整事务化投稿流程（图 1 → 可选补发番号图 2 → 搬运 → 核对 → 水印/标签 → 确认 → 投稿成功）。
 
     返回 ``{"ok": bool, "status": "submitted"|"skipped_dup"|"failed", "reason": str, "bot_reply": str, "dry_run": bool}``。
     """
     cfg = cfg or ltx_submit_store.current_submit_config()
+    wait_timeout = _resolve_bot_timeout(cfg, timeout)
     ed2k = javdb_crawler.optimize_ed2k(str(item.get("ed2k") or "").strip())
     javdb_url = str(item.get("javdb_url") or "").strip()
     fanhao = _resolve_item_fanhao(item)
@@ -1087,7 +1106,7 @@ def submit_item_with_bot(
             tr = transport or _manager.create_transport(cfg)
 
             # 1) 发优化 ED2K 最新查重（若 Bot 返回图一「未能确定唯一番号」，自动补发番号等图二）
-            chk = _bot_check_flow(tr, item, cfg, timeout=timeout)
+            chk = _bot_check_flow(tr, item, cfg, timeout=wait_timeout)
             if not chk["ok"]:
                 return {
                     "ok": False,
@@ -1116,7 +1135,7 @@ def submit_item_with_bot(
             tr.click_button(r1, btn_start)
             r2 = tr.wait_for(
                 lambda t, b: bool(detect_risk_or_ban(t)) or ("资源来源" in t) or bool(find_button_text(b, "搬运")),
-                timeout=timeout,
+                timeout=wait_timeout,
             )
             if not r2:
                 return {"ok": False, "status": "failed", "reason": "步骤2超时：未收到资源来源面板", "bot_reply": "", "dry_run": False}
@@ -1133,7 +1152,7 @@ def submit_item_with_bot(
             tr.click_button(r2, btn_repost)
             r3 = tr.wait_for(
                 lambda t, b: bool(detect_risk_or_ban(t)) or ("搬运投稿" in t) or ("网站链接" in t),
-                timeout=timeout,
+                timeout=wait_timeout,
             )
             if not r3:
                 return {"ok": False, "status": "failed", "reason": "步骤3超时：未收到搬运投稿提示", "bot_reply": "", "dry_run": False}
@@ -1145,7 +1164,7 @@ def submit_item_with_bot(
             # 4) 发送 JavDB 详情页 URL → 等待核对投稿番号
             _sleep_step(cfg)
             tr.send_text(javdb_url)
-            r4 = tr.wait_for(lambda t, b: parse_verify_reply(t, b, expected_fanhao=fanhao)["matched"], timeout=timeout)
+            r4 = tr.wait_for(lambda t, b: parse_verify_reply(t, b, expected_fanhao=fanhao)["matched"], timeout=wait_timeout)
             if not r4:
                 return {"ok": False, "status": "failed", "reason": "步骤4超时：未收到核对投稿番号面板", "bot_reply": "", "dry_run": False}
             p4 = parse_verify_reply(r4["text"], r4["buttons"], expected_fanhao=fanhao)
@@ -1171,7 +1190,7 @@ def submit_item_with_bot(
                     return {"ok": False, "status": "failed", "reason": "步骤5缺少「无水印」按钮", "bot_reply": cur["text"], "dry_run": False}
                 if "✅" not in btn_wm and "☑" not in btn_wm:
                     tr.click_button(cur, btn_wm)
-                    r_wm = tr.wait_for(lambda t, b: ("核对投稿番号" in t and "无水印" in t) or bool(detect_risk_or_ban(t)), timeout=timeout)
+                    r_wm = tr.wait_for(lambda t, b: ("核对投稿番号" in t and "无水印" in t) or bool(detect_risk_or_ban(t)), timeout=wait_timeout)
                     if r_wm:
                         risk = detect_risk_or_ban(r_wm["text"])
                         if risk:
@@ -1183,11 +1202,11 @@ def submit_item_with_bot(
                 if not btn_wm:
                     return {"ok": False, "status": "failed", "reason": "步骤5缺少「自定义水印」按钮", "bot_reply": cur["text"], "dry_run": False}
                 tr.click_button(cur, btn_wm)
-                r_wm = tr.wait_for(lambda t, b: ("水印" in t) or bool(detect_risk_or_ban(t)), timeout=timeout)
+                r_wm = tr.wait_for(lambda t, b: ("水印" in t) or bool(detect_risk_or_ban(t)), timeout=wait_timeout)
                 if r_wm and custom_wm and ("请输入" in r_wm["text"] or "发送" in r_wm["text"]):
                     _sleep_step(cfg)
                     tr.send_text(custom_wm)
-                    r_wm2 = tr.wait_for(lambda t, b: ("核对投稿番号" in t) or bool(detect_risk_or_ban(t)), timeout=timeout)
+                    r_wm2 = tr.wait_for(lambda t, b: ("核对投稿番号" in t) or bool(detect_risk_or_ban(t)), timeout=wait_timeout)
                     if r_wm2:
                         cur = r_wm2
                 elif r_wm:
@@ -1201,7 +1220,7 @@ def submit_item_with_bot(
                 if btn_flag and "✅" not in btn_flag and "☑" not in btn_flag:
                     _sleep_step(cfg)
                     tr.click_button(cur, btn_flag)
-                    r_f = tr.wait_for(lambda t, b: "核对投稿番号" in t, timeout=timeout)
+                    r_f = tr.wait_for(lambda t, b: "核对投稿番号" in t, timeout=wait_timeout)
                     if r_f:
                         cur = r_f
 
@@ -1216,7 +1235,7 @@ def submit_item_with_bot(
                     if "✅" not in btn_cn and "☑" not in btn_cn:
                         _sleep_step(cfg)
                         tr.click_button(cur, btn_cn)
-                        r_cn = tr.wait_for(lambda t, b: "核对投稿番号" in t, timeout=timeout)
+                        r_cn = tr.wait_for(lambda t, b: "核对投稿番号" in t, timeout=wait_timeout)
                         if r_cn:
                             cur = r_cn
                 elif "中字" not in remark:
@@ -1227,11 +1246,11 @@ def submit_item_with_bot(
                 if btn_rm:
                     _sleep_step(cfg)
                     tr.click_button(cur, btn_rm)
-                    r_rm = tr.wait_for(lambda t, b: ("备注" in t) or ("请输入" in t), timeout=timeout)
+                    r_rm = tr.wait_for(lambda t, b: ("备注" in t) or ("请输入" in t), timeout=wait_timeout)
                     if r_rm:
                         _sleep_step(cfg)
                         tr.send_text(remark)
-                        r_rm2 = tr.wait_for(lambda t, b: "核对投稿番号" in t, timeout=timeout)
+                        r_rm2 = tr.wait_for(lambda t, b: "核对投稿番号" in t, timeout=wait_timeout)
                         if r_rm2:
                             cur = r_rm2
 
@@ -1243,7 +1262,7 @@ def submit_item_with_bot(
             tr.click_button(cur, btn_ok)
             r6 = tr.wait_for(
                 lambda t, b: bool(detect_risk_or_ban(t)) or ("已确认番号" in t) or ("10 分钟" in t) or ("10分钟" in t),
-                timeout=timeout,
+                timeout=wait_timeout,
             )
             if not r6:
                 return {"ok": False, "status": "failed", "reason": "步骤6超时：未收到已确认番号提示", "bot_reply": "", "dry_run": False}
@@ -1255,7 +1274,7 @@ def submit_item_with_bot(
             # 7) 发送完整 ED2K → 等待投稿成功
             _sleep_step(cfg)
             tr.send_text(ed2k)
-            r7 = tr.wait_for(lambda t, b: parse_success_reply(t)["matched"], timeout=timeout)
+            r7 = tr.wait_for(lambda t, b: parse_success_reply(t)["matched"], timeout=wait_timeout)
             if not r7:
                 return {"ok": False, "status": "failed", "reason": "步骤7超时：未收到投稿成功确认", "bot_reply": "", "dry_run": False}
             p7 = parse_success_reply(r7["text"])

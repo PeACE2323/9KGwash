@@ -742,6 +742,61 @@ check(
     (_res_fc_sub, _fc_sub.sent, _fc_sub.clicked, _paused_fc_sub),
 )
 
+# 回归：默认 Bot 回复超时 90s、BOT_REPLY_TIMEOUT 覆盖与 clamp、延迟回复与超时错误文案
+check("DEFAULT_BOT_REPLY_TIMEOUT 默认为 90.0s", tg_submitter.DEFAULT_BOT_REPLY_TIMEOUT == 90.0, tg_submitter.DEFAULT_BOT_REPLY_TIMEOUT)
+check("_resolve_bot_timeout 默认值与显式传参优先", tg_submitter._resolve_bot_timeout({}) == 90.0 and tg_submitter._resolve_bot_timeout({"BOT_REPLY_TIMEOUT": 120}, timeout=2.0) == 2.0)  # noqa: SLF001
+check(
+    "_resolve_bot_timeout 读取 BOT_REPLY_TIMEOUT 并 clamp 到 [10, 300]",
+    tg_submitter._resolve_bot_timeout({"BOT_REPLY_TIMEOUT": 45}) == 45.0  # noqa: SLF001
+    and tg_submitter._resolve_bot_timeout({"BOT_REPLY_TIMEOUT": 3}) == 10.0  # noqa: SLF001
+    and tg_submitter._resolve_bot_timeout({"BOT_REPLY_TIMEOUT": 999}) == 300.0  # noqa: SLF001
+    and tg_submitter._resolve_bot_timeout({"BOT_REPLY_TIMEOUT": "bad"}) == 90.0,  # noqa: SLF001
+)
+
+cmc_item = {
+    "id": "7C64B3D77D73A4EA63149EEDC44DB169",
+    "ed2k": "ed2k://|file|CMC-236_restored.mp4|3883254294|7C64B3D77D73A4EA63149EEDC44DB169|/",
+    "javdb_url": "https://javdb.com/v/Cmc236",
+    "fanhao": "CMC-236",
+    "decision": {"watermark": "none", "is_4k": False, "is_60fps": False, "is_cn_sub": False, "remark": ""},
+}
+cmc_check_text = (
+    "🔍 ED2K 查重\n未在已收录资源或有效投稿中找到相同文件。\n\n"
+    "📋 CMC-236 · 番号状态\n没查询到此稿\n\n"
+    "收录状态：暂未收录\n进行中：暂无"
+)
+
+
+def _make_delayed_check_scenario():
+    def _on_send(cli: _FakeTelethonClient, text: str):
+        if text.startswith("ed2k://"):
+            cli.push_bot(quota_msg, [])
+            # 模拟额度不足后延迟 4 次轮询才返回真正的查重结果
+            cli._pending_replies.append((4, cmc_check_text, ["📮 进行投稿", "🏠 返回面板"]))  # noqa: SLF001
+
+    return {"on_send": _on_send, "on_click": lambda *a: None}
+
+
+_fc_delay = _FakeTelethonClient(_make_delayed_check_scenario())
+_tr_delay = tg_submitter._TelethonTransport(_FakeTGMgr(_fc_delay), live_cfg, "bot", poll_interval=0.01)  # noqa: SLF001
+_res_delay = tg_submitter.check_item_with_bot(cmc_item, live_cfg, transport=_tr_delay, timeout=2.0)
+check(
+    "_TelethonTransport 忽略额度不足并持续等待延迟查重结果",
+    _res_delay["ok"] and _res_delay["can_submit"] and "CMC-236 · 番号状态" in _res_delay["bot_reply"],
+    _res_delay,
+)
+
+_fc_timeout = _FakeTelethonClient({"on_send": lambda *a: None, "on_click": lambda *a: None})
+_tr_timeout = tg_submitter._TelethonTransport(_FakeTGMgr(_fc_timeout), live_cfg, "bot", poll_interval=0.01)  # noqa: SLF001
+_res_timeout = tg_submitter.check_item_with_bot(cmc_item, live_cfg, transport=_tr_timeout, timeout=0.15)
+check(
+    "查重超时错误原因包含已等待秒数提示",
+    (not _res_timeout["ok"])
+    and ("等待 Bot 查重回复超时" in _res_timeout["reason"])
+    and ("已等待" in _res_timeout["reason"]),
+    _res_timeout,
+)
+
 # 严格单条闭环调度 & 全自动模式 3 分支
 ltx_submit_store.clear_state()
 ltx_submit_store.save_submit_config({
@@ -1572,7 +1627,7 @@ js_main = open(os.path.join(BASE, "app", "static", "js", "app.js"), "r", encodin
 js_sub = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), "r", encoding="utf-8").read()
 css = open(os.path.join(BASE, "app", "static", "css", "app.css"), "r", encoding="utf-8").read()
 
-check("版本号已升至 9.37.3", BASE_VERSION == "9.37.3", BASE_VERSION)
+check("版本号已升至 9.37.4", BASE_VERSION == "9.37.4", BASE_VERSION)
 check("HTML 保持恰有 3 个 class=\"progress\"", html.count('class="progress"') == 3, html.count('class="progress"'))
 check("HTML 含频道投稿子页签与面板", 'data-ltx-tab="submit"' in html and 'data-ltx-pane="submit"' in html)
 check("HTML 频道投稿队列含 card-fill、清空按钮与弹窗选项", "ltx-submit-queue-card" in html and 'id="ltxs-clear-btn"' in html and 'id="ltxs-clear-modal"' in html and 'id="ltxs-clear-fanhao"' in html and 'id="ltxs-fanhao-badge"' in html)

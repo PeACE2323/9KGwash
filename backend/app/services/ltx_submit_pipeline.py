@@ -178,6 +178,7 @@ def _process_check(item: dict, cfg: dict) -> bool:
         return False
     if not res.get("ok"):
         ltx_submit_store.update_item(iid, status="failed", error=res.get("reason") or "查重失败", bot_reply=res.get("bot_reply") or "")
+        logger.warning(f"📮 [投稿] {fh} 查重失败：{res.get('reason') or '查重失败'}")
         return True
     if res.get("can_submit"):
         ltx_submit_store.update_item(
