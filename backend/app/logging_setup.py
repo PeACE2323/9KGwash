@@ -58,13 +58,14 @@ CATEGORY_LABELS = {
     "dedup": "影片查重",
     "deliver": "文件投递",
     "ltx": "LTX 洗版",
+    "submit": "频道投稿",
     "emby": "Emby 中转",
     "system": "系统",
 }
 VALID_CATEGORIES = set(CATEGORY_LABELS)
 
 # 日志正文中的分类标签形如 "#wash#"
-_CATEGORY_TAG_RE = re.compile(r"#(wash|hound|dedup|deliver|ltx|emby|system)#")
+_CATEGORY_TAG_RE = re.compile(r"#(wash|hound|dedup|deliver|ltx|submit|emby|system)#")
 
 
 def tag(category: str, msg: str) -> str:
@@ -80,8 +81,16 @@ def tag(category: str, msg: str) -> str:
 
 def parse_category(message: str) -> str:
     """从日志正文中解析分类，未匹配返回 system。"""
-    m = _CATEGORY_TAG_RE.match(message or "")
-    return m.group(1) if m else "system"
+    msg = message or ""
+    m = _CATEGORY_TAG_RE.match(msg)
+    if not m:
+        return "system"
+    cat = m.group(1)
+    if cat == "ltx":
+        body = msg[m.end() :].lstrip()
+        if body.startswith("📮 [投稿]") or body.startswith("[投稿]"):
+            return "submit"
+    return cat
 
 
 def strip_category(message: str) -> str:

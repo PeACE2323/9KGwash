@@ -189,6 +189,12 @@
       modeBadge.textContent = data.dry_run ? "演练模式" : "实弹投稿";
       modeBadge.className = "ltx-badge " + (data.dry_run ? "warn" : "bad");
     }
+    const submitModeBadge = $("ltxs-submit-mode-badge");
+    if (submitModeBadge) {
+      const isAuto = data.submit_mode === "auto";
+      submitModeBadge.textContent = isAuto ? "全自动投稿" : "手动投稿";
+      submitModeBadge.className = "ltx-badge" + (isAuto ? " ok" : "");
+    }
     const dailyBadge = $("ltxs-daily-badge");
     if (dailyBadge) {
       dailyBadge.textContent = `今日 ${wk.daily_submitted || 0}/${wk.daily_limit || 30}`;
@@ -305,11 +311,17 @@
           : "")
       : `<div class="ltx-submit-no-frames">${it.status === "previewing" ? "正在离线并抽取关键帧…" : "暂无抽帧"}</div>`;
 
+    const insp = it.inspect || {};
+    const inspHtml = insp.summary
+      ? `<div class="ltx-submit-inspect${insp.has_98t_watermark ? " is-warn" : (insp.ok ? " is-ok" : "")}">${esc(insp.summary)}</div>`
+      : "";
+
     const canDecide = it.status === "ready_review" || it.status === "failed";
     const controls = canDecide
       ? `<div class="ltx-submit-flags">
            <label class="skill-check"><input type="checkbox" class="js-4k" ${dec.is_4k ? "checked" : ""}><span>4K</span></label>
            <label class="skill-check"><input type="checkbox" class="js-60" ${dec.is_60fps ? "checked" : ""}><span>60帧</span></label>
+           <label class="skill-check"><input type="checkbox" class="js-cnsub" ${dec.is_cn_sub ? "checked" : ""}><span>中字</span></label>
            <input type="text" class="js-wm ltx-submit-mini-input" placeholder="自定义水印(选填)" value="${esc(dec.custom_watermark || "")}">
            <input type="text" class="js-rm ltx-submit-mini-input" placeholder="备注(选填)" value="${esc(dec.remark || "")}">
          </div>
@@ -337,7 +349,8 @@
             ${it.javdb_url ? `<a class="btn btn-ghost btn-xs" href="${esc(it.javdb_url)}" target="_blank" rel="noopener">JavDB ↗</a>` : ""}
           </div>
         </header>
-        <div class="ltx-submit-fname" title="${esc(it.filename)}">${esc(it.filename || it.title || "")}</div>
+        <div class="ltx-submit-fname" title="${esc(it.raw_filename || it.filename)}">${esc(it.filename || it.title || "")}</div>
+        ${inspHtml}
         ${it.error ? `<div class="ltx-submit-err">${esc(it.error)}</div>` : ""}
         ${frameHtml}
         ${controls}
@@ -398,6 +411,7 @@
       action,
       is_4k: !!(card && card.querySelector(".js-4k") && card.querySelector(".js-4k").checked),
       is_60fps: !!(card && card.querySelector(".js-60") && card.querySelector(".js-60").checked),
+      is_cn_sub: !!(card && card.querySelector(".js-cnsub") && card.querySelector(".js-cnsub").checked),
       custom_watermark: card && card.querySelector(".js-wm") ? card.querySelector(".js-wm").value.trim() : "",
       remark: card && card.querySelector(".js-rm") ? card.querySelector(".js-rm").value.trim() : "",
     };
@@ -455,6 +469,10 @@
       SUBMIT_GAP_SEC: Number(($("ltxs-submit-gap") && $("ltxs-submit-gap").value) || 20),
       DAILY_LIMIT: Number(($("ltxs-daily-limit") && $("ltxs-daily-limit").value) || 30),
       DRY_RUN: !!($("ltxs-dry-run") && $("ltxs-dry-run").checked),
+      SUBMIT_MODE: ($("ltxs-submit-mode") && $("ltxs-submit-mode").value) || "manual",
+      VLM_API_BASE: ($("ltxs-vlm-base") && $("ltxs-vlm-base").value.trim()) || "",
+      VLM_API_KEY: ($("ltxs-vlm-key") && $("ltxs-vlm-key").value.trim()) || "",
+      VLM_MODEL: ($("ltxs-vlm-model") && $("ltxs-vlm-model").value.trim()) || "",
       ENABLED: !!($("ltxs-enabled") && $("ltxs-enabled").checked),
     };
   }
@@ -489,6 +507,10 @@
     setVal("ltxs-submit-gap", c.SUBMIT_GAP_SEC);
     setVal("ltxs-daily-limit", c.DAILY_LIMIT);
     setChk("ltxs-dry-run", c.DRY_RUN);
+    setVal("ltxs-submit-mode", c.SUBMIT_MODE || "manual");
+    setVal("ltxs-vlm-base", c.VLM_API_BASE);
+    setVal("ltxs-vlm-key", c.VLM_API_KEY);
+    setVal("ltxs-vlm-model", c.VLM_MODEL);
     setChk("ltxs-enabled", c.ENABLED);
 
     if ($("ltxs-mount-preview")) {
@@ -659,6 +681,22 @@
           setMsg("ltxs-cd2-msg", `成功（目录可读写，配额 ${r.quota || 0}）`, "ok");
         } else {
           setMsg("ltxs-cd2-msg", data.error || "测试失败", "err");
+        }
+      });
+    }
+
+    // 自动识图引擎自检
+    if ($("ltxs-inspector-test-btn")) {
+      $("ltxs-inspector-test-btn").addEventListener("click", async () => {
+        setMsg("ltxs-inspector-msg", "测试中…", "");
+        const { okHttp, data } = await api("/api/ltx/submit/inspector/test", { method: "POST", body: JSON.stringify(formPayload()) });
+        const r = (data && data.result) || {};
+        const ocrTxt = r.ocr_ok ? "OCR 就绪" : `OCR 不可用(${r.ocr_error || ""})`;
+        const vlmTxt = r.vlm_configured ? `VLM: ${r.vlm_message || ""}` : "VLM 未配置";
+        if (okHttp && data.ok) {
+          setMsg("ltxs-inspector-msg", `${ocrTxt} · ${vlmTxt}`, "ok");
+        } else {
+          setMsg("ltxs-inspector-msg", `${ocrTxt} · ${vlmTxt}`, "err");
         }
       });
     }

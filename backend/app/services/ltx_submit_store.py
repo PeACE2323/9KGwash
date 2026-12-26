@@ -21,7 +21,7 @@ from .. import config as app_config
 from ..logging_setup import categorized
 from . import ltx_store
 
-logger = categorized("ltx")
+logger = categorized("submit")
 
 SUBMIT_CONFIG_FILE = os.path.join(app_config.CONFIG_DIR, "ltx_submit.json")
 SUBMIT_STATE_FILE = os.path.join(app_config.CONFIG_DIR, "ltx_submit_state.json")
@@ -47,13 +47,19 @@ VALID_STATUSES = (
     "failed",
 )
 
-SECRET_KEYS = ("TG_API_HASH", "CD2_PASS", "CD2_TOKEN", "JAVDB_COOKIE")
+SECRET_KEYS = ("TG_API_HASH", "CD2_PASS", "CD2_TOKEN", "JAVDB_COOKIE", "VLM_API_KEY")
 
 DEFAULT_SUBMIT_CONFIG = {
     # 定时自动巡检与自动流水线总开关（手动操作不受此开关限制，仅受 paused 熔断限制）
     "ENABLED": False,
     # 演练模式：开启时不会真正向投稿 Bot 发送确认/完成投稿
     "DRY_RUN": True,
+    # 投稿模式：manual 手动审图投稿 / auto 全自动投稿（截屏识图后自动跳过 98T 或入队投稿）
+    "SUBMIT_MODE": "manual",
+    # 自动识图 VLM（OpenAI 兼容视觉 API，未配置时回退本地 RapidOCR）
+    "VLM_API_BASE": "",
+    "VLM_API_KEY": "",
+    "VLM_MODEL": "",
     # Telegram Userbot 配置
     "TG_API_ID": "",
     "TG_API_HASH": "",
@@ -201,6 +207,11 @@ def normalize_submit_config(raw: dict) -> dict:
 
     out["ENABLED"] = bool(out.get("ENABLED", False))
     out["DRY_RUN"] = bool(out.get("DRY_RUN", True))
+    mode = str(out.get("SUBMIT_MODE") or "manual").strip().lower()
+    out["SUBMIT_MODE"] = mode if mode in ("manual", "auto") else "manual"
+    out["VLM_API_BASE"] = str(out.get("VLM_API_BASE") or "").strip().rstrip("/")
+    out["VLM_API_KEY"] = str(out.get("VLM_API_KEY") or "").strip()
+    out["VLM_MODEL"] = str(out.get("VLM_MODEL") or "").strip()
 
     out["TG_API_ID"] = str(out.get("TG_API_ID") or "").strip()
     out["TG_API_HASH"] = str(out.get("TG_API_HASH") or "").strip()
@@ -275,6 +286,7 @@ def masked_config() -> dict:
     out["has_cd2_pass"] = bool(cfg.get("CD2_PASS"))
     out["has_cd2_token"] = bool(cfg.get("CD2_TOKEN"))
     out["has_javdb_cookie"] = bool(cfg.get("JAVDB_COOKIE"))
+    out["has_vlm_api_key"] = bool(cfg.get("VLM_API_KEY"))
     return out
 
 
@@ -383,6 +395,7 @@ def _default_item(item_id: str) -> dict:
         "id": item_id,
         "ed2k": "",
         "filename": "",
+        "raw_filename": "",
         "size": 0,
         "fanhao": "",
         "title": "",
@@ -394,11 +407,13 @@ def _default_item(item_id: str) -> dict:
         "frames": [],
         "corners": [],
         "probe": {},
+        "inspect": {},
         "decision": {
             "watermark": "",
             "custom_watermark": "",
             "is_4k": False,
             "is_60fps": False,
+            "is_cn_sub": False,
             "remark": "",
         },
         "error": "",

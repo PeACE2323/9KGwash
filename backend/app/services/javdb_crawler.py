@@ -20,7 +20,7 @@ import requests
 from ..logging_setup import categorized
 from . import fanhao, ltx_submit_store
 
-logger = categorized("ltx")
+logger = categorized("submit")
 
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -70,15 +70,60 @@ def unobfuscate_cf_emails(html_text: str) -> str:
     return out
 
 
+_VIDEO_EXT_RE = re.compile(
+    r"\.(mp4|mkv|avi|wmv|mov|ts|m2ts|flv|m4v|webm)(?=$|[\s._\-\[\]()（）【】])",
+    re.IGNORECASE,
+)
+
+
+def optimize_ed2k_filename(raw_name: str) -> str:
+    """规范化 ED2K 文件名，确保以合法视频扩展名结尾。
+
+    示例：
+    - ``DANDY-806.mp4 LTX`` -> ``DANDY-806.mp4``
+    - ``DANDY-806 .MKV [LTX]`` -> ``DANDY-806.mkv``
+    - ``DANDY-806-LTX`` -> ``DANDY-806-LTX.mp4``
+    """
+    name = str(raw_name or "")
+    name = name.replace("\r", " ").replace("\n", " ").replace("|", " ")
+    name = re.sub(r"\s+", " ", name).strip()
+    if not name:
+        return name
+
+    # 找到最后一个合法视频扩展名，截断其后的多余尾缀（如 " LTX" / "_LTX" / " [4K]"）
+    matches = list(_VIDEO_EXT_RE.finditer(name))
+    if matches:
+        last = matches[-1]
+        ext = last.group(1).lower()
+        stem = name[: last.start()].rstrip(" ._")
+        if stem:
+            return f"{stem}.{ext}"
+        return f"{name[: last.start()]}.{ext}"
+
+    # 没有任何可识别的视频扩展名，自动补 .mp4
+    stem = name.rstrip(" .")
+    return f"{stem}.mp4" if stem else name
+
+
+def optimize_ed2k(uri: str) -> str:
+    """幂等优化 ED2K 链接，非合法 ED2K 原样返回去首尾空白文本。"""
+    raw = str(uri or "").strip()
+    if not raw:
+        return ""
+    parsed = parse_ed2k(raw)
+    return parsed["ed2k"] if parsed else raw
+
+
 def parse_ed2k(uri: str) -> dict | None:
-    """解析 ``ed2k://|file|<name>|<size>|<hash>|/``。失败返回 None。"""
+    """解析并优化 ``ed2k://|file|<name>|<size>|<hash>|/``。失败返回 None。"""
     raw = html_lib.unescape(str(uri or "").strip())
     if not raw.lower().startswith("ed2k://|file|"):
         return None
     parts = raw.split("|")
     if len(parts) < 5:
         return None
-    filename = unquote(parts[2]).strip()
+    raw_filename = unquote(parts[2]).strip()
+    filename = optimize_ed2k_filename(raw_filename)
     try:
         size = int(parts[3])
     except ValueError:
@@ -87,7 +132,13 @@ def parse_ed2k(uri: str) -> dict | None:
     if not re.fullmatch(r"[0-9A-F]{32}", h):
         return None
     canonical = f"ed2k://|file|{filename}|{size}|{h}|/"
-    return {"ed2k": canonical, "filename": filename, "size": size, "hash": h}
+    return {
+        "ed2k": canonical,
+        "filename": filename,
+        "raw_filename": raw_filename,
+        "size": size,
+        "hash": h,
+    }
 
 
 _CF_NORMAL_PAGE_MARKERS = (
@@ -259,7 +310,7 @@ def parse_detail_page(html_text: str, javdb_url: str, *, keyword: str = "ltx") -
             continue
         if parsed["hash"] in seen_hashes:
             continue
-        if kw_low and kw_low not in parsed["filename"].lower():
+        if kw_low and kw_low not in parsed["raw_filename"].lower() and kw_low not in parsed["filename"].lower():
             continue
         seen_hashes.add(parsed["hash"])
         ed2k_items.append(parsed)
@@ -384,7 +435,8 @@ def crawl_single_url(cfg: dict | None, url: str, *, session=None) -> dict:
     skipped_existing = 0
     skipped_excluded = 0
     for ed in detail.get("ed2k_items") or []:
-        if _is_excluded(ed["filename"], excludes):
+        raw_name = ed.get("raw_filename") or ed["filename"]
+        if _is_excluded(raw_name, excludes) or _is_excluded(ed["filename"], excludes):
             skipped_excluded += 1
             continue
         existing = ltx_submit_store.get_item(ed["hash"])
@@ -395,6 +447,7 @@ def crawl_single_url(cfg: dict | None, url: str, *, session=None) -> dict:
             ed["hash"],
             ed2k=ed["ed2k"],
             filename=ed["filename"],
+            raw_filename=raw_name,
             size=ed["size"],
             fanhao=detail.get("fanhao") or "",
             title=detail.get("title") or "",

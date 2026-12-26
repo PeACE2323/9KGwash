@@ -9,10 +9,10 @@ from flask import Blueprint, Response, jsonify, request
 
 from .. import config as app_config
 from ..logging_setup import categorized
-from ..services import cd2_client, javdb_crawler, ltx_submit_pipeline, ltx_submit_store, tg_submitter
+from ..services import cd2_client, frame_inspector, javdb_crawler, ltx_submit_pipeline, ltx_submit_store, tg_submitter
 
 bp = Blueprint("ltx_submit_api", __name__, url_prefix="/api/ltx/submit")
-logger = categorized("ltx")
+logger = categorized("submit")
 
 _ITEM_ID_RE = re.compile(r"^[0-9A-Fa-f]{16,64}$")
 _FRAME_FILE_RE = re.compile(r"^(?:frame_\d+|corner_(?:tl|tr|bl|br))\.jpg$")
@@ -34,6 +34,9 @@ def _merged_creds_from_request(data: dict) -> dict:
         "CD2_OFFLINE_DIR",
         "JAVDB_BASE",
         "JAVDB_COOKIE",
+        "VLM_API_BASE",
+        "VLM_API_KEY",
+        "VLM_MODEL",
     ):
         if key not in data:
             continue
@@ -74,6 +77,7 @@ def save_config():
     for key in (
         "ENABLED",
         "DRY_RUN",
+        "SUBMIT_MODE",
         "AUTO_CLEAN_OFFLINE",
         "OFFLINE_WAIT_SECONDS",
         "JAVDB_ENTRY_URLS",
@@ -94,7 +98,8 @@ def save_config():
 
     mount_dir = cd2_client.resolve_mount_dir(app_config.mount_base_path(), res.get("CD2_OFFLINE_DIR") or "")
     logger.info(
-        f"📮 [投稿] 配置已保存：定时={'启用' if res.get('ENABLED') else '关闭'}，"
+        f"📮 [投稿] 配置已保存：模式={'全自动' if res.get('SUBMIT_MODE') == 'auto' else '手动'}，"
+        f"定时={'启用' if res.get('ENABLED') else '关闭'}，"
         f"演练={'是' if res.get('DRY_RUN') else '否'}，"
         f"CD2离线目录={res.get('CD2_OFFLINE_DIR') or '未设置'}，"
         f"代理={ltx_submit_store.mask_proxy_url(res.get('PROXY_URL') or '') or '无'}。"
@@ -123,6 +128,7 @@ def status():
             "scheduler": ltx_submit_store.scheduler_status(),
             "tg": tg_state,
             "dry_run": bool(cfg.get("DRY_RUN", True)),
+            "submit_mode": str(cfg.get("SUBMIT_MODE") or "manual"),
             "enabled": bool(cfg.get("ENABLED", False)),
             "cd2_configured": bool(
                 cfg.get("CD2_BASE")
@@ -223,6 +229,14 @@ def cd2_test():
     return jsonify({"ok": bool(res.get("ok")), "result": res, "error": res.get("error") or ""})
 
 
+@bp.route("/inspector/test", methods=["POST"])
+def inspector_test():
+    data = request.get_json(silent=True) or {}
+    cfg = _merged_creds_from_request(data)
+    res = frame_inspector.test_inspector(cfg)
+    return jsonify({"ok": bool(res.get("ok")), "result": res, "error": res.get("error") or ""})
+
+
 # ---------------------------------------------------------------------------
 # JavDB 巡检 / 手动补录
 # ---------------------------------------------------------------------------
@@ -304,6 +318,7 @@ def decide(item_id: str):
     action = str(data.get("action") or "").strip().lower()
     is_4k = bool(data.get("is_4k", (item.get("decision") or {}).get("is_4k", False)))
     is_60fps = bool(data.get("is_60fps", (item.get("decision") or {}).get("is_60fps", False)))
+    is_cn_sub = bool(data.get("is_cn_sub", (item.get("decision") or {}).get("is_cn_sub", False)))
     remark = str(data.get("remark") or "").strip()[:120]
     custom_wm = str(data.get("custom_watermark") or "").strip()[:60]
 
@@ -316,6 +331,7 @@ def decide(item_id: str):
                 "custom_watermark": "",
                 "is_4k": is_4k,
                 "is_60fps": is_60fps,
+                "is_cn_sub": is_cn_sub,
                 "remark": remark,
             },
             error="",
@@ -332,6 +348,7 @@ def decide(item_id: str):
                 "custom_watermark": custom_wm,
                 "is_4k": is_4k,
                 "is_60fps": is_60fps,
+                "is_cn_sub": is_cn_sub,
                 "remark": remark,
             },
             error="",
@@ -341,7 +358,7 @@ def decide(item_id: str):
         updated = ltx_submit_store.update_item(
             item_id,
             status="skipped_98t",
-            decision={"watermark": "98t", "is_4k": is_4k, "is_60fps": is_60fps, "remark": remark},
+            decision={"watermark": "98t", "is_4k": is_4k, "is_60fps": is_60fps, "is_cn_sub": is_cn_sub, "remark": remark},
             error="人工标记含 98T 水印，已跳过防违规",
         )
         ltx_submit_store.remove_frames_dir(item_id)

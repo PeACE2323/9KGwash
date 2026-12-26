@@ -1,9 +1,13 @@
-"""频道投稿：后台流水线协调器。
+"""频道投稿：后台流水线协调器（严格单条串行闭环）。
 
-单后台 Worker 线程按优先级推进状态机：
-1. ``queued_submit``：优先完成人工已拍板的投稿（受 ``DAILY_LIMIT`` / ``SUBMIT_GAP_SEC`` / ``paused`` 保护）；
-2. ``collected``：调用 TG Bot 仅查重（未收录 → ``need_preview``，已收录/进行中 → ``skipped_dup``）；
-3. ``need_preview``：调用 CD2 离线到挂载目录 → ``ffprobe`` 识别 4K/60帧 → ``ffmpeg`` 抽 4 帧 + 四角放大 → 可选清理临时文件 → ``ready_review``。
+单后台 Worker 线程按**下游优先**顺序推进状态机，同一时间只闭环处理 1 条记录：
+1. ``queued_submit``：优先完成当前待投稿条目并等待 Bot 响应（受 ``DAILY_LIMIT`` / ``SUBMIT_GAP_SEC`` / ``paused`` 保护）；
+2. ``need_preview``：调用 CD2 离线到挂载目录 → ``ffprobe`` 探测 4K/60帧/软字幕 → ``ffmpeg`` 抽帧与四角放大
+   → 双引擎识图（VLM 优先 + RapidOCR 回退）→
+   - 全自动模式（``SUBMIT_MODE=auto``）：检出 98Tang.com 水印直接跳过 ``skipped_98t``；确认无水印自动入队 ``queued_submit``；
+     识图失败或不确定安全降级为 ``ready_review``；
+   - 手动模式（``SUBMIT_MODE=manual``）：进入 ``ready_review`` 等待人工审图拍板；
+3. ``collected``：仅在不存在 ``queued_submit`` 与 ``need_preview`` 时，取 1 条调用 TG Bot 查重（含图一自动补发番号查图二）。
 
 注意：``ENABLED`` 仅控制后台定时巡检与自动触发；用户在页面手动点审图提交（``queued_submit``）
 与手动巡检（``trigger_crawl_async``）不受 ``ENABLED`` 限制，只受 ``paused`` 安全熔断限制。
@@ -17,9 +21,9 @@ import time
 
 from .. import config as app_config
 from ..logging_setup import categorized
-from . import cd2_client, frame_probe, javdb_crawler, ltx_submit_store, tg_submitter
+from . import cd2_client, frame_inspector, frame_probe, javdb_crawler, ltx_submit_store, tg_submitter
 
-logger = categorized("ltx")
+logger = categorized("submit")
 
 _worker_lock = threading.Lock()
 _worker_thread: threading.Thread | None = None
@@ -172,8 +176,9 @@ def _process_preview(item: dict, cfg: dict) -> bool:
     _set_runtime(action=f"正在离线抽帧 {fh}", current_id=iid, current_fanhao=fh)
 
     try:
+        ed2k_opt = javdb_crawler.optimize_ed2k(item.get("ed2k") or "")
         cli = cd2_client.client_from_config(cfg)
-        add_res = cli.add_offline_files(item.get("ed2k") or "", off_dir, check_after_secs=5)
+        add_res = cli.add_offline_files(ed2k_opt, off_dir, check_after_secs=5)
         if not add_res.get("success"):
             ltx_submit_store.update_item(
                 iid,
@@ -191,7 +196,7 @@ def _process_preview(item: dict, cfg: dict) -> bool:
             wait_seconds=wait_sec,
             client=cli,
             cd2_offline_dir=off_dir,
-            ed2k_url=item.get("ed2k") or "",
+            ed2k_url=ed2k_opt,
         )
         if ferr or not local_file:
             ltx_submit_store.update_item(iid, status="failed", error=ferr or "未找到离线完成文件")
@@ -213,20 +218,107 @@ def _process_preview(item: dict, cfg: dict) -> bool:
             ltx_submit_store.update_item(iid, status="failed", error=xerr, probe=probe)
             return True
 
+        inspect_res = frame_inspector.inspect_item_frames(
+            out_dir,
+            frames,
+            corners,
+            probe=probe,
+            filename=item.get("raw_filename") or item.get("filename") or "",
+            cfg=cfg,
+        )
+        is_4k = bool(probe.get("is_4k", False))
+        is_60fps = bool(probe.get("is_60fps", False))
+        is_cn_sub = bool(inspect_res.get("has_chinese_subtitle", False) or probe.get("has_cn_sub_stream", False))
+        submit_mode = str(cfg.get("SUBMIT_MODE") or "manual").strip().lower()
+        summary = str(inspect_res.get("summary") or "")
+
+        if submit_mode == "auto":
+            if inspect_res.get("ok") and inspect_res.get("has_98t_watermark"):
+                ltx_submit_store.update_item(
+                    iid,
+                    status="skipped_98t",
+                    frames=frames,
+                    corners=corners,
+                    probe=probe,
+                    inspect=inspect_res,
+                    decision={
+                        "watermark": "98t",
+                        "custom_watermark": "",
+                        "is_4k": is_4k,
+                        "is_60fps": is_60fps,
+                        "is_cn_sub": is_cn_sub,
+                    },
+                    error=f"全自动识图检出 98Tang.com 水印，已跳过（{summary}）",
+                )
+                ltx_submit_store.remove_frames_dir(iid)
+                logger.info(f"📮 [投稿] {fh} 全自动识图检出 98Tang.com 水印，已跳过防违规。")
+                return True
+
+            conf = str(inspect_res.get("confidence") or "low").lower()
+            if (
+                inspect_res.get("ok")
+                and conf in ("high", "medium")
+                and not inspect_res.get("has_other_watermark", False)
+            ):
+                ltx_submit_store.update_item(
+                    iid,
+                    status="queued_submit",
+                    frames=frames,
+                    corners=corners,
+                    probe=probe,
+                    inspect=inspect_res,
+                    decision={
+                        "watermark": "none",
+                        "custom_watermark": "",
+                        "is_4k": is_4k,
+                        "is_60fps": is_60fps,
+                        "is_cn_sub": is_cn_sub,
+                        "remark": "",
+                    },
+                    error="",
+                )
+                logger.info(
+                    f"📮 [投稿] {fh} 全自动识图确认无 98T 水印（中字={is_cn_sub}, 4K={is_4k}, 60帧={is_60fps}），"
+                    f"已加入投稿队列等待 Bot 完成。"
+                )
+                return True
+
+            reason = str(inspect_res.get("reason") or ("存在其他未知水印" if inspect_res.get("has_other_watermark") else "置信度不足"))
+            ltx_submit_store.update_item(
+                iid,
+                status="ready_review",
+                frames=frames,
+                corners=corners,
+                probe=probe,
+                inspect=inspect_res,
+                decision={
+                    "watermark": "",
+                    "is_4k": is_4k,
+                    "is_60fps": is_60fps,
+                    "is_cn_sub": is_cn_sub,
+                },
+                error=f"自动识图不确定，已转人工审核：{reason}",
+            )
+            logger.warning(f"📮 [投稿] {fh} 全自动识图不确定（{reason}），已安全降级为待人工审核。")
+            return True
+
         ltx_submit_store.update_item(
             iid,
             status="ready_review",
             frames=frames,
             corners=corners,
             probe=probe,
+            inspect=inspect_res,
             decision={
-                "is_4k": bool(probe.get("is_4k", False)),
-                "is_60fps": bool(probe.get("is_60fps", False)),
+                "is_4k": is_4k,
+                "is_60fps": is_60fps,
+                "is_cn_sub": is_cn_sub,
             },
             error="",
         )
         logger.info(
-            f"📮 [投稿] {fh} 抽帧完成（{len(frames)} 帧，4K={probe.get('is_4k')}, 60帧={probe.get('is_60fps')}），等待人工审核。"
+            f"📮 [投稿] {fh} 抽帧完成（{len(frames)} 帧，4K={is_4k}, 60帧={is_60fps}, 中字={is_cn_sub}），"
+            f"等待人工审核。{summary}"
         )
     except Exception as e:  # noqa: BLE001
         ltx_submit_store.update_item(iid, status="failed", error=f"离线抽帧异常: {e}")
@@ -241,7 +333,7 @@ def _worker_tick() -> bool:
 
     cfg = ltx_submit_store.current_submit_config()
 
-    # 1) 优先处理人工拍板的投稿队列
+    # 1) 严格下游优先：先消化 queued_submit（未完成前绝不越级查重下一条）
     nxt_submit = ltx_submit_store.pop_next_by_status("queued_submit")
     if nxt_submit:
         if cfg.get("DRY_RUN", True) or _tg_ready(cfg):
@@ -249,15 +341,26 @@ def _worker_tick() -> bool:
         _set_runtime(action="等待 Telegram 登录后投稿", current_id="", current_fanhao="")
         return False
 
-    # 2) 处理查重队列（TG 就绪时自动消化）
-    nxt_check = ltx_submit_store.pop_next_by_status("collected")
-    if nxt_check and _tg_ready(cfg):
-        return _process_check(nxt_check, cfg)
-
-    # 3) 处理离线抽帧队列（CD2 就绪时自动消化）
+    # 2) 再消化 need_preview（完成转存、抽帧、识图后再查重下一条）
     nxt_prev = ltx_submit_store.pop_next_by_status("need_preview")
-    if nxt_prev and _cd2_ready(cfg):
-        return _process_preview(nxt_prev, cfg)
+    if nxt_prev:
+        if _cd2_ready(cfg):
+            return _process_preview(nxt_prev, cfg)
+        _set_runtime(action="等待 CloudDrive2 配置后离线抽帧", current_id="", current_fanhao="")
+        return False
+
+    # 3) 仅当前面两条流水线清空时，才取 1 条 collected 向 Bot 查重
+    nxt_check = ltx_submit_store.pop_next_by_status("collected")
+    if nxt_check:
+        if str(cfg.get("SUBMIT_MODE") or "manual").lower() == "auto":
+            daily_limit = int(cfg.get("DAILY_LIMIT") or 30)
+            if ltx_submit_store.daily_submitted_count() >= daily_limit:
+                _set_runtime(action=f"已达今日上限（{daily_limit}），暂停新查重", current_id="", current_fanhao="")
+                return False
+        if not _tg_ready(cfg):
+            _set_runtime(action="等待 Telegram 登录后查重", current_id="", current_fanhao="")
+            return False
+        return _process_check(nxt_check, cfg)
 
     _set_runtime(action="空闲", current_id="", current_fanhao="")
     return False

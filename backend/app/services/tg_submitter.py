@@ -19,9 +19,10 @@ import time
 from urllib.parse import urlparse
 
 from ..logging_setup import categorized
-from . import ltx_submit_store
+from . import fanhao as fanhao_svc
+from . import javdb_crawler, ltx_submit_store
 
-logger = categorized("ltx")
+logger = categorized("submit")
 
 try:
     from telethon import TelegramClient
@@ -169,27 +170,78 @@ def find_button_text(buttons, keyword: str) -> str:
     return ""
 
 
-def parse_check_reply(text: str, buttons=None, fanhao: str = "") -> dict:
-    """解析图 1 风格的「ED2K 查重」回复。
+# 查重「报错快返」关键词（如缺少扩展名/格式错误）
+_FATAL_CHECK_KEYWORDS = (
+    "缺少可识别的扩展名",
+    "资源文件缺少",
+    "ed2k 格式",
+    "ed2k格式",
+    "链接无效",
+    "格式错误",
+)
 
-    返回 ``{"matched": bool, "can_submit": bool, "reason": str, "risk": str}``。
+# 查重「需要补发番号」关键词（图一）
+_NEED_FANHAO_KEYWORDS = (
+    "未能确定唯一番号",
+    "请直接发送番号",
+    "发送番号查看",
+)
+
+
+def parse_check_reply(text: str, buttons=None, fanhao: str = "") -> dict:
+    """解析图 1 / 图 2 风格的「ED2K 查重」或「番号状态」回复。
+
+    返回 ``{"matched": bool, "can_submit": bool, "need_fanhao": bool, "fatal_error": str, "reason": str, "risk": str}``。
     """
     body = str(text or "")
     flat_btns = _flatten_buttons(buttons)
     risk = detect_risk_or_ban(body)
     if risk:
-        return {"matched": True, "can_submit": False, "reason": risk, "risk": risk}
+        return {
+            "matched": True,
+            "can_submit": False,
+            "need_fanhao": False,
+            "fatal_error": "",
+            "reason": risk,
+            "risk": risk,
+        }
+
+    # 明确报错快返（如 ❌ 资源文件缺少可识别的扩展名），避免死等超时
+    if "❌" in body or any(kw.lower() in body.lower() for kw in _FATAL_CHECK_KEYWORDS):
+        err_msg = body.strip()[:160]
+        return {
+            "matched": True,
+            "can_submit": False,
+            "need_fanhao": False,
+            "fatal_error": err_msg,
+            "reason": err_msg,
+            "risk": "",
+        }
 
     is_check_msg = ("ED2K 查重" in body) or ("ED2K查重" in body) or ("番号状态" in body)
     if not is_check_msg:
-        return {"matched": False, "can_submit": False, "reason": "", "risk": ""}
+        return {
+            "matched": False,
+            "can_submit": False,
+            "need_fanhao": False,
+            "fatal_error": "",
+            "reason": "",
+            "risk": "",
+        }
 
     # 若指定了番号且消息明确写着别的番号，判定为不匹配（防串台）
     if fanhao:
         target = _norm_fanhao(fanhao)
         m_code = re.search(r"([A-Za-z]{2,10}-\d{2,6}(?:-\d+)?)\s*[·・]\s*番号状态", body)
         if m_code and _norm_fanhao(m_code.group(1)) != target:
-            return {"matched": False, "can_submit": False, "reason": "", "risk": ""}
+            return {
+                "matched": False,
+                "can_submit": False,
+                "need_fanhao": False,
+                "fatal_error": "",
+                "reason": "",
+                "risk": "",
+            }
 
     # 检查「进行中：...」是否不是「暂无」
     m_prog = re.search(r"进行中[:：]\s*([^\n]+)", body)
@@ -199,20 +251,31 @@ def parse_check_reply(text: str, buttons=None, fanhao: str = "") -> dict:
             return {
                 "matched": True,
                 "can_submit": False,
+                "need_fanhao": False,
+                "fatal_error": "",
                 "reason": f"已有进行中投稿：{prog_val[:60]}",
                 "risk": "",
             }
 
-    # 明确未找到相同文件
+    # 明确未找到相同文件 / 未收录
     no_same_file = (
         ("未在已收录资源或有效投稿中找到相同文件" in body)
         or ("未找到相同文件" in body)
+        or ("没查询到此稿" in body)
+        or ("暂未收录" in body)
         or ("未收录" in body and "暂未收录" in body)
     )
     if not no_same_file:
         for kw in _DUP_BLOCK_KEYWORDS:
             if kw in body:
-                return {"matched": True, "can_submit": False, "reason": f"查重命中：{kw}", "risk": ""}
+                return {
+                    "matched": True,
+                    "can_submit": False,
+                    "need_fanhao": False,
+                    "fatal_error": "",
+                    "reason": f"查重命中：{kw}",
+                    "risk": "",
+                }
 
     # 额外检查收录状态行
     m_col = re.search(r"收录状态[:：]\s*([^\n]+)", body)
@@ -222,15 +285,31 @@ def parse_check_reply(text: str, buttons=None, fanhao: str = "") -> dict:
             return {
                 "matched": True,
                 "can_submit": False,
+                "need_fanhao": False,
+                "fatal_error": "",
                 "reason": f"频道已收录：{col_val[:60]}",
                 "risk": "",
             }
 
     has_submit_btn = bool(find_button_text(flat_btns, "进行投稿"))
     if not has_submit_btn:
+        asks_fanhao = any(kw in body for kw in _NEED_FANHAO_KEYWORDS) or (
+            no_same_file and ("ED2K 查重" in body or "ED2K查重" in body)
+        )
+        if asks_fanhao:
+            return {
+                "matched": True,
+                "can_submit": False,
+                "need_fanhao": True,
+                "fatal_error": "",
+                "reason": "未能确定唯一番号，需要发送番号查询",
+                "risk": "",
+            }
         return {
             "matched": True,
             "can_submit": False,
+            "need_fanhao": False,
+            "fatal_error": "",
             "reason": "查重回复中未出现「进行投稿」按钮",
             "risk": "",
         }
@@ -239,11 +318,20 @@ def parse_check_reply(text: str, buttons=None, fanhao: str = "") -> dict:
         return {
             "matched": True,
             "can_submit": False,
+            "need_fanhao": False,
+            "fatal_error": "",
             "reason": "未确认资源未被收录（保守跳过）",
             "risk": "",
         }
 
-    return {"matched": True, "can_submit": True, "reason": "未收录，可投稿", "risk": ""}
+    return {
+        "matched": True,
+        "can_submit": True,
+        "need_fanhao": False,
+        "fatal_error": "",
+        "reason": "未收录，可投稿",
+        "risk": "",
+    }
 
 
 def parse_verify_reply(text: str, buttons=None, expected_fanhao: str = "") -> dict:
@@ -702,54 +790,180 @@ def _trip_circuit(reason: str) -> None:
     ltx_submit_store.set_paused(True, reason)
 
 
+def _resolve_item_fanhao(item: dict) -> str:
+    code = str(item.get("fanhao") or "").strip().upper()
+    if code:
+        return code
+    for field in ("raw_filename", "filename", "title"):
+        val = str(item.get(field) or "").strip()
+        if not val:
+            continue
+        parsed_fh = fanhao_svc.parse_fanhao_info(val)
+        if isinstance(parsed_fh, tuple) and parsed_fh and parsed_fh[0]:
+            return str(parsed_fh[0]).strip().upper()
+    return ""
+
+
+def _bot_check_flow(tr, item: dict, cfg: dict, timeout: float = 25.0) -> dict:
+    """统一二段式查重流程（发优化 ED2K → 若 Bot 要求则补发番号查图二）。
+
+    返回 ``{"ok": bool, "reply": dict|None, "parsed": dict, "bot_reply": str, "reason": str, "risk": str, "fatal": bool}``。
+    """
+    ed2k = javdb_crawler.optimize_ed2k(str(item.get("ed2k") or "").strip())
+    code = _resolve_item_fanhao(item)
+    if not ed2k:
+        return {
+            "ok": False,
+            "reply": None,
+            "parsed": {},
+            "bot_reply": "",
+            "reason": "缺少 ED2K 链接",
+            "risk": "",
+            "fatal": True,
+        }
+
+    tr.send_text(ed2k)
+
+    def _pred(text: str, btns: list[str]) -> bool:
+        return parse_check_reply(text, btns, fanhao=code)["matched"]
+
+    r1 = tr.wait_for(_pred, timeout=timeout)
+    if not r1:
+        return {
+            "ok": False,
+            "reply": None,
+            "parsed": {},
+            "bot_reply": "",
+            "reason": "等待 Bot 查重回复超时",
+            "risk": "",
+            "fatal": True,
+        }
+    p1 = parse_check_reply(r1.get("text", ""), r1.get("buttons", []), fanhao=code)
+    if p1.get("risk"):
+        _trip_circuit(p1["risk"])
+        return {
+            "ok": False,
+            "reply": r1,
+            "parsed": p1,
+            "bot_reply": r1.get("text", ""),
+            "reason": p1["risk"],
+            "risk": p1["risk"],
+            "fatal": True,
+        }
+    if p1.get("fatal_error"):
+        return {
+            "ok": False,
+            "reply": r1,
+            "parsed": p1,
+            "bot_reply": r1.get("text", ""),
+            "reason": p1["fatal_error"],
+            "risk": "",
+            "fatal": True,
+        }
+
+    if not p1.get("need_fanhao"):
+        return {
+            "ok": True,
+            "reply": r1,
+            "parsed": p1,
+            "bot_reply": r1.get("text", ""),
+            "reason": p1["reason"],
+            "risk": "",
+            "fatal": False,
+        }
+
+    # 图一：未能确定唯一番号 → 补发番号并等待图二「番号状态」面板
+    if not code:
+        return {
+            "ok": False,
+            "reply": r1,
+            "parsed": p1,
+            "bot_reply": r1.get("text", ""),
+            "reason": "Bot 要求发送番号，但当前条目缺少番号",
+            "risk": "",
+            "fatal": True,
+        }
+    logger.info(f"📮 [投稿] {code} ED2K 查重未能确定唯一番号，自动补发番号查询。")
+    _sleep_step(cfg)
+    tr.send_text(code)
+
+    r2 = tr.wait_for(_pred, timeout=timeout)
+    if not r2:
+        return {
+            "ok": False,
+            "reply": None,
+            "parsed": {},
+            "bot_reply": r1.get("text", ""),
+            "reason": f"已补发番号 {code}，等待 Bot 番号状态回复超时",
+            "risk": "",
+            "fatal": True,
+        }
+    p2 = parse_check_reply(r2.get("text", ""), r2.get("buttons", []), fanhao=code)
+    combined = (r1.get("text", "") or "") + "\n---\n" + (r2.get("text", "") or "")
+    if p2.get("risk"):
+        _trip_circuit(p2["risk"])
+        return {
+            "ok": False,
+            "reply": r2,
+            "parsed": p2,
+            "bot_reply": combined,
+            "reason": p2["risk"],
+            "risk": p2["risk"],
+            "fatal": True,
+        }
+    if p2.get("fatal_error"):
+        return {
+            "ok": False,
+            "reply": r2,
+            "parsed": p2,
+            "bot_reply": combined,
+            "reason": p2["fatal_error"],
+            "risk": "",
+            "fatal": True,
+        }
+    return {
+        "ok": True,
+        "reply": r2,
+        "parsed": p2,
+        "bot_reply": combined,
+        "reason": p2["reason"],
+        "risk": "",
+        "fatal": False,
+    }
+
+
 def check_item_with_bot(
     item: dict,
     cfg: dict | None = None,
     transport=None,
     timeout: float = 25.0,
 ) -> dict:
-    """仅向投稿 Bot 发送 ED2K 执行查重，不点击「进行投稿」。
+    """仅向投稿 Bot 发送优化后的 ED2K 执行查重（必要时补发番号），不点击「进行投稿」。
 
     返回 ``{"ok": bool, "can_submit": bool, "reason": str, "bot_reply": str, "risk": str}``。
     """
     cfg = cfg or ltx_submit_store.current_submit_config()
-    ed2k = str(item.get("ed2k") or "").strip()
-    fanhao = str(item.get("fanhao") or "").strip()
+    ed2k = javdb_crawler.optimize_ed2k(str(item.get("ed2k") or "").strip())
     if not ed2k:
         return {"ok": False, "can_submit": False, "reason": "缺少 ED2K 链接", "bot_reply": "", "risk": ""}
 
     with _bot_lock:
         try:
             tr = transport or _manager.create_transport(cfg)
-            tr.send_text(ed2k)
-
-            def _pred(text: str, btns: list[str]) -> bool:
-                return parse_check_reply(text, btns, fanhao=fanhao)["matched"]
-
-            reply = tr.wait_for(_pred, timeout=timeout)
-            if not reply:
+            chk = _bot_check_flow(tr, item, cfg, timeout=timeout)
+            if not chk["ok"]:
                 return {
                     "ok": False,
                     "can_submit": False,
-                    "reason": "等待 Bot 查重回复超时",
-                    "bot_reply": "",
-                    "risk": "",
-                }
-            parsed = parse_check_reply(reply.get("text", ""), reply.get("buttons", []), fanhao=fanhao)
-            if parsed.get("risk"):
-                _trip_circuit(parsed["risk"])
-                return {
-                    "ok": False,
-                    "can_submit": False,
-                    "reason": parsed["risk"],
-                    "bot_reply": reply.get("text", ""),
-                    "risk": parsed["risk"],
+                    "reason": chk["reason"],
+                    "bot_reply": chk["bot_reply"],
+                    "risk": chk["risk"],
                 }
             return {
                 "ok": True,
-                "can_submit": bool(parsed["can_submit"]),
-                "reason": parsed["reason"],
-                "bot_reply": reply.get("text", ""),
+                "can_submit": bool(chk["parsed"].get("can_submit")),
+                "reason": chk["reason"],
+                "bot_reply": chk["bot_reply"],
                 "risk": "",
             }
         except FloodWaitError as e:
@@ -767,19 +981,20 @@ def submit_item_with_bot(
     transport=None,
     timeout: float = 25.0,
 ) -> dict:
-    """执行完整事务化投稿流程（图 1 → 图 5）。
+    """执行完整事务化投稿流程（图 1 → 可选补发番号图 2 → 搬运 → 核对 → 水印/标签 → 确认 → 投稿成功）。
 
     返回 ``{"ok": bool, "status": "submitted"|"skipped_dup"|"failed", "reason": str, "bot_reply": str, "dry_run": bool}``。
     """
     cfg = cfg or ltx_submit_store.current_submit_config()
-    ed2k = str(item.get("ed2k") or "").strip()
+    ed2k = javdb_crawler.optimize_ed2k(str(item.get("ed2k") or "").strip())
     javdb_url = str(item.get("javdb_url") or "").strip()
-    fanhao = str(item.get("fanhao") or "").strip()
+    fanhao = _resolve_item_fanhao(item)
     decision = item.get("decision") or {}
     watermark = str(decision.get("watermark") or "none").strip().lower()
     custom_wm = str(decision.get("custom_watermark") or "").strip()
     is_4k = bool(decision.get("is_4k", False))
     is_60fps = bool(decision.get("is_60fps", False))
+    is_cn_sub = bool(decision.get("is_cn_sub", False))
     remark = str(decision.get("remark") or "").strip()
 
     if not ed2k or not javdb_url:
@@ -788,7 +1003,10 @@ def submit_item_with_bot(
         return {"ok": False, "status": "failed", "reason": f"不支持的水印决策: {watermark}", "bot_reply": "", "dry_run": False}
 
     if cfg.get("DRY_RUN", True):
-        logger.info(f"📮 [投稿] [Dry Run] 模拟投稿 {fanhao or item.get('id')}（水印={watermark}, 4K={is_4k}, 60帧={is_60fps}）。")
+        logger.info(
+            f"📮 [投稿] [Dry Run] 模拟投稿 {fanhao or item.get('id')}"
+            f"（水印={watermark}, 4K={is_4k}, 60帧={is_60fps}, 中字={is_cn_sub}）。"
+        )
         return {
             "ok": True,
             "status": "submitted",
@@ -801,21 +1019,30 @@ def submit_item_with_bot(
         try:
             tr = transport or _manager.create_transport(cfg)
 
-            # 1) 发 ED2K 最新查重
-            tr.send_text(ed2k)
-            r1 = tr.wait_for(lambda t, b: parse_check_reply(t, b, fanhao=fanhao)["matched"], timeout=timeout)
-            if not r1:
-                return {"ok": False, "status": "failed", "reason": "步骤1超时：未收到查重回复", "bot_reply": "", "dry_run": False}
-            p1 = parse_check_reply(r1["text"], r1["buttons"], fanhao=fanhao)
-            if p1["risk"]:
-                _trip_circuit(p1["risk"])
-                return {"ok": False, "status": "failed", "reason": p1["risk"], "bot_reply": r1["text"], "dry_run": False}
-            if not p1["can_submit"]:
-                return {"ok": False, "status": "skipped_dup", "reason": p1["reason"], "bot_reply": r1["text"], "dry_run": False}
+            # 1) 发优化 ED2K 最新查重（若 Bot 返回图一「未能确定唯一番号」，自动补发番号等图二）
+            chk = _bot_check_flow(tr, item, cfg, timeout=timeout)
+            if not chk["ok"]:
+                return {
+                    "ok": False,
+                    "status": "failed",
+                    "reason": chk["reason"],
+                    "bot_reply": chk["bot_reply"],
+                    "dry_run": False,
+                }
+            r1 = chk["reply"]
+            p1 = chk["parsed"]
+            if not p1.get("can_submit"):
+                return {
+                    "ok": False,
+                    "status": "skipped_dup",
+                    "reason": p1["reason"],
+                    "bot_reply": chk["bot_reply"],
+                    "dry_run": False,
+                }
 
             btn_start = find_button_text(r1["buttons"], "进行投稿")
             if not btn_start:
-                return {"ok": False, "status": "failed", "reason": "步骤1缺少「进行投稿」按钮", "bot_reply": r1["text"], "dry_run": False}
+                return {"ok": False, "status": "failed", "reason": "步骤1缺少「进行投稿」按钮", "bot_reply": chk["bot_reply"], "dry_run": False}
 
             # 2) 点「进行投稿」→ 等待选择资源来源
             _sleep_step(cfg)
@@ -898,7 +1125,7 @@ def submit_item_with_bot(
                 elif r_wm:
                     cur = r_wm
 
-            # 可选勾选 4K / 60帧 / 备注
+            # 可选勾选 4K / 60帧
             for flag, label in ((is_4k, "4K"), (is_60fps, "60帧")):
                 if not flag:
                     continue
@@ -909,6 +1136,23 @@ def submit_item_with_bot(
                     r_f = tr.wait_for(lambda t, b: "核对投稿番号" in t, timeout=timeout)
                     if r_f:
                         cur = r_f
+
+            # 可选勾选「中字/中文字幕」按钮，找不到按钮则自动写入备注
+            if is_cn_sub:
+                btn_cn = ""
+                for kw in ("中文字幕", "中字", "中文", "字幕"):
+                    btn_cn = find_button_text(cur["buttons"], kw)
+                    if btn_cn:
+                        break
+                if btn_cn:
+                    if "✅" not in btn_cn and "☑" not in btn_cn:
+                        _sleep_step(cfg)
+                        tr.click_button(cur, btn_cn)
+                        r_cn = tr.wait_for(lambda t, b: "核对投稿番号" in t, timeout=timeout)
+                        if r_cn:
+                            cur = r_cn
+                elif "中字" not in remark:
+                    remark = f"{remark} 中文字幕".strip() if remark else "中文字幕"
 
             if remark:
                 btn_rm = find_button_text(cur["buttons"], "备注")

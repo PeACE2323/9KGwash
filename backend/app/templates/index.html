@@ -501,6 +501,7 @@
                   <span class="ltx-badge" id="ltxs-tg-badge">TG: 未登录</span>
                   <span class="ltx-badge" id="ltxs-cd2-badge">CD2: 未配置</span>
                   <span class="ltx-badge" id="ltxs-mode-badge">演练模式</span>
+                  <span class="ltx-badge" id="ltxs-submit-mode-badge">手动投稿</span>
                   <span class="ltx-badge" id="ltxs-daily-badge">今日 0/30</span>
                   <span class="ltx-submit-action-text" id="ltxs-worker-action">空闲</span>
                 </div>
@@ -673,6 +674,13 @@
                   </div>
                   <div class="field-grid">
                     <label class="field">
+                      <span>投稿模式</span>
+                      <select id="ltxs-submit-mode">
+                        <option value="manual">手动审图投稿（抽帧后人工拍板）</option>
+                        <option value="auto">全自动投稿（自动识图跳过98T/处理中字/投稿）</option>
+                      </select>
+                    </label>
+                    <label class="field">
                       <span>步骤最小间隔（秒）</span>
                       <input type="number" id="ltxs-delay-min" step="0.5" min="0" max="30" value="1.5">
                     </label>
@@ -699,6 +707,31 @@
                       <span>启用定时巡检（关闭时仍可手动巡检、补录和审图投稿）</span>
                     </label>
                   </div>
+                </div>
+
+                <div class="card">
+                  <div class="card-head">
+                    <h2>👁️ 自动识图引擎（VLM 优先 + 本地 OCR 回退）</h2>
+                    <div class="head-tools">
+                      <span class="status-msg" id="ltxs-inspector-msg"></span>
+                      <button type="button" class="btn btn-ghost btn-sm" id="ltxs-inspector-test-btn">🧪 测试识图引擎</button>
+                    </div>
+                  </div>
+                  <div class="field-grid">
+                    <label class="field">
+                      <span>VLM API 地址（OpenAI 兼容，留空仅用本地 OCR）</span>
+                      <input type="text" id="ltxs-vlm-base" placeholder="如 https://api.openai.com/v1 或 http://192.168.6.2:11434/v1">
+                    </label>
+                    <label class="field">
+                      <span>VLM 模型名</span>
+                      <input type="text" id="ltxs-vlm-model" placeholder="如 gpt-4o-mini / qwen2.5-vl-7b-instruct / gemini-2.5-flash">
+                    </label>
+                    <label class="field ltx-submit-full-field">
+                      <span>VLM API Key（可选，留空或保持打码表示沿用旧值）</span>
+                      <input type="password" id="ltxs-vlm-key" autocomplete="off" placeholder="本地 Ollama 可留空">
+                    </label>
+                  </div>
+                  <div class="ltx-submit-hint">全自动模式下优先调用 VLM 识别四角 <code>98Tang.com</code> 水印与底部中文字幕；未配置或失败时自动回退容器内置 RapidOCR。若检出 98T 水印将自动跳过，识图不确定时安全降级为待人工审核。</div>
                 </div>
               </div>
             </div>
@@ -1048,6 +1081,7 @@
               <button class="log-tab" data-cat="dedup">🔍 影片查重<span class="log-tab-count" data-count="dedup"></span></button>
               <button class="log-tab" data-cat="deliver">📦 文件投递<span class="log-tab-count" data-count="deliver"></span></button>
               <button class="log-tab" data-cat="ltx">🧩 LTX 洗版<span class="log-tab-count" data-count="ltx"></span></button>
+              <button class="log-tab" data-cat="submit">📮 频道投稿<span class="log-tab-count" data-count="submit"></span></button>
               <button class="log-tab" data-cat="emby">📺 Emby 中转<span class="log-tab-count" data-count="emby"></span></button>
               <button class="log-tab" data-cat="system">⚙️ 系统<span class="log-tab-count" data-count="system"></span></button>
             </div>

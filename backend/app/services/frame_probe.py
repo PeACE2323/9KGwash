@@ -11,7 +11,7 @@ import time
 from ..logging_setup import categorized
 from . import cd2_client
 
-logger = categorized("ltx")
+logger = categorized("submit")
 
 VIDEO_EXTS = (".mp4", ".mkv", ".avi", ".wmv", ".mov", ".ts", ".m2ts", ".flv", ".m4v", ".webm")
 
@@ -33,37 +33,49 @@ def _parse_fps(raw: str) -> float:
         return 0.0
 
 
+_CN_SUB_LANGS = {"chi", "zho", "chs", "cht", "zh", "zh-cn", "zh-tw"}
+_CN_SUB_TITLE_RE = re.compile(r"(中文字幕|中文|简体|繁体|繁中|简中|\bchs\b|\bcht\b|\bchi\b)", re.IGNORECASE)
+
+
 def parse_ffprobe_json(payload: dict) -> dict:
-    """从 ffprobe JSON 输出提取分辨率、帧率、时长与 4K/60帧 预判。"""
+    """从 ffprobe JSON 输出提取分辨率、帧率、时长、4K/60帧 预判及中文字幕流探测。"""
     width = 0
     height = 0
     fps = 0.0
     duration = 0.0
     codec = ""
+    has_cn_sub_stream = False
     if isinstance(payload, dict):
         fmt = payload.get("format") or {}
         try:
             duration = float(fmt.get("duration") or 0.0)
         except (TypeError, ValueError):
             duration = 0.0
+        got_video = False
         for st in payload.get("streams") or []:
             if not isinstance(st, dict):
                 continue
-            if st.get("codec_type") != "video":
-                continue
-            try:
-                width = int(st.get("width") or 0)
-                height = int(st.get("height") or 0)
-            except (TypeError, ValueError):
-                width, height = 0, 0
-            fps = _parse_fps(st.get("avg_frame_rate") or "") or _parse_fps(st.get("r_frame_rate") or "")
-            codec = str(st.get("codec_name") or "")
-            if not duration:
+            ctype = st.get("codec_type")
+            if ctype == "video" and not got_video:
+                got_video = True
                 try:
-                    duration = float(st.get("duration") or 0.0)
+                    width = int(st.get("width") or 0)
+                    height = int(st.get("height") or 0)
                 except (TypeError, ValueError):
-                    pass
-            break
+                    width, height = 0, 0
+                fps = _parse_fps(st.get("avg_frame_rate") or "") or _parse_fps(st.get("r_frame_rate") or "")
+                codec = str(st.get("codec_name") or "")
+                if not duration:
+                    try:
+                        duration = float(st.get("duration") or 0.0)
+                    except (TypeError, ValueError):
+                        pass
+            elif ctype == "subtitle" and not has_cn_sub_stream:
+                tags = st.get("tags") or {}
+                lang = str(tags.get("language") or "").strip().lower()
+                title = str(tags.get("title") or "").strip()
+                if lang in _CN_SUB_LANGS or _CN_SUB_TITLE_RE.search(title):
+                    has_cn_sub_stream = True
     is_4k = (width >= 3840) or (height >= 2160)
     is_60fps = fps >= 55.0
     return {
@@ -74,6 +86,7 @@ def parse_ffprobe_json(payload: dict) -> dict:
         "codec": codec,
         "is_4k": bool(is_4k),
         "is_60fps": bool(is_60fps),
+        "has_cn_sub_stream": bool(has_cn_sub_stream),
     }
 
 

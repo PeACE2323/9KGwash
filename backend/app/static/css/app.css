@@ -4443,3 +4443,21 @@ html[data-theme="light"] .ms-opt.is-checked .ms-opt-box::after {
   max-height: 78vh;
   border-radius: 8px;
 }
+.ltx-submit-inspect {
+  font-size: 12px;
+  line-height: 1.45;
+  padding: 5px 8px;
+  border-radius: 6px;
+  color: var(--text-dim);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  word-break: break-word;
+}
+.ltx-submit-inspect.is-ok {
+  color: var(--green-text);
+  border-color: var(--green);
+}
+.ltx-submit-inspect.is-warn {
+  color: var(--yellow-text);
+  border-color: var(--yellow);
+}

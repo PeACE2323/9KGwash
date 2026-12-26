@@ -4,8 +4,8 @@
 
 ## 1. 现状速览
 
-- 当前版本：`9.35.2`（定义于 `backend/app/__init__.py` 的 `BASE_VERSION`）
-- 技术栈：Python 3.12 + Flask 3 + gunicorn（单 worker 多线程）+ Telethon/PySocks/segno（频道投稿 Userbot）+ ffmpeg/ffprobe（抽帧探测）；前端原生 HTML/CSS/JS，零 CDN、无构建步骤
+- 当前版本：`9.36.0`（定义于 `backend/app/__init__.py` 的 `BASE_VERSION`）
+- 技术栈：Python 3.12 + Flask 3 + gunicorn（单 worker 多线程）+ Telethon/PySocks/segno（频道投稿 Userbot）+ ffmpeg/ffprobe（抽帧探测）+ RapidOCR（本地离线识图回退）；前端原生 HTML/CSS/JS，零 CDN、无构建步骤
 - 镜像：`ghcr.io/peace2323/9kgwash:latest` / `sha-<commit7>` / `<version>`
 - CI：`.github/workflows/build.yml`（先跑全部 38 套回归测试，全绿才构建推送多架构镜像）
 - 线上宿主机：Unraid `192.168.6.2`，容器 `9KGwash`，端口 `5050 → 5000`，`/config` 挂载 `/mnt/system_cache/appdata/9KGwash/`
@@ -17,7 +17,7 @@ backend/app/
   __init__.py          BASE_VERSION、构建信息与 cache_key()
   factory.py           create_app()、启动横幅、拉起投递 watcher 与 LTX 调度
   config.py            主运行配置（/config/config.json）
-  logging_setup.py     日志分类（all/wash/hound/dedup/deliver/ltx/emby/system）
+  logging_setup.py     日志分类（all/wash/hound/dedup/deliver/ltx/submit/emby/system）
   routers/
     main.py            洗板/查重/猎犬/日志/进度/webhook 接口
     deliver_api.py     /api/deliver/* 文件投递接口
@@ -30,8 +30,9 @@ backend/app/
     ltx_submit_store.py / ltx_submit_pipeline.py   频道投稿配置/队列/熔断状态与单 Worker 调度
     tg_submitter.py    Telethon Userbot（扫码/手机/2FA 登录）与串行 Bot 状态机
     cd2_client.py      CloudDrive2 纯 Python gRPC-Web 客户端（离线提交/轮询/删除）
-    frame_probe.py     本地挂载视频定位、ffprobe 4K/60帧探测、ffmpeg 抽 4 帧与四角放大
-    javdb_crawler.py   JavDB 巡检与详情页 LTX ED2K 提取（含 CF data-cfemail 还原）
+    frame_probe.py     本地挂载视频定位、ffprobe 4K/60帧/软字幕探测、ffmpeg 抽 4 帧与四角放大
+    frame_inspector.py 频道投稿双引擎识图（OpenAI 兼容 VLM 优先 + 本地 RapidOCR 回退）
+    javdb_crawler.py   JavDB 巡检、详情页 LTX ED2K 提取与 ED2K 自动优化（含 CF data-cfemail 还原）
     deliver.py / deliver_store.py   文件投递规则组与监控线程
     washer.py / webhooks.py / library.py / meta_backup.py / fanhao.py / naming.py / cms.py / progress.py
   templates/index.html 唯一单页模板（8 个视图）
@@ -77,7 +78,7 @@ node --check backend/app/static/js/app.js
 - **改前端必升 `BASE_VERSION`**：静态资源带 `?v={{ asset_ver }}`，不升版本浏览器会拿旧缓存；同步更新 `backend/tests/test_ui_polish.py` 中的 `BASE_VERSION == "..."` 精确断言。
 - **固定断言红线**：
   - `test_progress.py` 强断言 `progress.KINDS == ("hound", "dedup", "ltx")` 且 HTML 恰有 **3 个** `class="progress"`，勿新增第 4 类进度条。
-  - `test_log_category.py` 强断言日志分类列表精确为 `["all", "wash", "hound", "dedup", "deliver", "ltx", "emby", "system"]`。
+  - `test_log_category.py` 强断言日志分类列表精确为 `["all", "wash", "hound", "dedup", "deliver", "ltx", "submit", "emby", "system"]`。
 - **`ltx_store.reset_store()` 只清内存**：测试切换场景需同时调 `ltx_store.clear_state()` 与 `emby_cache.reset_cache()`。
 - **改 `index.html` 后**本地开发服务需重启进程才能刷新模板。
 - **本机无头 Chrome 沙箱限制**：截图常报 crashpad 拒绝访问，前端验证以静态/DOM 断言与 `node --check` 为主。

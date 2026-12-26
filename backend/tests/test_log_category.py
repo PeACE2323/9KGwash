@@ -47,7 +47,7 @@ with open(os.path.join(CONFIG_DIR, "config.json"), "w", encoding="utf-8") as f:
 
 from app import logging_setup as LS  # noqa: E402
 from app.factory import create_app  # noqa: E402
-from app.services import deliver, library, washer  # noqa: E402
+from app.services import deliver, library, ltx_submit_pipeline, washer  # noqa: E402
 
 app = create_app()
 client = app.test_client()
@@ -75,6 +75,8 @@ check("parse 无标签 -> system", LS.parse_category("测试") == "system")
 check("strip 去标签", LS.strip_category("#deliver#测试") == "测试")
 check("strip 无标签原样", LS.strip_category("测试") == "测试")
 check("parse 只在开头匹配", LS.parse_category("正文里出现 #deliver# 不算") == "system")
+check("历史 #ltx#📮 [投稿] 归类为 submit", LS.parse_category("#ltx#📮 [投稿] 测试旧日志") == "submit")
+check("普通 #ltx# 仍归类为 ltx", LS.parse_category("#ltx#扫描 Emby 媒体库") == "ltx")
 
 print("\n=== B. 各模块日志带正确分类 ===")
 LS.logger.info("banner")  # 系统日志（无标签）
@@ -82,6 +84,8 @@ deliver.logger.info("投递测试消息")
 library.logger.info("🔍 [全库查重] 查重消息")
 library.logger.info("🧽 [空间猎犬] 猎犬消息")
 washer.logger.info("洗板消息")
+ltx_submit_pipeline.logger.info("📮 [投稿] 投稿测试消息")
+LS.logger.info("#ltx#📮 [投稿] 历史兼容投稿日志")
 
 from app.services import webhooks as WH  # noqa: E402
 
@@ -93,6 +97,7 @@ check("投递日志带 #deliver#", "#deliver#投递测试消息" in raw)
 check("查重日志带 #dedup#", "#dedup#🔍 [全库查重] 查重消息" in raw)
 check("猎犬日志带 #hound#", "#hound#🧽 [空间猎犬] 猎犬消息" in raw)
 check("洗板日志带 #wash#", "#wash#洗板消息" in raw)
+check("投稿日志带 #submit#", "#submit#📮 [投稿] 投稿测试消息" in raw)
 check("Emby 日志带 #emby#", "#emby#Emby 消息" in raw)
 check("系统日志无标签", "[INFO] banner" in raw)
 
@@ -127,6 +132,11 @@ r = client.get("/api/logs?category=emby")
 d = r.get_json()
 check("过滤 emby 命中", any("Emby 消息" in x for x in d["logs"]))
 
+r = client.get("/api/logs?category=submit")
+d = r.get_json()
+check("过滤 submit 命中新旧投稿日志", any("投稿测试消息" in x for x in d["logs"]) and any("历史兼容投稿日志" in x for x in d["logs"]), d["logs"][-5:])
+check("submit 过滤不含洗板或 Emby", all("洗板消息" not in x and "Emby 消息" not in x for x in d["logs"]))
+
 r = client.get("/api/logs?category=system")
 d = r.get_json()
 check("过滤 system 命中 banner", any("banner" in x for x in d["logs"]))
@@ -150,7 +160,7 @@ d = r.get_json()
 keys = [c["key"] for c in d["categories"]]
 check(
     "包含全部分类",
-    keys == ["all", "wash", "hound", "dedup", "deliver", "ltx", "emby", "system"],
+    keys == ["all", "wash", "hound", "dedup", "deliver", "ltx", "submit", "emby", "system"],
     keys,
 )
 counts = {c["key"]: c["count"] for c in d["categories"]}

@@ -35,8 +35,10 @@ os.environ["XIBAN_DISABLE_LTX_SCHEDULER"] = "1"
 from app import BASE_VERSION, config, create_app  # noqa: E402
 from app.services import (  # noqa: E402
     cd2_client,
+    frame_inspector,
     frame_probe,
     javdb_crawler,
+    ltx_submit_pipeline,
     ltx_submit_store,
     tg_submitter,
 )
@@ -71,6 +73,49 @@ check("unobfuscate_cf_emails 还原 avfan09.com@ 片段", "SSIS-985-U-LTX.mp4" i
 ed_ok = javdb_crawler.parse_ed2k("ed2k://|file|MXGS-1435_LTX.mp4|5924805960|906834516CC0285E25B018318BD93C9C|/")
 check("parse_ed2k 解析完整字段", bool(ed_ok and ed_ok["filename"] == "MXGS-1435_LTX.mp4" and ed_ok["size"] == 5924805960 and ed_ok["hash"] == "906834516CC0285E25B018318BD93C9C"), ed_ok)
 check("parse_ed2k 拒绝非法的 hash", javdb_crawler.parse_ed2k("ed2k://|file|a.mp4|123|BADHASH|/") is None)
+
+# ED2K 自动优化（需求 4）
+ed_dirty = javdb_crawler.parse_ed2k(
+    "ed2k://|file|DANDY-806.mp4 LTX|9585890647|F1FE8EEC649877118D91A4EC58D33ED1|/"
+)
+check(
+    "ED2K 自动去掉 .mp4 后的 LTX 尾缀",
+    bool(
+        ed_dirty
+        and ed_dirty["ed2k"] == "ed2k://|file|DANDY-806.mp4|9585890647|F1FE8EEC649877118D91A4EC58D33ED1|/"
+        and ed_dirty["filename"] == "DANDY-806.mp4"
+        and ed_dirty["raw_filename"] == "DANDY-806.mp4 LTX"
+    ),
+    ed_dirty,
+)
+check(
+    "ED2K 优化扩展名前空格并小写扩展名",
+    javdb_crawler.optimize_ed2k_filename("DEMO-001 .MKV [LTX]") == "DEMO-001.mkv",
+    javdb_crawler.optimize_ed2k_filename("DEMO-001 .MKV [LTX]"),
+)
+check(
+    "ED2K 优化无扩展名自动补 .mp4",
+    javdb_crawler.optimize_ed2k_filename("DEMO-002-LTX") == "DEMO-002-LTX.mp4",
+    javdb_crawler.optimize_ed2k_filename("DEMO-002-LTX"),
+)
+
+dirty_detail_html = """
+<html><body>
+  <strong class="current-title">DANDY-806 示例</strong>
+  <div class="panel-block"><strong>番號:</strong><span class="value">DANDY-806</span></div>
+  <div id="magnets-content">
+    <a data-clipboard-text="ed2k://|file|DANDY-806.mp4 LTX|9585890647|F1FE8EEC649877118D91A4EC58D33ED1|/">dl</a>
+  </div>
+</body></html>
+"""
+det_dirty, det_dirty_err = javdb_crawler.parse_detail_page(dirty_detail_html, "https://javdb.com/v/Dirty1")
+check(
+    "详情页优化文件名后仍命中 LTX 关键词过滤",
+    not det_dirty_err
+    and len(det_dirty["ed2k_items"]) == 1
+    and det_dirty["ed2k_items"][0]["filename"] == "DANDY-806.mp4",
+    (det_dirty, det_dirty_err),
+)
 
 search_html = """
 <div class="grid-item column">
@@ -249,7 +294,61 @@ p_1080 = frame_probe.parse_ffprobe_json({
     "format": {"duration": "3600"},
     "streams": [{"codec_type": "video", "width": 1920, "height": 1080, "avg_frame_rate": "30000/1001", "codec_name": "h264"}],
 })
-check("ffprobe 识别 1080p 30帧", p_1080["is_4k"] is False and p_1080["is_60fps"] is False, p_1080)
+check("ffprobe 识别 1080p 30帧", p_1080["is_4k"] is False and p_1080["is_60fps"] is False and p_1080["has_cn_sub_stream"] is False, p_1080)
+
+p_sub = frame_probe.parse_ffprobe_json({
+    "format": {"duration": "3600"},
+    "streams": [
+        {"codec_type": "video", "width": 1920, "height": 1080, "avg_frame_rate": "30/1"},
+        {"codec_type": "subtitle", "tags": {"language": "chi", "title": "简体中文"}},
+    ],
+})
+check("ffprobe 识别软字幕中文流", p_sub["has_cn_sub_stream"] is True, p_sub)
+
+# 双引擎识图单测
+check("detect_98t_in_texts 命中 98Tang.com", frame_inspector.detect_98t_in_texts(["hello", "98Tang.com"])[0] is True)
+check("detect_98t_in_texts 命中模糊 98 堂", frame_inspector.detect_98t_in_texts(["98 堂首发"])[0] is True)
+check("detect_98t_in_texts 忽略普通文本", frame_inspector.detect_98t_in_texts(["SSIS-985", "4K"])[0] is False)
+check("detect_cn_sub_in_texts 命中硬嵌中字", frame_inspector.detect_cn_sub_in_texts(["今天天气真不错"])[0] is True)
+check("detect_cn_sub_in_texts 剔除 98堂水印不误判中字", frame_inspector.detect_cn_sub_in_texts(["98Tang.com", "色花堂"])[0] is False)
+vlm_parsed = frame_inspector.parse_vlm_json_response('```json\n{"has_98t_watermark": false, "has_chinese_subtitle": true, "confidence": "high", "reason": "底部有对白字幕"}\n```')
+check("parse_vlm_json_response 解析 fenced JSON", bool(vlm_parsed and not vlm_parsed["has_98t_watermark"] and vlm_parsed["has_chinese_subtitle"] and vlm_parsed["confidence"] == "high"), vlm_parsed)
+
+# VLM 失败自动回退 OCR + 合并软字幕流
+insp_fb = frame_inspector.inspect_item_frames(
+    TMP,
+    ["frame_1.jpg"],
+    [],
+    probe={"has_cn_sub_stream": True},
+    cfg={"VLM_API_BASE": "http://127.0.0.1:9999/v1", "VLM_MODEL": "demo"},
+    vlm_fn=lambda *a, **kw: {"ok": False, "error": "timeout"},
+    ocr_fn=lambda *a, **kw: {
+        "ok": True,
+        "engine": "ocr",
+        "has_98t_watermark": False,
+        "watermark_text": "",
+        "has_other_watermark": False,
+        "has_chinese_subtitle": False,
+        "confidence": "medium",
+        "summary": "OCR: 四角未检出98T水印 · 未检出硬嵌中字",
+    },
+)
+check(
+    "VLM 失败回退 OCR 并合并软字幕流",
+    insp_fb["ok"] and insp_fb["engine"] == "ocr" and insp_fb["has_chinese_subtitle"] is True and "fallback_from_vlm" in insp_fb,
+    insp_fb,
+)
+
+# 双引擎都不可用时安全降级
+insp_none = frame_inspector.inspect_item_frames(
+    TMP,
+    [],
+    [],
+    probe={},
+    cfg={},
+    ocr_fn=lambda *a, **kw: {"ok": False, "error": "no ocr"},
+)
+check("双引擎不可用时返回 ok=False 与 low 置信度", (not insp_none["ok"]) and insp_none["confidence"] == "low", insp_none)
 
 outside_file = os.path.join(TMP, "outside.mp4")
 with open(outside_file, "wb") as f:
@@ -346,6 +445,164 @@ check("番号不匹配安全中止不发最终 ED2K", not res_bad["ok"] and "番
 # Dry Run
 res_dry = tg_submitter.submit_item_with_bot(mock_item, {"DRY_RUN": True})
 check("Dry Run 模拟投稿不调用 Transport", res_dry["ok"] and res_dry["dry_run"] is True, res_dry)
+
+# 图一 -> 自动补发番号 -> 图二（含查重与正式投稿）
+fig1_ask_fh = (
+    "🔍 ED2K 查重\n未在已收录资源或有效投稿中找到相同文件。\n"
+    "按文件大小和哈希比对，文件名不同也能识别相同文件。\n\n"
+    "未能确定唯一番号，请直接发送番号查看影片状态。"
+)
+fig2_state = (
+    "📋 SAP-014 · 番号状态\n没查询到此稿\n\n"
+    "收录状态：暂未收录\n进行中：暂无"
+)
+sap_item = {
+    "id": "7B86D3C7214A6EFFBA53B2DC62B185A9",
+    "ed2k": "ed2k://|file|SAP-014.mp4 LTX|4364605755|7B86D3C7214A6EFFBA53B2DC62B185A9|/",
+    "javdb_url": "https://javdb.com/v/Sap014",
+    "fanhao": "SAP-014",
+    "decision": {"watermark": "none", "is_4k": False, "is_60fps": False, "is_cn_sub": True, "remark": ""},
+}
+tr_chk_2step = _MockTransport([
+    {"text": fig1_ask_fh, "buttons": ["🏠 返回面板"]},
+    {"text": fig2_state, "buttons": ["📮 进行投稿", "🏠 返回面板"]},
+])
+res_chk_2 = tg_submitter.check_item_with_bot(sap_item, live_cfg, transport=tr_chk_2step)
+check(
+    "查重图一自动补发番号查图二通过",
+    res_chk_2["ok"] and res_chk_2["can_submit"]
+    and tr_chk_2step.sent == [
+        "ed2k://|file|SAP-014.mp4|4364605755|7B86D3C7214A6EFFBA53B2DC62B185A9|/",
+        "SAP-014",
+    ],
+    (res_chk_2, tr_chk_2step.sent),
+)
+
+# 报错快返（如 ❌ 资源文件缺少可识别的扩展名）
+tr_fatal = _MockTransport([
+    {"text": "❌ 资源文件缺少可识别的扩展名", "buttons": []},
+])
+res_fatal = tg_submitter.check_item_with_bot(sap_item, live_cfg, transport=tr_fatal)
+check("Bot 返回 ❌ 扩展名错误时快返失败", (not res_fatal["ok"]) and "扩展名" in res_fatal["reason"], res_fatal)
+
+# 正式投稿：图一->补发番号->图二->点击进行投稿 + 中文字幕按钮勾选
+tr_sub_cn_btn = _MockTransport([
+    {"text": fig1_ask_fh, "buttons": ["🏠 返回面板"]},
+    {"text": fig2_state, "buttons": ["📮 进行投稿", "🏠 返回面板"]},
+    {"text": "📮 投稿\n请选择资源来源。", "buttons": ["色花堂", "搬运"]},
+    {"text": p_fig2_rule, "buttons": ["🏠 返回面板"]},
+    {"text": "📋 核对投稿番号\n来源：搬运\n番号: SAP-014\n请选择水印情况。", "buttons": ["无水印", "中文字幕", "确认"]},
+    {"text": "📋 核对投稿番号\n番号: SAP-014\n水印: 无水印", "buttons": ["✅ 无水印", "中文字幕", "确认"]},
+    {"text": "📋 核对投稿番号\n番号: SAP-014\n水印: 无水印\n字幕: 中文字幕", "buttons": ["✅ 无水印", "✅ 中文字幕", "确认"]},
+    {"text": "✅ 已确认番号: SAP-014\n请在 10 分钟内发送对应的完整 ED2K。", "buttons": []},
+    {"text": "✅ 投稿成功\n番号: SAP-014", "buttons": []},
+])
+res_sub_cn = tg_submitter.submit_item_with_bot(sap_item, live_cfg, transport=tr_sub_cn_btn)
+check(
+    "投稿二段查重并自动勾选「中文字幕」按钮",
+    res_sub_cn["ok"] and tr_sub_cn_btn.clicked == ["📮 进行投稿", "搬运", "无水印", "中文字幕", "确认"],
+    (res_sub_cn, tr_sub_cn_btn.clicked),
+)
+
+# 正式投稿：面板无中文字幕按钮时自动写入备注
+tr_sub_cn_rm = _MockTransport([
+    {"text": fig2_state, "buttons": ["📮 进行投稿"]},
+    {"text": "📮 投稿\n请选择资源来源。", "buttons": ["搬运"]},
+    {"text": p_fig2_rule, "buttons": []},
+    {"text": "📋 核对投稿番号\n番号: SAP-014\n请选择水印情况。", "buttons": ["无水印", "备注", "确认"]},
+    {"text": "📋 核对投稿番号\n番号: SAP-014\n水印: 无水印", "buttons": ["✅ 无水印", "备注", "确认"]},
+    {"text": "请输入备注信息", "buttons": []},
+    {"text": "📋 核对投稿番号\n番号: SAP-014\n备注: 中文字幕", "buttons": ["✅ 无水印", "备注", "确认"]},
+    {"text": "✅ 已确认番号: SAP-014\n请在 10 分钟内发送完整 ED2K。", "buttons": []},
+    {"text": "✅ 投稿成功\n番号: SAP-014", "buttons": []},
+])
+res_sub_rm = tg_submitter.submit_item_with_bot(sap_item, live_cfg, transport=tr_sub_cn_rm)
+check(
+    "无中文字幕按钮时自动回退填写「中文字幕」备注",
+    res_sub_rm["ok"] and "中文字幕" in tr_sub_cn_rm.sent,
+    (res_sub_rm, tr_sub_cn_rm.sent),
+)
+
+# 严格单条闭环调度 & 全自动模式 3 分支
+ltx_submit_store.clear_state()
+ltx_submit_store.save_submit_config({
+    "SUBMIT_MODE": "auto",
+    "DRY_RUN": True,
+    "TG_API_ID": "123",
+    "TG_API_HASH": "hash",
+    "TG_BOT_USERNAME": "bot",
+    "CD2_BASE": "http://127.0.0.1:19798",
+    "CD2_OFFLINE_DIR": "/115open/tmp",
+    "CD2_TOKEN": "tok",
+})
+config.mount_base_path = lambda: MOUNT_DIR
+called_order = []
+_orig_sub_fn = tg_submitter.submit_item_with_bot
+_orig_chk_fn = tg_submitter.check_item_with_bot
+_orig_tg_ready = ltx_submit_pipeline._tg_ready
+_orig_cd2_ready = ltx_submit_pipeline._cd2_ready
+_orig_cd2_cli = cd2_client.client_from_config
+_orig_find = frame_probe.find_offline_file
+_orig_probe = frame_probe.probe_video
+_orig_extract = frame_probe.extract_frames
+_orig_cleanup = frame_probe.cleanup_temp_file
+_orig_inspect = frame_inspector.inspect_item_frames
+try:
+    ltx_submit_pipeline._tg_ready = lambda _cfg: True
+    ltx_submit_pipeline._cd2_ready = lambda _cfg: True
+    tg_submitter.submit_item_with_bot = lambda it, _cfg: (called_order.append(("submit", it["fanhao"])), {"ok": True, "status": "submitted", "dry_run": True})[1]
+    tg_submitter.check_item_with_bot = lambda it, _cfg: (called_order.append(("check", it["fanhao"])), {"ok": True, "can_submit": True, "bot_reply": "ok"})[1]
+
+    class _DummyCD2:
+        def add_offline_files(self, *a, **kw):
+            return {"success": True}
+
+    cd2_client.client_from_config = lambda _cfg: _DummyCD2()
+    frame_probe.find_offline_file = lambda **kw: (os.path.join(MOUNT_DIR, "115open", "tmp", "v.mp4"), "")
+    frame_probe.probe_video = lambda _p: ({"width": 3840, "height": 2160, "fps": 60.0, "duration": 100.0, "is_4k": True, "is_60fps": True, "has_cn_sub_stream": False}, "")
+    frame_probe.extract_frames = lambda _p, _d, duration=0.0: (["frame_1.jpg"], ["corner_tl.jpg"], "")
+    frame_probe.cleanup_temp_file = lambda *a, **kw: (True, "local")
+
+    # 1) 验证 queued_submit / need_preview / collected 并存时严格下游优先
+    ltx_submit_store.upsert_item("1" * 32, fanhao="C-1", status="collected")
+    ltx_submit_store.upsert_item("2" * 32, fanhao="P-1", status="need_preview", ed2k="ed2k://|file|P-1.mp4 LTX|1000|" + "2" * 32 + "|/")
+    ltx_submit_store.upsert_item("3" * 32, fanhao="S-1", status="queued_submit")
+
+    frame_inspector.inspect_item_frames = lambda *a, **kw: {"ok": True, "engine": "ocr", "has_98t_watermark": True, "has_other_watermark": False, "has_chinese_subtitle": False, "confidence": "high", "summary": "含98T"}
+
+    ltx_submit_pipeline._worker_tick()
+    check("严格串行 tick1 优先消化 queued_submit", called_order == [("submit", "S-1")], called_order)
+
+    ltx_submit_pipeline._worker_tick()
+    check("严格串行 tick2 消化 need_preview 并自动跳过 98T", ltx_submit_store.get_item("2" * 32)["status"] == "skipped_98t" and len(called_order) == 1, (called_order, ltx_submit_store.get_item("2" * 32)))
+
+    ltx_submit_pipeline._worker_tick()
+    check("严格串行 tick3 清空下游后才查重 collected", called_order == [("submit", "S-1"), ("check", "C-1")], called_order)
+
+    # 2) 全自动无 98T 自动入队 queued_submit + 识图不确定降级 ready_review
+    frame_inspector.inspect_item_frames = lambda *a, **kw: {"ok": True, "engine": "vlm", "has_98t_watermark": False, "has_other_watermark": False, "has_chinese_subtitle": True, "confidence": "high", "summary": "无水印有中字"}
+    ltx_submit_pipeline._worker_tick()
+    c1 = ltx_submit_store.get_item("1" * 32)
+    check("全自动无 98T 自动入队 queued_submit 并带中字标记", c1["status"] == "queued_submit" and c1["decision"]["is_cn_sub"] is True and c1["decision"]["is_4k"] is True, c1)
+
+    ltx_submit_store.upsert_item("4" * 32, fanhao="U-1", status="need_preview", ed2k="ed2k://|file|U-1.mp4|1000|" + "4" * 32 + "|/")
+    # 先把 C-1 标记结束避免 tick 被 queued_submit 占住
+    ltx_submit_store.update_item("1" * 32, status="submitted")
+    frame_inspector.inspect_item_frames = lambda *a, **kw: {"ok": False, "engine": "none", "confidence": "low", "reason": "离线无模型", "summary": "不可用"}
+    ltx_submit_pipeline._worker_tick()
+    u1 = ltx_submit_store.get_item("4" * 32)
+    check("全自动识图不确定安全降级为 ready_review", u1["status"] == "ready_review", u1)
+finally:
+    tg_submitter.submit_item_with_bot = _orig_sub_fn
+    tg_submitter.check_item_with_bot = _orig_chk_fn
+    ltx_submit_pipeline._tg_ready = _orig_tg_ready
+    ltx_submit_pipeline._cd2_ready = _orig_cd2_ready
+    cd2_client.client_from_config = _orig_cd2_cli
+    frame_probe.find_offline_file = _orig_find
+    frame_probe.probe_video = _orig_probe
+    frame_probe.extract_frames = _orig_extract
+    frame_probe.cleanup_temp_file = _orig_cleanup
+    frame_inspector.inspect_item_frames = _orig_inspect
 
 # 风控熔断
 ltx_submit_store.clear_state()
@@ -479,9 +736,11 @@ js_main = open(os.path.join(BASE, "app", "static", "js", "app.js"), "r", encodin
 js_sub = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), "r", encoding="utf-8").read()
 css = open(os.path.join(BASE, "app", "static", "css", "app.css"), "r", encoding="utf-8").read()
 
-check("版本号已升至 9.35.2", BASE_VERSION == "9.35.2", BASE_VERSION)
+check("版本号已升至 9.36.0", BASE_VERSION == "9.36.0", BASE_VERSION)
 check("HTML 保持恰有 3 个 class=\"progress\"", html.count('class="progress"') == 3, html.count('class="progress"'))
 check("HTML 含频道投稿子页签与面板", 'data-ltx-tab="submit"' in html and 'data-ltx-pane="submit"' in html)
+check("HTML 日志标签含独立频道投稿按钮", 'data-cat="submit"' in html)
+check("HTML 投稿配置含模式选择与 VLM 配置", 'id="ltxs-submit-mode"' in html and 'id="ltxs-vlm-base"' in html and 'id="ltxs-inspector-test-btn"' in html)
 check("HTML 引入 ltx_submit.js", "js/ltx_submit.js" in html)
 check("app.js switchLtxTab 支持 submit", 'name === "submit"' in js_main and "window.LtxSubmit" in js_main)
 check("CSS 含频道投稿网格样式", ".ltx-submit-grid" in css and ".ltx-submit-card" in css)
