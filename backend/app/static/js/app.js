@@ -3293,7 +3293,10 @@
       if (cfgRes && cfgRes.config) {
         state.ltxCfg = cfgRes.config;
         state.ltxDefaults = cfgRes.defaults || {};
-        fillLtxConfig(cfgRes.config);
+        fillLtxConfig(cfgRes.config, {
+          cookieInfo: cfgRes.ltxlib_cookie_info,
+          cd2Source: cfgRes.ltxlib_cd2_source,
+        });
         state.ltxLibs = (cfgRes.config.LIBRARIES || []).map((x) => ({
           ...x,
           sections: Array.isArray(x.sections)
@@ -3353,7 +3356,29 @@
     }
   }
 
-  function fillLtxConfig(cfg) {
+  function renderLtxlibCookieBadge(info, cd2Source) {
+    const badge = $("ltx-ltxlib-cookie-badge");
+    if (badge) {
+      const st = (info && info.status) || "missing";
+      const cls =
+        st === "ok"
+          ? "ok"
+          : st === "expiring" || st === "unknown"
+            ? "warn"
+            : st === "expired"
+              ? "bad"
+              : "";
+      badge.className = "ltx-badge" + (cls ? " " + cls : "");
+      badge.textContent = (info && info.summary) || "未配置 Cookie";
+      badge.title = info && info.expires_text ? `到期时间：${info.expires_text}` : "";
+    }
+    const hint = $("ltx-ltxlib-cd2-hint");
+    if (hint) {
+      hint.textContent = cd2Source ? `当前 CD2 来源：${cd2Source}` : "";
+    }
+  }
+
+  function fillLtxConfig(cfg, extra) {
     if (!cfg) return;
     const set = (id, v) => {
       const el = $(id);
@@ -3372,23 +3397,49 @@
     if (picker) picker.setValues(state.ltxSelectedSections);
     set("ltx-max-per-run", cfg.MAX_PER_RUN);
     if ($("ltx-dry-run")) $("ltx-dry-run").checked = cfg.DRY_RUN !== false;
+
+    if ($("ltx-ltxlib-enabled")) $("ltx-ltxlib-enabled").checked = !!cfg.LTXLIB_FALLBACK_ENABLED;
+    set("ltx-ltxlib-base", cfg.LTXLIB_BASE);
+    set("ltx-ltxlib-cookie", cfg.LTXLIB_COOKIE);
+    set("ltx-trawl-base", cfg.TRAWL_BASE);
+    set("ltx-trawl-api-key", cfg.TRAWL_API_KEY);
+    set("ltx-ltxlib-cd2-dir", cfg.LTXLIB_CD2_OFFLINE_DIR);
+    set("ltx-ltxlib-gap", cfg.LTXLIB_GAP != null ? cfg.LTXLIB_GAP : 1);
+    set("ltx-ltxlib-cd2-base", cfg.LTXLIB_CD2_BASE);
+    set("ltx-ltxlib-cd2-user", cfg.LTXLIB_CD2_USER);
+    set("ltx-ltxlib-cd2-pass", cfg.LTXLIB_CD2_PASS);
+    set("ltx-ltxlib-cd2-token", cfg.LTXLIB_CD2_TOKEN);
+    if (extra) renderLtxlibCookieBadge(extra.cookieInfo, extra.cd2Source);
   }
 
   function collectLtxConnectionConfig() {
     const picker = ensureGlobalSectionPicker();
     const sections = picker ? picker.getValues() : (state.ltxSelectedSections || []).slice();
+    const val = (id) => ($(id) ? $(id).value.trim() : "");
+    const rawVal = (id) => ($(id) ? $(id).value : "");
     return {
-      EMBY_BASE: $("ltx-emby-base").value.trim(),
-      EMBY_KEY: $("ltx-emby-key").value.trim(),
-      EMBY_REFRESH_CRON: $("ltx-emby-refresh-cron") ? $("ltx-emby-refresh-cron").value.trim() : "",
-      AVDB_BASE: $("ltx-avdb-base").value.trim(),
-      AVDB_TOKEN: $("ltx-avdb-token").value.trim(),
-      AVDB_USER: $("ltx-avdb-user").value.trim(),
-      AVDB_PASS: $("ltx-avdb-pass").value,
-      MARK_KEYWORDS: $("ltx-mark-keywords").value,
+      EMBY_BASE: val("ltx-emby-base"),
+      EMBY_KEY: val("ltx-emby-key"),
+      EMBY_REFRESH_CRON: val("ltx-emby-refresh-cron"),
+      AVDB_BASE: val("ltx-avdb-base"),
+      AVDB_TOKEN: val("ltx-avdb-token"),
+      AVDB_USER: val("ltx-avdb-user"),
+      AVDB_PASS: rawVal("ltx-avdb-pass"),
+      MARK_KEYWORDS: rawVal("ltx-mark-keywords"),
       SECTIONS: sections,
-      MAX_PER_RUN: $("ltx-max-per-run").value.trim(),
-      DRY_RUN: $("ltx-dry-run").checked,
+      MAX_PER_RUN: val("ltx-max-per-run"),
+      DRY_RUN: $("ltx-dry-run") ? $("ltx-dry-run").checked : true,
+      LTXLIB_FALLBACK_ENABLED: $("ltx-ltxlib-enabled") ? $("ltx-ltxlib-enabled").checked : false,
+      LTXLIB_BASE: val("ltx-ltxlib-base"),
+      LTXLIB_COOKIE: rawVal("ltx-ltxlib-cookie").trim(),
+      TRAWL_BASE: val("ltx-trawl-base"),
+      TRAWL_API_KEY: rawVal("ltx-trawl-api-key").trim(),
+      LTXLIB_CD2_OFFLINE_DIR: val("ltx-ltxlib-cd2-dir"),
+      LTXLIB_GAP: val("ltx-ltxlib-gap"),
+      LTXLIB_CD2_BASE: val("ltx-ltxlib-cd2-base"),
+      LTXLIB_CD2_USER: val("ltx-ltxlib-cd2-user"),
+      LTXLIB_CD2_PASS: rawVal("ltx-ltxlib-cd2-pass"),
+      LTXLIB_CD2_TOKEN: val("ltx-ltxlib-cd2-token"),
     };
   }
 
@@ -3409,7 +3460,10 @@
             ? [x.section]
             : [],
       }));
-      fillLtxConfig(res.config);
+      fillLtxConfig(res.config, {
+        cookieInfo: res.ltxlib_cookie_info,
+        cd2Source: res.ltxlib_cd2_source,
+      });
       renderLtxLibs();
       syncLtxLibFilter();
       updateLtxNavDot(res.config);
@@ -3463,8 +3517,38 @@
       } else {
         rows.push(`<div class="ltx-test-row bad"><strong>avdb</strong> ${escapeHtml(avdb.error || "连接失败")}</div>`);
       }
+      const ltxlib = r.ltxlib || {};
+      let ltxlibOk = true;
+      if (!ltxlib.skipped && (ltxlib.trawl || ltxlib.site || ltxlib.cd2)) {
+        ltxlibOk = !!ltxlib.ok;
+        const ck = ltxlib.cookie || {};
+        const tr = ltxlib.trawl || {};
+        const st = ltxlib.site || {};
+        const cd = ltxlib.cd2 || {};
+        const parts = [];
+        parts.push(
+          tr.ok
+            ? `Trawl 正常（可用 ${tr.available != null ? tr.available : "?"}/${tr.total != null ? tr.total : "?"}）`
+            : `Trawl 异常：${escapeHtml(tr.error || "连接失败")}`
+        );
+        parts.push(escapeHtml(ck.summary || "未配置 Cookie"));
+        parts.push(
+          st.ok
+            ? `LTXLib 试探${st.found ? `命中 SNIS-614${st.size_label ? " (" + escapeHtml(st.size_label) + ")" : ""}` : "连通（未命中测试番号）"}`
+            : `LTXLib 异常：${escapeHtml(st.error || "查询失败")}`
+        );
+        parts.push(
+          cd.ok
+            ? `CD2 正常（${escapeHtml(cd.source || "")} · ${escapeHtml(cd.offline_dir || "")}）`
+            : `CD2 异常：${escapeHtml(cd.error || "未配置")}`
+        );
+        rows.push(
+          `<div class="ltx-test-row ${ltxlibOk ? "ok" : "bad"}"><strong>LTXLib 兜底</strong> ${parts.join(" · ")}</div>`
+        );
+        if (ck.status) renderLtxlibCookieBadge(ck, cd.source || "");
+      }
       box.innerHTML = rows.join("");
-      ltxSetMsg("ltx-msg", "自检完成", emby.ok && avdb.ok ? "ok" : "bad");
+      ltxSetMsg("ltx-msg", "自检完成", emby.ok && avdb.ok && ltxlibOk ? "ok" : "bad");
     } catch (e) {
       box.innerHTML = `<div class="ltx-test-row bad">自检失败: ${escapeHtml(e.message)}</div>`;
       ltxSetMsg("ltx-msg", "自检失败", "bad");
@@ -3495,6 +3579,7 @@
             max_per_run: 0,
             cron_full: "",
             cron_incr: "",
+            ltxlib_fallback: true,
           });
         }
       });
@@ -3559,6 +3644,10 @@
           <div class="field field-span-2"><span>资源板块与优先级（留空 = 继承全局）</span><div class="l-sections-host"></div></div>
         </div>
         <div class="switch-row ltx-lib-switches">
+          <label class="switch-item ltx-lib-fallback">
+            <input type="checkbox" class="l-ltxlib-fallback"${lib.ltxlib_fallback === false ? "" : " checked"}>
+            <span>LTXLib 兜底</span>
+          </label>
           <span class="ltx-dim ltx-cron-hint">cron 5 段（分 时 日 月 周）：填写则按计划自动扫描并提交补全下载，留空 = 关闭；例 <code>0 3 * * *</code> 每天 03:00、<code>*/30 * * * *</code> 每 30 分钟、<code>0 4 * * 1</code> 每周一 04:00</span>
         </div>`;
       mountSectionPicker(row.querySelector(".l-sections-host"), {
@@ -3596,6 +3685,9 @@
         max_per_run: row.querySelector(".l-max").value.trim(),
         cron_full: row.querySelector(".l-cron-full").value.trim(),
         cron_incr: row.querySelector(".l-cron-incr").value.trim(),
+        ltxlib_fallback: row.querySelector(".l-ltxlib-fallback")
+          ? row.querySelector(".l-ltxlib-fallback").checked
+          : true,
       });
     });
     return out;
@@ -4196,7 +4288,9 @@
       const res = await apiPost("/api/ltx/download", { fanhao });
       if (res.ok) {
         if (res.dry_run) {
-          toast(`${fanhao} 模拟提交成功`);
+          toast(res.provider === "ltxlib" ? `${fanhao} 模拟提交成功（LTXLib 兜底）` : `${fanhao} 模拟提交成功`);
+        } else if (res.provider === "ltxlib") {
+          toast(`${fanhao} 已通过 LTXLib 兜底提交至 CD2`);
         } else if (res.fallback) {
           toast(res.section ? `${fanhao} 已提交下载（回退至 ${res.section}）` : `${fanhao} 已提交下载（已回退提交）`);
         } else {

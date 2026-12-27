@@ -25,7 +25,7 @@ import requests
 
 from .. import config
 from ..logging_setup import categorized
-from . import emby_cache, fanhao, ltx_store, naming, progress
+from . import emby_cache, fanhao, ltx_store, ltxlib_client, naming, progress
 
 logger = categorized("ltx")
 emby_logger = categorized("emby")
@@ -1297,6 +1297,67 @@ def judge_item(cfg: dict, lib: dict, item: dict, status_map: dict | None = None)
 
 
 # ---------------------------------------------------------------------------
+# LTXLib 兜底判定与提交辅助
+# ---------------------------------------------------------------------------
+def is_ltxlib_enabled(cfg: dict, lib: dict | None = None) -> bool:
+    """仅当全局总开关与当前媒体库独立开关同时开启时返回 True。"""
+    if not bool(cfg.get("LTXLIB_FALLBACK_ENABLED", False)):
+        return False
+    if isinstance(lib, dict):
+        return bool(lib.get("ltxlib_fallback", True))
+    return True
+
+
+def _submit_ltxlib_candidate(cfg: dict, key: str) -> dict:
+    """阶段 B：通过 trawl 取链并推送到 CD2 指定离线目录。"""
+    claim = ltxlib_client.claim_link(cfg, key)
+    if not claim.get("ok"):
+        err = str(claim.get("error") or "LTXLib 取链失败")
+        return {
+            "ok": False,
+            "link": "",
+            "link_type": "",
+            "title": "",
+            "note": err,
+            "error": err,
+            "error_kind": str(claim.get("error_kind") or "claim_failed"),
+        }
+    link = str(claim.get("link") or "").strip()
+    link_type = str(claim.get("link_type") or "").strip()
+    title = str(claim.get("title") or "").strip()
+    ok, cd2_note, cd2_kind = ltxlib_client.submit_to_cd2(cfg, link)
+    if not ok:
+        return {
+            "ok": False,
+            "link": link,
+            "link_type": link_type,
+            "title": title,
+            "note": cd2_note,
+            "error": cd2_note,
+            "error_kind": cd2_kind,
+        }
+    note = f"{cd2_note}（LTXLib {link_type or 'link'}）"
+    return {
+        "ok": True,
+        "link": link,
+        "link_type": link_type,
+        "title": title,
+        "note": note,
+        "error": "",
+        "error_kind": "",
+    }
+
+
+def _ltxlib_note(probe: dict) -> str:
+    parts = ["LTXLib 兜底"]
+    if probe.get("link_type"):
+        parts.append(str(probe["link_type"]))
+    if probe.get("size_label"):
+        parts.append(str(probe["size_label"]))
+    return " · ".join(parts)
+
+
+# ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
 # LTX 扫描与补全专用锁（Emby 刷新使用独立 _refresh_lock，互不阻塞）
@@ -1481,11 +1542,15 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
         f"已是 LTX {len(already)} 个，待补 {len(candidates)} 个，认不出番号 {len(unrecognized)} 个。"
     )
 
-    # 查 avdb 是否有 LTX 资源
+    # 查 avdb 是否有 LTX 资源（avdb 无资源时才按开关走 LTXLib 兜底）
     per_run = int(lib.get("max_per_run") or 0) or int(cfg.get("MAX_PER_RUN") or 30)
     submitted = 0
     found = 0
     details: list[dict] = []
+    ltxlib_on = is_ltxlib_enabled(cfg, lib)
+    ltxlib_circuit_err = ""
+    ltxlib_queried = 0
+    ltxlib_gap = float(cfg.get("LTXLIB_GAP") if cfg.get("LTXLIB_GAP") is not None else 1.0)
     search_token = token
     if candidates and not search_token:
         search_token, tok_err = avdb_token(cfg, force_login=True)
@@ -1538,8 +1603,119 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
             continue
 
         if not rows:
-            details.append({"fanhao": key, "title": cand["title"], "state": "无匹配资源", "note": ""})
-            ltx_store.upsert_item(key, source_state="none", source_count=0, source_note="")
+            if not ltxlib_on:
+                details.append({"fanhao": key, "title": cand["title"], "state": "无匹配资源", "note": ""})
+                ltx_store.upsert_item(
+                    key,
+                    source_state="none",
+                    source_provider="",
+                    source_count=0,
+                    source_note="",
+                )
+                continue
+
+            if ltxlib_circuit_err:
+                note = f"LTXLib 已熔断跳过：{ltxlib_circuit_err}"
+                details.append({"fanhao": key, "title": cand["title"], "state": "无匹配资源", "note": note})
+                ltx_store.upsert_item(
+                    key,
+                    source_state="none",
+                    source_provider="",
+                    source_count=0,
+                    source_note=note,
+                )
+                continue
+
+            if ltxlib_queried > 0 and ltxlib_gap > 0:
+                time.sleep(ltxlib_gap)
+            ltxlib_queried += 1
+            probe = ltxlib_client.lookup_fanhao(cfg, key)
+            if not probe.get("ok"):
+                p_err = str(probe.get("error") or "LTXLib 查询失败")
+                p_kind = str(probe.get("error_kind") or "")
+                logger.warning(f"🧩 [LTX] [LTXLib] 探测「{key}」失败: {p_err}")
+                if p_kind in ltxlib_client.CIRCUIT_BREAK_KINDS:
+                    ltxlib_circuit_err = p_err
+                    logger.warning(f"🧩 [LTX] [LTXLib] 触发本轮熔断，后续番号跳过兜底查询：{p_err}")
+                details.append({"fanhao": key, "title": cand["title"], "state": "无匹配资源", "note": p_err})
+                ltx_store.upsert_item(
+                    key,
+                    source_state="none",
+                    source_provider="",
+                    source_count=0,
+                    source_note=p_err,
+                )
+                continue
+
+            if not probe.get("found"):
+                details.append({"fanhao": key, "title": cand["title"], "state": "无匹配资源", "note": ""})
+                ltx_store.upsert_item(
+                    key,
+                    source_state="none",
+                    source_provider="",
+                    source_count=0,
+                    source_note="",
+                )
+                continue
+
+            found += 1
+            lb_title = str(probe.get("title") or "")
+            lb_size = str(probe.get("size_label") or "")
+            lb_note = _ltxlib_note(probe)
+            ltx_store.upsert_item(
+                key,
+                source_state="found",
+                source_provider="ltxlib",
+                source_count=1,
+                source_tid=0,
+                source_title=lb_title,
+                source_site="ltxlib",
+                source_section="LTXLib",
+                source_size=lb_size,
+                source_note=lb_note,
+            )
+            logger.info(f"   [-] 🛟 [LTXLib 兜底] {key} 命中资源（{lb_note}）{lb_title}")
+
+            if not auto:
+                details.append({"fanhao": key, "title": cand["title"], "state": "找到资源（LTXLib 兜底，仅扫描）", "note": lb_title})
+                continue
+            if not dry_run and (ltx_store.get_item(key).get("download_state") == "submitted"):
+                details.append({"fanhao": key, "title": cand["title"], "state": "已提交过（跳过）", "note": lb_title})
+                continue
+            if submitted >= per_run:
+                details.append({"fanhao": key, "title": cand["title"], "state": "找到资源（超出单次上限）", "note": lb_title})
+                continue
+            if dry_run:
+                logger.info(f"   [-] 🧪 [模拟] [LTXLib] 将通过 trawl 取链并推送 CD2: {key} {lb_title}")
+                details.append({"fanhao": key, "title": cand["title"], "state": "模拟提交（LTXLib）", "note": lb_title})
+                ltx_store.upsert_item(key, download_state="dry_run", download_note=f"模拟 · {lb_note}")
+                continue
+
+            sub = _submit_ltxlib_candidate(cfg, key)
+            if sub["ok"]:
+                submitted += 1
+                logger.info(f"   [-] ✅ [下载·LTXLib] {key} {sub['note']} {sub['title'] or lb_title}")
+                ltx_store.upsert_item(
+                    key,
+                    source_provider="ltxlib",
+                    source_site="ltxlib",
+                    source_section="LTXLib",
+                    download_state="submitted",
+                    download_note=sub["note"],
+                    submitted_at=time.time(),
+                )
+                details.append({"fanhao": key, "title": cand["title"], "state": "已提交下载（LTXLib）", "note": sub["note"]})
+            else:
+                logger.warning(f"   [-] ❌ [下载·LTXLib] {key} 提交失败: {sub['error']}")
+                if sub.get("error_kind") in ltxlib_client.CIRCUIT_BREAK_KINDS:
+                    ltxlib_circuit_err = sub["error"]
+                    logger.warning(f"🧩 [LTX] [LTXLib] 触发本轮熔断，后续番号跳过兜底提交：{sub['error']}")
+                ltx_store.upsert_item(
+                    key,
+                    download_state="failed",
+                    download_note=sub["error"],
+                )
+                details.append({"fanhao": key, "title": cand["title"], "state": "提交失败（LTXLib）", "note": sub["error"]})
             continue
 
         found += 1
@@ -1549,6 +1725,7 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
         ltx_store.upsert_item(
             key,
             source_state="found",
+            source_provider="avdb",
             source_count=len(rows),
             source_tid=tid,
             source_title=title,
@@ -1677,11 +1854,12 @@ def _default_lib(cfg: dict) -> dict:
         "max_per_run": 0,
         "cron_full": "",
         "cron_incr": "",
+        "ltxlib_fallback": True,
     }
 
 
 def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
-    """手动为单个番号去 avdb 找 LTX 资源并提交下载。"""
+    """手动为单个番号找 LTX 资源并提交下载（严格优先 avdb，无资源时按开关走 LTXLib 兜底）。"""
     key = str(fanhao or "").strip().upper()
     if not key:
         return {"ok": False, "error": "番号为空"}
@@ -1701,9 +1879,91 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
         return {"ok": False, "error": err, "fanhao": key}
 
     if not rows:
-        ltx_store.upsert_item(key, source_state="none", source_count=0, source_note="")
+        if not is_ltxlib_enabled(cfg, lib):
+            ltx_store.upsert_item(key, source_state="none", source_provider="", source_count=0, source_note="")
+            ltx_store.save_state()
+            return {"ok": False, "error": "avdb 没找到匹配资源", "fanhao": key}
+
+        # 阶段 A：先确认 LTXLib 是否收录有效资源（避免白白消耗每日领链配额）
+        probe = ltxlib_client.lookup_fanhao(cfg, key)
+        if not probe.get("ok"):
+            p_err = str(probe.get("error") or "LTXLib 查询失败")
+            ltx_store.upsert_item(key, source_state="none", source_provider="", source_count=0, source_note=p_err)
+            ltx_store.save_state()
+            return {"ok": False, "error": p_err, "fanhao": key, "provider": "ltxlib"}
+        if not probe.get("found"):
+            ltx_store.upsert_item(key, source_state="none", source_provider="", source_count=0, source_note="")
+            ltx_store.save_state()
+            return {"ok": False, "error": "avdb 与 LTXLib 均未找到匹配资源", "fanhao": key}
+
+        lb_title = str(probe.get("title") or "")
+        lb_size = str(probe.get("size_label") or "")
+        lb_note = _ltxlib_note(probe)
+        if dry_run:
+            ltx_store.upsert_item(
+                key,
+                source_state="found",
+                source_provider="ltxlib",
+                source_count=1,
+                source_tid=0,
+                source_title=lb_title,
+                source_site="ltxlib",
+                source_section="LTXLib",
+                source_size=lb_size,
+                source_note=lb_note,
+                download_state="dry_run",
+                download_note=f"模拟 · {lb_note}",
+            )
+            ltx_store.save_state()
+            logger.info(f"🧩 [LTX] 🧪 [模拟] [LTXLib] 手动提交 {key} {lb_title}")
+            return {
+                "ok": True,
+                "fanhao": key,
+                "dry_run": True,
+                "provider": "ltxlib",
+                "section": "LTXLib",
+                "title": lb_title,
+                "size": lb_size,
+                "count": 1,
+                "note": f"模拟 · {lb_note}",
+            }
+
+        sub = _submit_ltxlib_candidate(cfg, key)
+        ok = bool(sub["ok"])
+        ltx_store.upsert_item(
+            key,
+            source_state="found",
+            source_provider="ltxlib",
+            source_count=1,
+            source_tid=0,
+            source_title=sub["title"] or lb_title,
+            source_site="ltxlib",
+            source_section="LTXLib",
+            source_size=lb_size,
+            source_note=lb_note,
+            download_state="submitted" if ok else "failed",
+            download_note=sub["note"] if ok else sub["error"],
+            submitted_at=time.time() if ok else None,
+        )
         ltx_store.save_state()
-        return {"ok": False, "error": "avdb 没找到匹配资源", "fanhao": key}
+        if ok:
+            logger.info(f"🧩 [LTX] ✅ 手动提交下载（LTXLib 兜底）{key} {sub['note']} {sub['title'] or lb_title}")
+        else:
+            logger.warning(f"🧩 [LTX] ❌ 手动提交下载（LTXLib 兜底）{key} 失败: {sub['error']}")
+        return {
+            "ok": ok,
+            "fanhao": key,
+            "provider": "ltxlib",
+            "section": "LTXLib",
+            "title": sub["title"] or lb_title,
+            "size": lb_size,
+            "link_type": sub.get("link_type") or "",
+            "count": 1,
+            "note": sub["note"],
+            "error": sub["error"],
+            "error_kind": sub.get("error_kind") or "",
+            "fallback": True,
+        }
 
     tid = _num(_first(rows[0], *_TID_KEYS))
     title = str(_first(rows[0], "title", "name", default="") or "")
@@ -1715,6 +1975,7 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
         ltx_store.upsert_item(
             key,
             source_state="found",
+            source_provider="avdb",
             source_count=len(rows),
             source_tid=tid,
             source_title=title,
@@ -1728,6 +1989,7 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
             "ok": True,
             "fanhao": key,
             "dry_run": True,
+            "provider": "avdb",
             "tid": tid,
             "title": title,
             "section": picked_section,
@@ -1739,6 +2001,7 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
     ltx_store.upsert_item(
         key,
         source_state="found",
+        source_provider="avdb",
         source_count=sub["count"],
         source_tid=sub["tid"],
         source_title=sub["title"],
@@ -2267,4 +2530,14 @@ def selftest(cfg: dict) -> dict:
                     "keys": sorted(list(rows[0].keys()))[:40] if rows else [],
                 }
     out["avdb"] = info
+
+    want_ltxlib = bool(
+        cfg.get("LTXLIB_FALLBACK_ENABLED")
+        or cfg.get("LTXLIB_COOKIE")
+        or cfg.get("LTXLIB_CD2_OFFLINE_DIR")
+    )
+    if want_ltxlib:
+        out["ltxlib"] = ltxlib_client.selftest(cfg)
+    else:
+        out["ltxlib"] = {"enabled": False, "skipped": True}
     return out

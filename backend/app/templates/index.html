@@ -934,12 +934,73 @@
                 <input type="checkbox" id="ltx-dry-run">
                 <span>模拟运行</span>
                 <span class="help-dot" tabindex="0" role="note" aria-label="模拟运行说明"
-                      data-tip="勾选后，定时补全与下载只会做匹配和写日志，不会向 avdb 提交任何下载指令。确认判据和资源站都对了再关掉。">?</span>
+                      data-tip="勾选后，定时补全与下载只会做匹配和写日志，不会向 avdb 或 CD2 提交任何下载指令。确认判据和资源站都对了再关掉。">?</span>
               </label>
             </div>
 
+            <div class="form-subhead">LTXLib 兜底来源（仅在 avdb 无资源时启用）</div>
+            <div class="switch-row ltx-ltxlib-switch-row">
+              <label class="switch-item">
+                <input type="checkbox" id="ltx-ltxlib-enabled">
+                <span>启用 LTXLib 兜底</span>
+                <span class="help-dot" tabindex="0" role="note" aria-label="LTXLib 兜底说明"
+                      data-tip="开启后，仅当 avdb 正常返回无资源且对应媒体库也开启兜底时，才查询 LTXLib。扫描阶段仅查元数据不耗配额；实际下载时经由 Trawl 会话取链并推送到下方 CD2 离线目录。">?</span>
+              </label>
+              <span class="ltx-badge" id="ltx-ltxlib-cookie-badge">未配置 Cookie</span>
+              <span class="ltx-dim" id="ltx-ltxlib-cd2-hint"></span>
+            </div>
+            <div class="form-grid">
+              <label class="field">
+                <span>LTXLib 地址</span>
+                <input type="text" id="ltx-ltxlib-base" placeholder="https://ltxlib.dpdns.org">
+              </label>
+              <label class="field">
+                <span>Trawl 地址</span>
+                <input type="text" id="ltx-trawl-base" placeholder="http://192.168.6.2:8191">
+              </label>
+              <label class="field">
+                <span>LTXLib Cookie</span>
+                <input type="password" id="ltx-ltxlib-cookie" autocomplete="off" placeholder="粘贴含 ltx_c / ltx_pass / ltx_u 的 Cookie，留空沿用旧值">
+                <small class="field-hint">自动提取 <code>ltx_c</code> / <code>ltx_pass</code> / <code>ltx_u</code> 并解析剩余有效期；遇过期、配额上限或人机验证自动熔断提醒。</small>
+              </label>
+              <label class="field">
+                <span>Trawl API Key（可选）</span>
+                <input type="password" id="ltx-trawl-api-key" autocomplete="off" placeholder="未启用鉴权可留空">
+              </label>
+              <label class="field">
+                <span>CD2 离线保存目录</span>
+                <input type="text" id="ltx-ltxlib-cd2-dir" placeholder="如 /115open/9KG/洗版">
+                <small class="field-hint">请填写含 CD2 根目录云盘名的完整逻辑路径，兜底获取的磁力/ED2K 会直接推送到此目录。</small>
+              </label>
+              <label class="field">
+                <span>LTXLib 请求间隔（秒）</span>
+                <input type="text" id="ltx-ltxlib-gap" placeholder="1">
+              </label>
+            </div>
+            <details class="ltx-cd2-override">
+              <summary>单独指定 CloudDrive2 连接凭据（可选，默认复用「频道投稿」CD2 配置）</summary>
+              <div class="form-grid">
+                <label class="field">
+                  <span>CD2 地址</span>
+                  <input type="text" id="ltx-ltxlib-cd2-base" placeholder="留空复用频道投稿 CD2">
+                </label>
+                <label class="field">
+                  <span>CD2 用户名</span>
+                  <input type="text" id="ltx-ltxlib-cd2-user" placeholder="留空复用频道投稿 CD2">
+                </label>
+                <label class="field">
+                  <span>CD2 密码</span>
+                  <input type="password" id="ltx-ltxlib-cd2-pass" autocomplete="off" placeholder="留空沿用旧值或复用频道投稿">
+                </label>
+                <label class="field">
+                  <span>CD2 API Token（可选）</span>
+                  <input type="password" id="ltx-ltxlib-cd2-token" autocomplete="off" placeholder="留空沿用旧值或复用频道投稿">
+                </label>
+              </div>
+            </details>
+
             <div class="result-box" id="ltx-test-box" hidden>
-              <div class="empty-hint">点「连接自检」验证 Emby 与 avdb。</div>
+              <div class="empty-hint">点「连接自检」验证 Emby、avdb 与 LTXLib 兜底。</div>
             </div>
           </div>
 

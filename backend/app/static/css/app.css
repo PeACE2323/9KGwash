@@ -2959,6 +2959,33 @@ html[data-theme="light"] .scan-path-item {
   border-top: none;
   padding-top: 2px;
 }
+.ltx-ltxlib-switch-row {
+  align-items: center;
+  gap: 10px 14px;
+  border-top: none;
+  padding-top: 0;
+  margin-bottom: 10px;
+}
+.ltx-cd2-override {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px dashed rgba(148, 163, 184, 0.28);
+  border-radius: 10px;
+}
+.ltx-cd2-override > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--text-dim);
+  user-select: none;
+}
+.ltx-cd2-override[open] > summary {
+  margin-bottom: 10px;
+  color: var(--text);
+}
+.ltx-lib-fallback {
+  flex: 0 0 auto;
+  margin-right: 10px;
+}
 
 .ltx-dim {
   color: var(--text-faint);

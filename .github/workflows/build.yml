@@ -250,6 +250,12 @@ jobs:
           PYTHONIOENCODING: utf-8
         run: python -m tests.test_ltx_submit
 
+      - name: 运行 LTXLib 兜底来源测试
+        working-directory: backend
+        env:
+          PYTHONIOENCODING: utf-8
+        run: python -m tests.test_ltxlib
+
   # ---------- 构建并推送 GHCR ----------
   build:
     needs: test

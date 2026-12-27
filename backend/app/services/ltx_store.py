@@ -61,6 +61,18 @@ DEFAULT_LTX_CONFIG = {
     "DRY_RUN": True,
     # Emby 定时刷新计划（cron，空 = 关闭）：同步媒体库条目 + 海报缓存，不查 avdb、不下载
     "EMBY_REFRESH_CRON": "",
+    # LTXLib（ltxlib.dpdns.org）兜底来源（仅在 avdb 无资源时启用，默认关闭）
+    "LTXLIB_FALLBACK_ENABLED": False,
+    "LTXLIB_BASE": "https://ltxlib.dpdns.org",
+    "LTXLIB_COOKIE": "",
+    "TRAWL_BASE": "http://192.168.6.2:8191",
+    "TRAWL_API_KEY": "",
+    "LTXLIB_CD2_OFFLINE_DIR": "",
+    "LTXLIB_CD2_BASE": "",
+    "LTXLIB_CD2_USER": "",
+    "LTXLIB_CD2_PASS": "",
+    "LTXLIB_CD2_TOKEN": "",
+    "LTXLIB_GAP": 1.0,
     # 每个媒体库一条策略
     "LIBRARIES": [],
 }
@@ -405,6 +417,8 @@ def normalize_library(raw: dict, idx: int = 0) -> dict | None:
         # 旧的 auto_download 开关已移除：手动扫描只扫不下，补全任务到点自动下载。
         "cron_full": cron_full,
         "cron_incr": cron_incr,
+        # 单媒体库 LTXLib 兜底开关（默认 True，需与全局总开关同时开启才生效）
+        "ltxlib_fallback": bool(raw.get("ltxlib_fallback", True)),
     }
 
 
@@ -430,6 +444,30 @@ def normalize_ltx_config(raw: dict) -> dict:
         out["MAX_PER_RUN"] = 30
     out["DRY_RUN"] = bool(out.get("DRY_RUN", True))
     out["EMBY_REFRESH_CRON"] = str(out.get("EMBY_REFRESH_CRON") or "").strip()
+
+    # LTXLib 兜底配置规范化
+    out["LTXLIB_FALLBACK_ENABLED"] = bool(out.get("LTXLIB_FALLBACK_ENABLED", False))
+    out["LTXLIB_BASE"] = (
+        str(out.get("LTXLIB_BASE") or "").strip().rstrip("/")
+        or DEFAULT_LTX_CONFIG["LTXLIB_BASE"]
+    )
+    out["LTXLIB_COOKIE"] = str(out.get("LTXLIB_COOKIE") or "").strip()
+    out["TRAWL_BASE"] = (
+        str(out.get("TRAWL_BASE") or "").strip().rstrip("/")
+        or DEFAULT_LTX_CONFIG["TRAWL_BASE"]
+    )
+    out["TRAWL_API_KEY"] = str(out.get("TRAWL_API_KEY") or "").strip()
+    out["LTXLIB_CD2_OFFLINE_DIR"] = str(out.get("LTXLIB_CD2_OFFLINE_DIR") or "").strip()
+    out["LTXLIB_CD2_BASE"] = str(out.get("LTXLIB_CD2_BASE") or "").strip().rstrip("/")
+    out["LTXLIB_CD2_USER"] = str(out.get("LTXLIB_CD2_USER") or "").strip()
+    out["LTXLIB_CD2_PASS"] = str(out.get("LTXLIB_CD2_PASS") or "")
+    out["LTXLIB_CD2_TOKEN"] = str(out.get("LTXLIB_CD2_TOKEN") or "").strip()
+    try:
+        gap_raw = out.get("LTXLIB_GAP")
+        gap_val = 1.0 if gap_raw is None or str(gap_raw).strip() == "" else float(gap_raw)
+        out["LTXLIB_GAP"] = max(0.0, min(10.0, gap_val))
+    except (TypeError, ValueError):
+        out["LTXLIB_GAP"] = 1.0
 
     libs: list[dict] = []
     seen: set[str] = set()
@@ -501,7 +539,15 @@ def find_library(lib_id: str) -> dict | None:
 def masked_config() -> dict:
     """返回给前端的配置：凭据只回显尾部，避免明文回传。"""
     cfg = dict(load_ltx_config())
-    for key in ("EMBY_KEY", "AVDB_TOKEN", "AVDB_PASS"):
+    for key in (
+        "EMBY_KEY",
+        "AVDB_TOKEN",
+        "AVDB_PASS",
+        "LTXLIB_COOKIE",
+        "TRAWL_API_KEY",
+        "LTXLIB_CD2_PASS",
+        "LTXLIB_CD2_TOKEN",
+    ):
         v = str(cfg.get(key) or "")
         cfg[key] = "" if not v else ("*" * max(0, len(v) - 4) + v[-4:] if len(v) > 8 else "****")
     return cfg

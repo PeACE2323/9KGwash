@@ -8,7 +8,7 @@ import time
 from flask import Blueprint, Response, jsonify, request
 
 from ..logging_setup import categorized
-from ..services import ltx, ltx_store, progress
+from ..services import ltx, ltx_store, ltxlib_client, progress
 
 bp = Blueprint("ltx_api", __name__, url_prefix="/api/ltx")
 
@@ -127,10 +127,25 @@ def get_config():
             },
             "has_token": bool(cfg.get("AVDB_TOKEN")),
             "has_key": bool(cfg.get("EMBY_KEY")),
+            "has_ltxlib_cookie": bool(cfg.get("LTXLIB_COOKIE")),
+            "has_trawl_key": bool(cfg.get("TRAWL_API_KEY")),
+            "ltxlib_cookie_info": ltxlib_client.parse_cookie_info(str(cfg.get("LTXLIB_COOKIE") or "")),
+            "ltxlib_cd2_source": ltxlib_client.resolve_cd2_config(cfg)[1],
             "refresh": ltx_store.refresh_result(),
             "refresh_job": _refresh_job_snapshot(),
         }
     )
+
+
+_SECRET_CONFIG_KEYS = (
+    "EMBY_KEY",
+    "AVDB_TOKEN",
+    "AVDB_PASS",
+    "LTXLIB_COOKIE",
+    "TRAWL_API_KEY",
+    "LTXLIB_CD2_PASS",
+    "LTXLIB_CD2_TOKEN",
+)
 
 
 @bp.route("/config", methods=["POST"])
@@ -140,16 +155,43 @@ def save_config():
 
     # 凭据留空 = 沿用旧值（前端回显的是打码串，不能被写回）
     merged = dict(cur)
-    for key in ("EMBY_BASE", "EMBY_KEY", "AVDB_BASE", "AVDB_TOKEN", "AVDB_USER", "AVDB_PASS"):
+    for key in (
+        "EMBY_BASE",
+        "EMBY_KEY",
+        "AVDB_BASE",
+        "AVDB_TOKEN",
+        "AVDB_USER",
+        "AVDB_PASS",
+        "LTXLIB_BASE",
+        "LTXLIB_COOKIE",
+        "TRAWL_BASE",
+        "TRAWL_API_KEY",
+        "LTXLIB_CD2_OFFLINE_DIR",
+        "LTXLIB_CD2_BASE",
+        "LTXLIB_CD2_USER",
+        "LTXLIB_CD2_PASS",
+        "LTXLIB_CD2_TOKEN",
+    ):
         if key in data:
             raw = data.get(key)
             if raw is None:
                 continue
             raw = str(raw)
-            if key in ("EMBY_KEY", "AVDB_TOKEN", "AVDB_PASS") and (raw == "" or raw.startswith("*")):
+            if key in _SECRET_CONFIG_KEYS and (raw == "" or raw.startswith("*")):
                 continue  # 保留旧值
             merged[key] = raw
-    for key in ("MARK_KEYWORDS", "SECTIONS", "SOURCE_SITES", "SITE_PRIORITY", "MAX_PER_RUN", "DRY_RUN", "EMBY_REFRESH_CRON", "LIBRARIES"):
+    for key in (
+        "MARK_KEYWORDS",
+        "SECTIONS",
+        "SOURCE_SITES",
+        "SITE_PRIORITY",
+        "MAX_PER_RUN",
+        "DRY_RUN",
+        "EMBY_REFRESH_CRON",
+        "LIBRARIES",
+        "LTXLIB_FALLBACK_ENABLED",
+        "LTXLIB_GAP",
+    ):
         if key in data:
             merged[key] = data[key]
 
@@ -163,13 +205,16 @@ def save_config():
     logger.info(
         f"🧩 [LTX] 配置已保存：媒体库 {len(libs)} 个，"
         f"模拟运行={'是' if res.get('DRY_RUN') else '否'}，"
-        f"板块={'/'.join(res.get('SECTIONS') or []) or '不限'}，单次上限={res.get('MAX_PER_RUN')}。"
+        f"板块={'/'.join(res.get('SECTIONS') or []) or '不限'}，单次上限={res.get('MAX_PER_RUN')}，"
+        f"LTXLib兜底={'开' if res.get('LTXLIB_FALLBACK_ENABLED') else '关'}。"
     )
     return jsonify(
         {
             "ok": True,
             "config": ltx_store.masked_config(),
             "scheduler": ltx_store.scheduler_status(),
+            "ltxlib_cookie_info": ltxlib_client.parse_cookie_info(str(res.get("LTXLIB_COOKIE") or "")),
+            "ltxlib_cd2_source": ltxlib_client.resolve_cd2_config(res)[1],
         }
     )
 
@@ -183,14 +228,32 @@ def selftest():
     cfg = ltx_store.current_ltx_config()
     merged = dict(cfg)
     # 允许用页面上尚未保存的值直接测试
-    for key in ("EMBY_BASE", "EMBY_KEY", "AVDB_BASE", "AVDB_TOKEN", "AVDB_USER", "AVDB_PASS"):
+    for key in (
+        "EMBY_BASE",
+        "EMBY_KEY",
+        "AVDB_BASE",
+        "AVDB_TOKEN",
+        "AVDB_USER",
+        "AVDB_PASS",
+        "LTXLIB_BASE",
+        "LTXLIB_COOKIE",
+        "TRAWL_BASE",
+        "TRAWL_API_KEY",
+        "LTXLIB_CD2_OFFLINE_DIR",
+        "LTXLIB_CD2_BASE",
+        "LTXLIB_CD2_USER",
+        "LTXLIB_CD2_PASS",
+        "LTXLIB_CD2_TOKEN",
+    ):
         raw = data.get(key)
         if raw is None:
             continue
         raw = str(raw)
-        if key in ("EMBY_KEY", "AVDB_TOKEN", "AVDB_PASS") and (raw == "" or raw.startswith("*")):
+        if key in _SECRET_CONFIG_KEYS and (raw == "" or raw.startswith("*")):
             continue
         merged[key] = raw
+    if "LTXLIB_FALLBACK_ENABLED" in data:
+        merged["LTXLIB_FALLBACK_ENABLED"] = bool(data.get("LTXLIB_FALLBACK_ENABLED"))
     res = ltx.selftest(merged)
     return jsonify({"ok": True, "result": res})
 
@@ -385,6 +448,8 @@ def _row_of(key: str, it: dict) -> dict:
         "source_title": it.get("source_title", ""),
         "source_site": it.get("source_site", ""),
         "source_section": it.get("source_section", ""),
+        "source_provider": it.get("source_provider", ""),
+        "source_size": it.get("source_size", ""),
         "source_note": it.get("source_note", ""),
         "download_state": it.get("download_state", ""),
         "download_note": it.get("download_note", ""),
