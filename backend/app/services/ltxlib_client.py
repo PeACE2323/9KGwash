@@ -456,6 +456,7 @@ _CLAIM_EVAL_JS = r"""(async () => {
     return {
       url: String(location.href || ""),
       gate: !!document.querySelector("dialog.gate[open]"),
+      guide: !!document.querySelector(".guide-root"),
       loading: !!document.querySelector(".sk-page, .sk-grid, .hero-sk"),
       cards: cards.length,
       codes,
@@ -515,6 +516,17 @@ _CLAIM_EVAL_JS = r"""(async () => {
       try { localStorage.setItem("ltx.disclaimer", "1"); } catch (e) {}
       const gateBtn = gateDlg.querySelector("button.btn.primary");
       if (gateBtn) gateBtn.click();
+      await new Promise((r) => setTimeout(r, 300));
+      continue;
+    }
+    const guideRoot = document.querySelector(".guide-root");
+    if (guideRoot) {
+      const skipBtn = guideRoot.querySelector("button.guide-skip");
+      if (skipBtn) {
+        skipBtn.click();
+      } else {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      }
       await new Promise((r) => setTimeout(r, 300));
       continue;
     }

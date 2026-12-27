@@ -331,10 +331,8 @@ check("遇配额上限绝不回退搜索页", FAKE_LIB.count("POST", "/scrape") 
 
 # 检查生成 JS 含双结构选择器、免责声明自愈、boot 报错与诊断信息
 claim_js = ltxlib_client._build_claim_js("YRZ-019")
-check("claim JS 包含 code-pill / data-code / dialog.gate / .boot[role=alert] / diag", all(
-    tok in claim_js for tok in ("code-pill", "data-code", "dialog.gate", ".boot[role=alert]", "makeDiag", "diag:")
-) or all(
-    tok in claim_js for tok in ("code-pill", "data-code", "dialog.gate", ".boot[role=alert]", "diag")
+check("claim JS 包含 code-pill / data-code / dialog.gate / .guide-root / guide-skip / .boot[role=alert] / diag", all(
+    tok in claim_js for tok in ("code-pill", "data-code", "dialog.gate", ".guide-root", "guide-skip", ".boot[role=alert]", "diag")
 ))
 
 
