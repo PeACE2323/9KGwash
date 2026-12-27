@@ -1805,7 +1805,7 @@ js_main = open(os.path.join(BASE, "app", "static", "js", "app.js"), "r", encodin
 js_sub = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), "r", encoding="utf-8").read()
 css = open(os.path.join(BASE, "app", "static", "css", "app.css"), "r", encoding="utf-8").read()
 
-check("版本号已升至 9.38.0", BASE_VERSION == "9.38.0", BASE_VERSION)
+check("版本号已升至 9.38.1", BASE_VERSION == "9.38.1", BASE_VERSION)
 check("HTML 含最小文件大小输入框", 'id="ltxs-min-size-gb"' in html)
 check("ltx_submit.js 含 MIN_SIZE_GB 读写", "MIN_SIZE_GB" in js_sub and "ltxs-min-size-gb" in js_sub)
 check("HTML 保持恰有 3 个 class=\"progress\"", html.count('class="progress"') == 3, html.count('class="progress"'))

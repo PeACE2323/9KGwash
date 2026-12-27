@@ -5,8 +5,9 @@
    - 阶段 A（``lookup_fanhao``）：直接 GET ``/movie/{CODE}`` 并解析 ``__LTX_INIT__`` JSON，
      仅判断是否存在有效 LTX 资源及体积/标题，**不消耗每日领链配额**。
    - 阶段 B（``claim_link``）：仅在真实下载提交（非 dry_run）时调用 Unraid 上部署的
-     ``trawl`` 持久化会话（``keepPage: true``），打开 ``/?q={CODE}`` 并注入用户的
-     ``ltx_c`` / ``ltx_pass`` / ``ltx_u`` Cookie，严格匹配目标番号卡片点击复制链接，
+     ``trawl`` 持久化会话（``keepPage: true``），优先打开详情页 ``/movie/{CODE}``
+     （未找到目标时同一会话回退 ``/?q={CODE}&status=ok``），注入用户的
+     ``ltx_c`` / ``ltx_pass`` / ``ltx_u`` Cookie，严格匹配目标番号点击复制链接，
      提取 ``ed2k://`` 或 ``magnet:``。
 2. **合规与安全边界**：
    - 绝不调用任何 CAPTCHA / Turnstile 自动破解接口（如 ``/solveCaptchas``）。
@@ -406,6 +407,12 @@ def lookup_fanhao(cfg: dict, fanhao: str) -> dict:
 _CLAIM_EVAL_JS = r"""(async () => {
   const TARGET = __TARGET_CODE__;
   const norm = (s) => String(s || "").trim().toUpperCase();
+  const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const tokenRe = new RegExp("(^|[^A-Z0-9])" + escRe(TARGET) + "($|[^A-Z0-9])");
+  const hasCodeToken = (s) => {
+    const t = norm(s);
+    return t === TARGET || tokenRe.test(t);
+  };
 
   window.__ltx_captured = [];
   window.__ltx_last_toast = "";
@@ -432,39 +439,122 @@ _CLAIM_EVAL_JS = r"""(async () => {
     return val;
   };
 
-  // 等待卡片渲染（最多 6 秒）
-  let codeBtn = null;
-  for (let i = 0; i < 20; i++) {
+  const makeDiag = () => {
+    const cards = Array.from(document.querySelectorAll("article.card[data-code]"));
+    const codes = [];
+    for (const c of cards.slice(0, 5)) {
+      const dc = norm(c.getAttribute("data-code"));
+      if (dc) codes.push(dc);
+    }
+    if (codes.length === 0) {
+      const codeEls = Array.from(document.querySelectorAll("button.code-pill, button.code"));
+      for (const el of codeEls.slice(0, 5)) {
+        const txt = norm(el.textContent);
+        if (txt) codes.push(txt);
+      }
+    }
+    return {
+      url: String(location.href || ""),
+      gate: !!document.querySelector("dialog.gate[open]"),
+      loading: !!document.querySelector(".sk-page, .sk-grid, .hero-sk"),
+      cards: cards.length,
+      codes,
+      empty: !!document.querySelector(".empty-stage, .state-stage, .resource-empty"),
+      boot: String(document.querySelector(".boot[role=alert]")?.innerText || "").trim().slice(0, 120),
+    };
+  };
+
+  // 查找目标的复制按钮：同时支持详情页（MovieDetailPage）与列表卡片（MovieCard）
+  const findTargetCopyBtn = () => {
+    // 1. 详情页结构：button.code-pill + .action-dock button.copy-btn
+    const pills = Array.from(document.querySelectorAll("button.code-pill"));
+    const hitPill = pills.find((b) => hasCodeToken(b.textContent) || hasCodeToken(b.getAttribute("aria-label")));
+    if (hitPill) {
+      const detailCopy = document.querySelector(
+        ".action-dock button.copy-btn, .detail-hero button.copy-btn, button.res-btn.copy-btn"
+      );
+      if (detailCopy) return { found: true, copyBtn: detailCopy };
+      if (document.querySelector(".resource-empty")) {
+        return { found: true, copyBtn: null, missingReason: "详情页存在目标作品但无可用复制链接按钮" };
+      }
+      return { found: false, copyBtn: null };
+    }
+
+    // 2. 列表卡片结构：优先 article.card[data-code]
+    const cards = Array.from(document.querySelectorAll("article.card[data-code]"));
+    const hitCard = cards.find((c) => norm(c.getAttribute("data-code")) === TARGET);
+    if (hitCard) {
+      const cardCopy = hitCard.querySelector("button.copy-btn");
+      return { found: true, copyBtn: cardCopy || null };
+    }
+
+    // 3. 兼容旧列表卡片：button.code 逐层向上寻找 button.copy-btn
+    const btns = Array.from(document.querySelectorAll("button.code"));
+    const codeBtn = btns.find((b) => hasCodeToken(b.textContent) || hasCodeToken(b.getAttribute("aria-label")));
+    if (codeBtn) {
+      let card = codeBtn.parentElement;
+      let copyBtn = null;
+      for (let depth = 0; depth < 8 && card && card !== document.body; depth++) {
+        copyBtn = card.querySelector("button.copy-btn");
+        if (copyBtn) break;
+        card = card.parentElement;
+      }
+      return { found: true, copyBtn: copyBtn || null };
+    }
+    return { found: false, copyBtn: null };
+  };
+
+  // 等待卡片或详情页渲染（最多 15 秒）
+  let matched = { found: false, copyBtn: null };
+  for (let i = 0; i < 50; i++) {
     if (document.querySelector(".hc-widget, iframe[src*=turnstile]")) {
       return JSON.stringify({ ok: false, error_kind: "turnstile", error: "LTXLib 触发人机验证" });
     }
-    const btns = Array.from(document.querySelectorAll("button.code"));
-    codeBtn = btns.find((b) => norm(b.textContent) === TARGET)
-           || btns.find((b) => norm(b.getAttribute("aria-label")).endsWith(" " + TARGET));
-    if (codeBtn) break;
+    const gateDlg = document.querySelector("dialog.gate[open]");
+    if (gateDlg) {
+      try { localStorage.setItem("ltx.disclaimer", "1"); } catch (e) {}
+      const gateBtn = gateDlg.querySelector("button.btn.primary");
+      if (gateBtn) gateBtn.click();
+      await new Promise((r) => setTimeout(r, 300));
+      continue;
+    }
+    const bootAlert = document.querySelector(".boot[role=alert]");
+    if (bootAlert) {
+      const msg = String(bootAlert.innerText || bootAlert.textContent || "").trim().slice(0, 160) || "LTXLib 页面加载失败";
+      if (/429|限流|rate/i.test(msg)) {
+        return JSON.stringify({ ok: false, error_kind: "rate_limited", error: msg, diag: makeDiag() });
+      }
+      if (/401|403|未登录|请先登录|登录已过期|unauthorized/i.test(msg)) {
+        return JSON.stringify({ ok: false, error_kind: "cookie_expired", error: msg, diag: makeDiag() });
+      }
+      return JSON.stringify({ ok: false, error_kind: "site_error", error: msg, diag: makeDiag() });
+    }
+    matched = findTargetCopyBtn();
+    if (matched.found && matched.copyBtn) break;
+    if (matched.found && !matched.copyBtn && matched.missingReason) break;
+    if (i >= 5 && !document.querySelector(".sk-page, .sk-grid, .hero-sk") && document.querySelector(".empty-stage, .state-stage, .resource-empty")) {
+      break;
+    }
     await new Promise((r) => setTimeout(r, 300));
   }
-  if (!codeBtn) {
-    return JSON.stringify({ ok: false, error_kind: "not_found", error: "页面未找到目标番号卡片" });
+  if (!matched.found) {
+    return JSON.stringify({ ok: false, error_kind: "not_found", error: "页面未找到目标番号卡片", diag: makeDiag() });
+  }
+  if (!matched.copyBtn) {
+    return JSON.stringify({
+      ok: false,
+      error_kind: "not_found",
+      error: matched.missingReason || "目标卡片缺少可用复制链接按钮",
+      diag: makeDiag(),
+    });
   }
 
-  // 从目标番号按钮逐层向上寻找包含 .copy-btn 的卡片容器，避免误点其他作品
-  let card = codeBtn.parentElement;
-  let copyBtn = null;
-  for (let depth = 0; depth < 8 && card && card !== document.body; depth++) {
-    copyBtn = card.querySelector("button.copy-btn");
-    if (copyBtn) break;
-    card = card.parentElement;
-  }
-  if (!copyBtn) {
-    return JSON.stringify({ ok: false, error_kind: "not_found", error: "目标卡片缺少可用复制链接按钮" });
-  }
-
+  const copyBtn = matched.copyBtn;
   const btnTitle = String(copyBtn.getAttribute("title") || "").trim();
   copyBtn.click();
 
-  // 轮询等待加密领链完成并写入剪贴板（最多 9 秒）
-  for (let i = 0; i < 30; i++) {
+  // 轮询等待加密领链完成并写入剪贴板（最多 12 秒）
+  for (let i = 0; i < 40; i++) {
     if (window.__ltx_captured.length > 0) {
       const link = String(window.__ltx_captured[0] || "").trim();
       if (/^(ed2k:\/\/|magnet:)/i.test(link)) {
@@ -485,7 +575,7 @@ _CLAIM_EVAL_JS = r"""(async () => {
     }
     await new Promise((r) => setTimeout(r, 300));
   }
-  return JSON.stringify({ ok: false, error_kind: "timeout", error: "等待 LTXLib 返回链接超时" });
+  return JSON.stringify({ ok: false, error_kind: "timeout", error: "等待 LTXLib 返回链接超时", diag: makeDiag() });
 })()"""
 
 
@@ -509,6 +599,90 @@ def _trawl_eval_json(trawl_base: str, sid: str, expression: str, headers: dict) 
     if isinstance(val, str) and val.strip():
         return json.loads(val)
     return {}
+
+
+def _scrape_and_claim(
+    trawl_base: str,
+    sid: str,
+    target_url: str,
+    code: str,
+    cookies: list[dict],
+    headers: dict,
+) -> dict:
+    """在指定 trawl 会话中打开目标页面并尝试提取下载链接。"""
+    r_nav = requests.post(
+        f"{trawl_base}/scrape",
+        json={
+            "url": target_url,
+            "sessionId": sid,
+            "skipHttp": True,
+            "cookies": cookies,
+            "maxTimeout": 30000,
+        },
+        headers=headers,
+        timeout=TRAWL_TIMEOUT,
+    )
+    if r_nav.status_code != 200:
+        return {
+            "ok": False,
+            "link": "",
+            "link_type": "",
+            "title": "",
+            "error": f"trawl 打开页面失败（HTTP {r_nav.status_code}）",
+            "error_kind": "trawl",
+        }
+
+    state = _trawl_eval_json(
+        trawl_base,
+        sid,
+        "JSON.stringify({hasGate: !!document.querySelector('dialog.gate[open]'), hasTurnstile: !!document.querySelector('.hc-widget, iframe[src*=turnstile]')})",
+        headers,
+    )
+    if state.get("hasTurnstile"):
+        return {
+            "ok": False,
+            "link": "",
+            "link_type": "",
+            "title": "",
+            "error": "LTXLib 触发人机验证，请更新 LTXLib Cookie",
+            "error_kind": "turnstile",
+        }
+    if state.get("hasGate"):
+        r_clk = requests.post(
+            f"{trawl_base}/sessions/{sid}/click",
+            json={"selector": "dialog.gate button.btn.primary"},
+            headers=headers,
+            timeout=TRAWL_TIMEOUT,
+        )
+        if r_clk.status_code != 200:
+            return {
+                "ok": False,
+                "link": "",
+                "link_type": "",
+                "title": "",
+                "error": f"trawl 确认免责声明失败（HTTP {r_clk.status_code}）",
+                "error_kind": "trawl",
+            }
+        time.sleep(1.0)
+
+    res = _trawl_eval_json(trawl_base, sid, _build_claim_js(code), headers)
+    if not res.get("ok"):
+        diag = res.get("diag")
+        if diag:
+            logger.warning(f"🧩 [LTXLib] {code} 页面取链诊断 ({target_url}): {diag}")
+        return {
+            "ok": False,
+            "link": "",
+            "link_type": "",
+            "title": "",
+            "error": str(res.get("error") or "LTXLib 取链失败"),
+            "error_kind": str(res.get("error_kind") or "claim_failed"),
+        }
+    return {
+        "ok": True,
+        "link": str(res.get("link") or "").strip(),
+        "title": str(res.get("title") or "").strip(),
+    }
 
 
 def claim_link(cfg: dict, fanhao: str) -> dict:
@@ -541,6 +715,7 @@ def claim_link(cfg: dict, fanhao: str) -> dict:
         }
 
     headers = _trawl_headers(cfg)
+    cookies = trawl_cookies(raw_cookie, base)
     sid = ""
     try:
         rs = requests.post(
@@ -569,72 +744,16 @@ def claim_link(cfg: dict, fanhao: str) -> dict:
                 "error_kind": "trawl",
             }
 
-        target_url = f"{base}/?q={quote(code, safe='-_.')}"
-        r_nav = requests.post(
-            f"{trawl_base}/scrape",
-            json={
-                "url": target_url,
-                "sessionId": sid,
-                "skipHttp": True,
-                "cookies": trawl_cookies(raw_cookie, base),
-                "maxTimeout": 30000,
-            },
-            headers=headers,
-            timeout=TRAWL_TIMEOUT,
-        )
-        if r_nav.status_code != 200:
-            return {
-                "ok": False,
-                "link": "",
-                "link_type": "",
-                "title": "",
-                "error": f"trawl 打开页面失败（HTTP {r_nav.status_code}）",
-                "error_kind": "trawl",
-            }
+        encoded = quote(code, safe="-_.")
+        detail_url = f"{base}/movie/{encoded}"
+        res = _scrape_and_claim(trawl_base, sid, detail_url, code, cookies, headers)
+        if not res.get("ok") and res.get("error_kind") == "not_found":
+            search_url = f"{base}/?q={encoded}&status=ok"
+            logger.info(f"🧩 [LTXLib] {code} 详情页未定位到复制按钮，回退搜索页重试：{search_url}")
+            res = _scrape_and_claim(trawl_base, sid, search_url, code, cookies, headers)
 
-        state = _trawl_eval_json(
-            trawl_base,
-            sid,
-            "JSON.stringify({hasGate: !!document.querySelector('dialog.gate[open]'), hasTurnstile: !!document.querySelector('.hc-widget, iframe[src*=turnstile]')})",
-            headers,
-        )
-        if state.get("hasTurnstile"):
-            return {
-                "ok": False,
-                "link": "",
-                "link_type": "",
-                "title": "",
-                "error": "LTXLib 触发人机验证，请更新 LTXLib Cookie",
-                "error_kind": "turnstile",
-            }
-        if state.get("hasGate"):
-            r_clk = requests.post(
-                f"{trawl_base}/sessions/{sid}/click",
-                json={"selector": "dialog.gate button.btn.primary"},
-                headers=headers,
-                timeout=TRAWL_TIMEOUT,
-            )
-            if r_clk.status_code != 200:
-                return {
-                    "ok": False,
-                    "link": "",
-                    "link_type": "",
-                    "title": "",
-                    "error": f"trawl 确认免责声明失败（HTTP {r_clk.status_code}）",
-                    "error_kind": "trawl",
-                }
-            time.sleep(2.0)
-
-        res = _trawl_eval_json(trawl_base, sid, _build_claim_js(code), headers)
         if not res.get("ok"):
-            return {
-                "ok": False,
-                "link": "",
-                "link_type": "",
-                "title": "",
-                "error": str(res.get("error") or "LTXLib 取链失败"),
-                "error_kind": str(res.get("error_kind") or "claim_failed"),
-            }
+            return res
 
         raw_link = str(res.get("link") or "").strip()
         if raw_link.lower().startswith("ed2k://"):

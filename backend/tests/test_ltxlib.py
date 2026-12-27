@@ -276,11 +276,29 @@ FAKE_LIB.add("POST", "/scrape", lambda _u, _kw: Resp(200, {"statusCode": 200}))
 FAKE_LIB.add("DELETE", "/sessions/sid-1", lambda _u, _kw: Resp(200, {"status": "ok"}))
 res_claim = ltxlib_client.claim_link(cfg, "SSNI-644")
 check("trawl 取链成功并优化 ED2K 文件名", res_claim["ok"] and res_claim["link"] == "ed2k://|file|SSNI-644.mp4|11590455685|EB60F900D952A855C403C81111111111|/", res_claim)
-check("trawl 取链使用 /?q= 搜索路径", any("/?q=SSNI-644" in str(c.get("json", {}).get("url", "")) for c in FAKE_LIB.calls if "/scrape" in c["url"]))
+check("trawl 取链优先使用 /movie/ 详情路径", any("/movie/SSNI-644" in str(c.get("json", {}).get("url", "")) for c in FAKE_LIB.calls if "/scrape" in c["url"]) and FAKE_LIB.count("POST", "/scrape") == 1)
 check("trawl 绝不调用 solveCaptchas", FAKE_LIB.count("POST", "solveCaptcha") == 0)
 check("finally 已删除 trawl 会话", FAKE_LIB.count("DELETE", "/sessions/sid-1") == 1)
 
-# 遇 Turnstile 立即中止并清理会话
+# 详情页返回 not_found 时，同一会话回退 /?q={CODE}&status=ok 并取链成功
+reset_all()
+fb_eval_seq = [
+    {"value": json.dumps({"hasGate": False, "hasTurnstile": False})},
+    {"value": json.dumps({"ok": False, "error_kind": "not_found", "error": "页面未找到目标番号卡片", "diag": {"url": "https://ltxlib.test/movie/YRZ-019", "cards": 0}})},
+    {"value": json.dumps({"hasGate": False, "hasTurnstile": False})},
+    {"value": json.dumps({"ok": True, "link": "ed2k://|file|YRZ-019.mp4 LTX|15304534105|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/", "title": "YRZ-019.mp4"})},
+]
+FAKE_LIB.add("POST", "/sessions/sid-fb/eval", lambda _u, _kw: Resp(200, fb_eval_seq.pop(0)))
+FAKE_LIB.add("POST", "/sessions", lambda _u, _kw: Resp(201, {"id": "sid-fb"}))
+FAKE_LIB.add("POST", "/scrape", lambda _u, _kw: Resp(200, {"statusCode": 200}))
+FAKE_LIB.add("DELETE", "/sessions/sid-fb", lambda _u, _kw: Resp(200, {"status": "ok"}))
+res_fb = ltxlib_client.claim_link(cfg, "YRZ-019")
+scrape_urls = [str(c.get("json", {}).get("url", "")) for c in FAKE_LIB.calls if "/scrape" in c["url"]]
+check("详情页 not_found 自动回退搜索页取链成功", res_fb["ok"] and res_fb["link"] == "ed2k://|file|YRZ-019.mp4|15304534105|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/", res_fb)
+check("回退场景恰好调用 2 次 /scrape（先 /movie/ 后 /?q=&status=ok）", len(scrape_urls) == 2 and "/movie/YRZ-019" in scrape_urls[0] and "/?q=YRZ-019&status=ok" in scrape_urls[1], scrape_urls)
+check("回退场景仍仅释放 1 次会话", FAKE_LIB.count("DELETE", "/sessions/sid-fb") == 1)
+
+# 遇 Turnstile 立即中止并清理会话，且绝不回退
 reset_all()
 FAKE_LIB.add("POST", "/sessions/sid-ts/eval", lambda _u, _kw: Resp(200, {"value": json.dumps({"hasGate": False, "hasTurnstile": True})}))
 FAKE_LIB.add("POST", "/sessions", lambda _u, _kw: Resp(201, {"id": "sid-ts"}))
@@ -288,10 +306,11 @@ FAKE_LIB.add("POST", "/scrape", lambda _u, _kw: Resp(200, {"statusCode": 200}))
 FAKE_LIB.add("DELETE", "/sessions/sid-ts", lambda _u, _kw: Resp(200, {"status": "ok"}))
 res_ts = ltxlib_client.claim_link(cfg, "SSNI-644")
 check("遇 Turnstile 立即中止并返回 turnstile", not res_ts["ok"] and res_ts["error_kind"] == "turnstile", res_ts)
+check("遇 Turnstile 绝不回退搜索页", FAKE_LIB.count("POST", "/scrape") == 1)
 check("遇 Turnstile 仍释放 trawl 会话", FAKE_LIB.count("DELETE", "/sessions/sid-ts") == 1)
 check("遇 Turnstile 不调用 solveCaptchas", FAKE_LIB.count("POST", "solveCaptcha") == 0)
 
-# 遇 429 配额上限
+# 遇 429 配额上限（绝不回退）
 reset_all()
 FAKE_LIB.add(
     "POST",
@@ -308,6 +327,15 @@ FAKE_LIB.add("POST", "/scrape", lambda _u, _kw: Resp(200, {"statusCode": 200}))
 FAKE_LIB.add("DELETE", "/sessions/sid-q", lambda _u, _kw: Resp(200, {"status": "ok"}))
 res_q = ltxlib_client.claim_link(cfg, "SSNI-644")
 check("遇配额上限返回 quota_exceeded", not res_q["ok"] and res_q["error_kind"] == "quota_exceeded", res_q)
+check("遇配额上限绝不回退搜索页", FAKE_LIB.count("POST", "/scrape") == 1)
+
+# 检查生成 JS 含双结构选择器、免责声明自愈、boot 报错与诊断信息
+claim_js = ltxlib_client._build_claim_js("YRZ-019")
+check("claim JS 包含 code-pill / data-code / dialog.gate / .boot[role=alert] / diag", all(
+    tok in claim_js for tok in ("code-pill", "data-code", "dialog.gate", ".boot[role=alert]", "makeDiag", "diag:")
+) or all(
+    tok in claim_js for tok in ("code-pill", "data-code", "dialog.gate", ".boot[role=alert]", "diag")
+))
 
 
 print("\n=== D. CD2 配置继承与独立覆盖 ===")
