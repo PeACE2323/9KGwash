@@ -655,6 +655,10 @@
                       <span>排除文件名关键字（逗号分隔，可选）</span>
                       <input type="text" id="ltxs-exclude-kw" placeholder="如 98t@">
                     </label>
+                    <label class="field">
+                      <span>最小文件大小（GB，0 表示不限）</span>
+                      <input type="number" id="ltxs-min-size-gb" step="0.1" min="0" max="200" value="0" placeholder="0 表示不限，如 1.5">
+                    </label>
                   </div>
                   <label class="field ltx-submit-full-field">
                     <span>巡检入口网址（每行一条）</span>

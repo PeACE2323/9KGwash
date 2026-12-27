@@ -578,6 +578,7 @@
       JAVDB_CRON: ($("ltxs-javdb-cron") && $("ltxs-javdb-cron").value.trim()) || "",
       JAVDB_MAX_PAGES: Number(($("ltxs-javdb-pages") && $("ltxs-javdb-pages").value) || 3),
       EXCLUDE_KEYWORDS: ($("ltxs-exclude-kw") && $("ltxs-exclude-kw").value) || "",
+      MIN_SIZE_GB: Math.max(0, Number(($("ltxs-min-size-gb") && $("ltxs-min-size-gb").value) || 0) || 0),
       JAVDB_ENTRY_URLS: ($("ltxs-javdb-entries") && $("ltxs-javdb-entries").value) || "",
       JAVDB_COOKIE: ($("ltxs-javdb-cookie") && $("ltxs-javdb-cookie").value.trim()) || "",
       STEP_DELAY_MIN: Number(($("ltxs-delay-min") && $("ltxs-delay-min").value) || 1.5),
@@ -616,6 +617,7 @@
     setVal("ltxs-javdb-cron", c.JAVDB_CRON);
     setVal("ltxs-javdb-pages", c.JAVDB_MAX_PAGES);
     setVal("ltxs-exclude-kw", (c.EXCLUDE_KEYWORDS || []).join(", "));
+    setVal("ltxs-min-size-gb", c.MIN_SIZE_GB != null ? c.MIN_SIZE_GB : 0);
     setVal("ltxs-javdb-entries", (c.JAVDB_ENTRY_URLS || []).join("\n"));
     setVal("ltxs-javdb-cookie", c.JAVDB_COOKIE);
     setVal("ltxs-delay-min", c.STEP_DELAY_MIN);

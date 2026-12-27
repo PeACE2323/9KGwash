@@ -418,6 +418,35 @@ def _fetch_html(sess: requests.Session, url: str, timeout: float = 25.0) -> tupl
     return r.text, ""
 
 
+_GIB = 1024 ** 3
+
+
+def _min_size_bytes(min_size_gb) -> int:
+    try:
+        val = float(min_size_gb or 0.0)
+    except (TypeError, ValueError):
+        return 0
+    if val <= 0:
+        return 0
+    return int(round(val * _GIB))
+
+
+def _is_too_small(size_bytes: int, min_size_gb) -> bool:
+    limit = _min_size_bytes(min_size_gb)
+    if limit <= 0:
+        return False
+    return int(size_bytes or 0) < limit
+
+
+def _fmt_size_brief(size_bytes: int) -> str:
+    n = int(size_bytes or 0)
+    if n >= _GIB:
+        return f"{n / _GIB:.2f} GB"
+    if n >= 1024 ** 2:
+        return f"{n / (1024 ** 2):.1f} MB"
+    return f"{n} B"
+
+
 def _is_excluded(filename: str, exclude_keywords: list[str]) -> bool:
     if not exclude_keywords:
         return False
@@ -456,6 +485,7 @@ def crawl_single_url(
             "added": 0,
             "skipped_existing": 0,
             "skipped_excluded": 0,
+            "skipped_small": 0,
             "skipped_fanhao": 1,
             "fanhao": detail_fh,
             "message": f"番号 {detail_fh} 已获取过资源，自动跳过",
@@ -463,13 +493,21 @@ def crawl_single_url(
         }
 
     excludes = cfg.get("EXCLUDE_KEYWORDS") or []
+    min_size_gb = float(cfg.get("MIN_SIZE_GB") or 0.0)
     added_ids: list[str] = []
     skipped_existing = 0
     skipped_excluded = 0
+    skipped_small = 0
     for ed in detail.get("ed2k_items") or []:
         raw_name = ed.get("raw_filename") or ed["filename"]
         if _is_excluded(raw_name, excludes) or _is_excluded(ed["filename"], excludes):
             skipped_excluded += 1
+            continue
+        if _is_too_small(ed.get("size", 0), min_size_gb):
+            skipped_small += 1
+            logger.info(
+                f"📮 [投稿] 跳过过小链接 {detail.get('fanhao') or ed['hash'][:8]}（{ed['filename']}，{_fmt_size_brief(ed.get('size', 0))} < {min_size_gb:g} GB）。"
+            )
             continue
         existing = ltx_submit_store.get_item(ed["hash"])
         if existing:
@@ -512,17 +550,22 @@ def crawl_single_url(
             "added": 0,
             "skipped_existing": skipped_existing,
             "skipped_excluded": skipped_excluded,
+            "skipped_small": skipped_small,
             "fanhao": detail.get("fanhao") or "",
             "message": hint,
             "items": [],
         }
+    msg = f"导入完成：新增 {len(added_ids)} 条，已存在 {skipped_existing} 条"
+    if skipped_small > 0:
+        msg += f"，过小跳过 {skipped_small} 条"
     return {
         "ok": True,
         "added": len(added_ids),
         "skipped_existing": skipped_existing,
         "skipped_excluded": skipped_excluded,
+        "skipped_small": skipped_small,
         "fanhao": detail.get("fanhao") or "",
-        "message": f"导入完成：新增 {len(added_ids)} 条，已存在 {skipped_existing} 条",
+        "message": msg,
         "items": added_ids,
     }
 
@@ -546,6 +589,7 @@ class JavDBCrawlSession:
         self.entries = list(base_cfg.get("JAVDB_ENTRY_URLS") or [])
         self.javdb_base = base_cfg.get("JAVDB_BASE") or "https://javdb.com"
         self.excludes = list(base_cfg.get("EXCLUDE_KEYWORDS") or [])
+        self.min_size_gb = float(base_cfg.get("MIN_SIZE_GB") or 0.0)
         self._external_session = session is not None
         self.session = session or _build_session(base_cfg)
 
@@ -567,6 +611,7 @@ class JavDBCrawlSession:
         self.visited_details = 0
         self.skipped_seen = 0
         self.skipped_fanhao = 0
+        self.skipped_small = 0
         self.errors: list[str] = []
         self.aborted_error = ""
         self.done = False
@@ -586,6 +631,7 @@ class JavDBCrawlSession:
             "visited_details": self.visited_details,
             "skipped_seen": self.skipped_seen,
             "skipped_fanhao": self.skipped_fanhao,
+            "skipped_small": self.skipped_small,
             "errors": self.errors[:10],
             "error": error,
             "done": self.done,
@@ -595,17 +641,18 @@ class JavDBCrawlSession:
         if self._finished_logged:
             return
         self._finished_logged = True
+        small_suffix = f"，跳过过小 {self.skipped_small} 条" if self.skipped_small else ""
         if self.aborted_error:
             logger.info(
                 f"📮 [投稿] JavDB 巡检中止：扫描列表 {self.scanned_pages} 页，访问详情 {self.visited_details} 部，"
-                f"新增 ED2K {self.added} 条，跳过已看 {self.skipped_seen} 部，跳过已获取番号 {self.skipped_fanhao} 部，"
+                f"新增 ED2K {self.added} 条，跳过已看 {self.skipped_seen} 部，跳过已获取番号 {self.skipped_fanhao} 部{small_suffix}，"
                 f"错误 {len(self.errors)} 个（原因：{self.aborted_error}）。"
             )
             return
         err_suffix = f"（首个错误：{self.errors[0]}）" if self.errors else ""
         logger.info(
             f"📮 [投稿] JavDB 巡检结束：扫描列表 {self.scanned_pages} 页，访问详情 {self.visited_details} 部，"
-            f"新增 ED2K {self.added} 条，跳过已看 {self.skipped_seen} 部，跳过已获取番号 {self.skipped_fanhao} 部，"
+            f"新增 ED2K {self.added} 条，跳过已看 {self.skipped_seen} 部，跳过已获取番号 {self.skipped_fanhao} 部{small_suffix}，"
             f"错误 {len(self.errors)} 个{err_suffix}。"
         )
 
@@ -644,6 +691,12 @@ class JavDBCrawlSession:
             ed = ed2ks.pop(0)
             raw_name = ed.get("raw_filename") or ed["filename"]
             if _is_excluded(raw_name, self.excludes) or _is_excluded(ed["filename"], self.excludes):
+                continue
+            if _is_too_small(ed.get("size", 0), self.min_size_gb):
+                self.skipped_small += 1
+                logger.info(
+                    f"📮 [投稿] 跳过过小链接 {pending.get('fanhao') or ed['hash'][:8]}（{ed['filename']}，{_fmt_size_brief(ed.get('size', 0))} < {self.min_size_gb:g} GB）。"
+                )
                 continue
             if ltx_submit_store.get_item(ed["hash"]):
                 continue
@@ -685,6 +738,7 @@ class JavDBCrawlSession:
 
         if isinstance(cfg, dict):
             self.excludes = list(cfg.get("EXCLUDE_KEYWORDS") or [])
+            self.min_size_gb = float(cfg.get("MIN_SIZE_GB") or 0.0)
 
         if not self._started_logged:
             self._started_logged = True
@@ -797,6 +851,12 @@ class JavDBCrawlSession:
                 for ed in ed2k_items:
                     raw_name = ed.get("raw_filename") or ed["filename"]
                     if _is_excluded(raw_name, self.excludes) or _is_excluded(ed["filename"], self.excludes):
+                        continue
+                    if _is_too_small(ed.get("size", 0), self.min_size_gb):
+                        self.skipped_small += 1
+                        logger.info(
+                            f"📮 [投稿] 跳过过小链接 {detail.get('fanhao') or ed['hash'][:8]}（{ed['filename']}，{_fmt_size_brief(ed.get('size', 0))} < {self.min_size_gb:g} GB）。"
+                        )
                         continue
                     if ltx_submit_store.get_item(ed["hash"]):
                         continue

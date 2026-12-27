@@ -84,6 +84,7 @@ def save_config():
         "JAVDB_MAX_PAGES",
         "JAVDB_CRON",
         "EXCLUDE_KEYWORDS",
+        "MIN_SIZE_GB",
         "STEP_DELAY_MIN",
         "STEP_DELAY_MAX",
         "SUBMIT_GAP_SEC",
@@ -97,10 +98,12 @@ def save_config():
         return jsonify({"ok": False, "error": res}), 400
 
     mount_dir = cd2_client.resolve_mount_dir(app_config.mount_base_path(), res.get("CD2_OFFLINE_DIR") or "")
+    min_sz = f"{res['MIN_SIZE_GB']:g}GB" if res.get("MIN_SIZE_GB") else "不限"
     logger.info(
         f"📮 [投稿] 配置已保存：模式={'全自动' if res.get('SUBMIT_MODE') == 'auto' else '手动'}，"
         f"定时={'启用' if res.get('ENABLED') else '关闭'}，"
         f"演练={'是' if res.get('DRY_RUN') else '否'}，"
+        f"最小体积={min_sz}，"
         f"CD2离线目录={res.get('CD2_OFFLINE_DIR') or '未设置'}，"
         f"代理={ltx_submit_store.mask_proxy_url(res.get('PROXY_URL') or '') or '无'}。"
     )

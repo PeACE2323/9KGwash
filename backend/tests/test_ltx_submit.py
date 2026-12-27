@@ -1620,6 +1620,184 @@ check(
 r_del = client.delete(f"/api/ltx/submit/items/{iid}")
 check("DELETE 条目并清理帧目录", r_del.status_code == 200 and not os.path.exists(fdir))
 
+# ---------------------------------------------------------------------------
+# 回归：最小文件大小过滤 MIN_SIZE_GB
+# ---------------------------------------------------------------------------
+check("DEFAULT_SUBMIT_CONFIG 默认 MIN_SIZE_GB 为 0.0", ltx_submit_store.DEFAULT_SUBMIT_CONFIG.get("MIN_SIZE_GB") == 0.0)
+check(
+    "normalize_submit_config 解析小数与边界 clamp MIN_SIZE_GB",
+    ltx_submit_store.normalize_submit_config({"MIN_SIZE_GB": 1.5})["MIN_SIZE_GB"] == 1.5
+    and ltx_submit_store.normalize_submit_config({"MIN_SIZE_GB": -3})["MIN_SIZE_GB"] == 0.0
+    and ltx_submit_store.normalize_submit_config({"MIN_SIZE_GB": 999})["MIN_SIZE_GB"] == 200.0
+    and ltx_submit_store.normalize_submit_config({"MIN_SIZE_GB": "bad"})["MIN_SIZE_GB"] == 0.0,
+)
+r_sz_cfg = client.post("/api/ltx/submit/config", json={"MIN_SIZE_GB": 2.0})
+check(
+    "POST /api/ltx/submit/config 持久化 MIN_SIZE_GB",
+    r_sz_cfg.status_code == 200
+    and (r_sz_cfg.get_json() or {}).get("config", {}).get("MIN_SIZE_GB") == 2.0
+    and ltx_submit_store.current_submit_config()["MIN_SIZE_GB"] == 2.0,
+    r_sz_cfg.get_json(),
+)
+
+_gib = 1024 ** 3
+_sz_h1 = "1" * 32
+_sz_h2 = "2" * 32
+_sz_h3 = "3" * 32
+_sz_detail_mixed = f"""
+<html><body>
+  <div class="panel-block"><strong>番號:</strong><span class="value">SIZE-101</span></div>
+  <div id="magnets-content">
+    <a data-clipboard-text="ed2k://|file|SIZE-101-SMALL-LTX.mp4|{int(1.5 * _gib)}|{_sz_h1}|/">s1</a>
+    <a data-clipboard-text="ed2k://|file|SIZE-101-EXACT-LTX.mp4|{2 * _gib}|{_sz_h2}|/">s2</a>
+    <a data-clipboard-text="ed2k://|file|SIZE-101-BIG-LTX.mp4|{int(3.5 * _gib)}|{_sz_h3}|/">s3</a>
+  </div>
+</body></html>
+"""
+
+
+class _MockSizeSingleSess:
+    def get(self, url, timeout=25.0):
+        class _R:
+            status_code = 200
+            text = _sz_detail_mixed
+        return _R()
+
+
+_res_sz_single = javdb_crawler.crawl_single_url(
+    {"JAVDB_BASE": "https://javdb.com", "MIN_SIZE_GB": 2.0},
+    "https://javdb.com/v/Size101",
+    session=_MockSizeSingleSess(),
+)
+check(
+    "crawl_single_url 严格跳过小于 MIN_SIZE_GB 的链接并保留等于/大于阈值的链接",
+    _res_sz_single.get("ok") is True
+    and _res_sz_single.get("added") == 2
+    and _res_sz_single.get("skipped_small") == 1
+    and "过小跳过" in str(_res_sz_single.get("message") or "")
+    and ltx_submit_store.get_item(_sz_h1) is None
+    and ltx_submit_store.get_item(_sz_h2) is not None
+    and ltx_submit_store.get_item(_sz_h3) is not None,
+    _res_sz_single,
+)
+for _h in (_sz_h1, _sz_h2, _sz_h3):
+    ltx_submit_store.delete_item(_h, clear_fanhao=True)
+
+_sz_h4 = "4" * 32
+_sz_h5 = "5" * 32
+_sz_h6 = "6" * 32
+_sz_list_html = """
+<div class="grid-item column"><a href="/v/SizeMix1" class="box"><div class="video-title"><strong>SIZE-201</strong> 混合大小</div></a></div>
+<div class="grid-item column"><a href="/v/SizeAllSmall" class="box"><div class="video-title"><strong>SIZE-202</strong> 全小</div></a></div>
+"""
+_sz_detail_mix2 = f"""
+<html><body>
+  <div class="panel-block"><strong>番號:</strong><span class="value">SIZE-201</span></div>
+  <div id="magnets-content">
+    <a data-clipboard-text="ed2k://|file|SIZE-201-SMALL-LTX.mp4|{int(1.2 * _gib)}|{_sz_h4}|/">s4</a>
+    <a data-clipboard-text="ed2k://|file|SIZE-201-BIG-LTX.mp4|{int(3.0 * _gib)}|{_sz_h5}|/">s5</a>
+  </div>
+</body></html>
+"""
+_sz_detail_all_small = f"""
+<html><body>
+  <div class="panel-block"><strong>番號:</strong><span class="value">SIZE-202</span></div>
+  <div id="magnets-content">
+    <a data-clipboard-text="ed2k://|file|SIZE-202-SMALL-LTX.mp4|{int(0.8 * _gib)}|{_sz_h6}|/">s6</a>
+  </div>
+</body></html>
+"""
+
+
+class _MockSizeCrawlSess:
+    def get(self, url, timeout=25.0):
+        class _R:
+            status_code = 200
+            if "SizeMix1" in url:
+                text = _sz_detail_mix2
+            elif "SizeAllSmall" in url:
+                text = _sz_detail_all_small
+            else:
+                text = _sz_list_html
+        return _R()
+
+
+_cr_sz = javdb_crawler.crawl_entries(
+    {
+        "JAVDB_BASE": "https://javdb.com",
+        "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"],
+        "JAVDB_MAX_PAGES": 1,
+        "MIN_SIZE_GB": 2.0,
+    },
+    session=_MockSizeCrawlSess(),
+)
+check(
+    "crawl_entries 跳过小链接且全小详情页标记 seen_javdb 不写入 fanhao_records",
+    _cr_sz.get("added") == 1
+    and _cr_sz.get("skipped_small") == 2
+    and ltx_submit_store.get_item(_sz_h4) is None
+    and ltx_submit_store.get_item(_sz_h5) is not None
+    and ltx_submit_store.get_item(_sz_h6) is None
+    and not ltx_submit_store.is_fanhao_acquired("SIZE-202")
+    and ltx_submit_store.is_javdb_seen("SizeAllSmall"),
+    _cr_sz,
+)
+
+# 同详情页缓冲 _pending_detail 动态响应 MIN_SIZE_GB 更新
+_sz_h7 = "7" * 32
+_sz_h8 = "8" * 32
+_sz_sess_dyn = javdb_crawler.JavDBCrawlSession(
+    {
+        "JAVDB_BASE": "https://javdb.com",
+        "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"],
+        "JAVDB_MAX_PAGES": 1,
+        "MIN_SIZE_GB": 0.0,
+    },
+    session=_MockSizeCrawlSess(),
+)
+_sz_sess_dyn._pending_detail = {  # noqa: SLF001
+    "javdb_id": "SizeDynBuf",
+    "javdb_url": "https://javdb.com/v/SizeDynBuf",
+    "fanhao": "SIZE-301",
+    "title": "动态缓冲测试",
+    "cover_url": "",
+    "ed2ks": [
+        {
+            "ed2k": f"ed2k://|file|SIZE-301-SMALL-LTX.mp4|{int(1.0 * _gib)}|{_sz_h7}|/",
+            "filename": "SIZE-301-SMALL-LTX.mp4",
+            "raw_filename": "SIZE-301-SMALL-LTX.mp4",
+            "size": int(1.0 * _gib),
+            "hash": _sz_h7,
+        },
+        {
+            "ed2k": f"ed2k://|file|SIZE-301-BIG-LTX.mp4|{int(4.0 * _gib)}|{_sz_h8}|/",
+            "filename": "SIZE-301-BIG-LTX.mp4",
+            "raw_filename": "SIZE-301-BIG-LTX.mp4",
+            "size": int(4.0 * _gib),
+            "hash": _sz_h8,
+        },
+    ],
+    "last_item_id": "",
+}
+_dyn_res = _sz_sess_dyn.fetch_one({"MIN_SIZE_GB": 2.0})
+check(
+    "JavDBCrawlSession 动态 MIN_SIZE_GB 对同详情页缓冲生效",
+    _dyn_res.get("step_added") == 1
+    and _sz_sess_dyn.skipped_small == 1
+    and ltx_submit_store.get_item(_sz_h7) is None
+    and ltx_submit_store.get_item(_sz_h8) is not None,
+    _dyn_res,
+)
+
+for _h in (_sz_h4, _sz_h5, _sz_h6, _sz_h7, _sz_h8):
+    ltx_submit_store.delete_item(_h, clear_fanhao=True)
+with ltx_submit_store._lock:  # noqa: SLF001
+    _st_clean = ltx_submit_store._ensure_state_loaded_locked()  # noqa: SLF001
+    for _k_seen in ("Size101", "SizeMix1", "SizeAllSmall", "SizeDynBuf"):
+        (_st_clean.get("seen_javdb") or {}).pop(_k_seen, None)
+    ltx_submit_store._save_state_locked()  # noqa: SLF001
+client.post("/api/ltx/submit/config", json={"MIN_SIZE_GB": 0.0})
+
 # ===========================================================================
 print("\n=== G. HTML / JS / CSS 与红线校验 ===")
 html = open(os.path.join(BASE, "app", "templates", "index.html"), "r", encoding="utf-8").read()
@@ -1627,7 +1805,9 @@ js_main = open(os.path.join(BASE, "app", "static", "js", "app.js"), "r", encodin
 js_sub = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), "r", encoding="utf-8").read()
 css = open(os.path.join(BASE, "app", "static", "css", "app.css"), "r", encoding="utf-8").read()
 
-check("版本号已升至 9.37.4", BASE_VERSION == "9.37.4", BASE_VERSION)
+check("版本号已升至 9.37.5", BASE_VERSION == "9.37.5", BASE_VERSION)
+check("HTML 含最小文件大小输入框", 'id="ltxs-min-size-gb"' in html)
+check("ltx_submit.js 含 MIN_SIZE_GB 读写", "MIN_SIZE_GB" in js_sub and "ltxs-min-size-gb" in js_sub)
 check("HTML 保持恰有 3 个 class=\"progress\"", html.count('class="progress"') == 3, html.count('class="progress"'))
 check("HTML 含频道投稿子页签与面板", 'data-ltx-tab="submit"' in html and 'data-ltx-pane="submit"' in html)
 check("HTML 频道投稿队列含 card-fill、清空按钮与弹窗选项", "ltx-submit-queue-card" in html and 'id="ltxs-clear-btn"' in html and 'id="ltxs-clear-modal"' in html and 'id="ltxs-clear-fanhao"' in html and 'id="ltxs-fanhao-badge"' in html)

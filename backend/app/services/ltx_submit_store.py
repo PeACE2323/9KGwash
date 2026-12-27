@@ -88,6 +88,7 @@ DEFAULT_SUBMIT_CONFIG = {
     "JAVDB_COOKIE": "",
     "JAVDB_CRON": "",
     "EXCLUDE_KEYWORDS": [],
+    "MIN_SIZE_GB": 0.0,
     # 风控与限速
     "STEP_DELAY_MIN": 1.5,
     "STEP_DELAY_MAX": 3.0,
@@ -244,6 +245,7 @@ def normalize_submit_config(raw: dict) -> dict:
     out["JAVDB_COOKIE"] = str(out.get("JAVDB_COOKIE") or "").strip()
     out["JAVDB_CRON"] = str(out.get("JAVDB_CRON") or "").strip()
     out["EXCLUDE_KEYWORDS"] = _norm_str_list(out.get("EXCLUDE_KEYWORDS"), lower=True)
+    out["MIN_SIZE_GB"] = round(_clamp_float(out.get("MIN_SIZE_GB"), 0.0, 0.0, 200.0), 2)
 
     dmin = _clamp_float(out.get("STEP_DELAY_MIN"), 1.5, 0.0, 30.0)
     dmax = _clamp_float(out.get("STEP_DELAY_MAX"), 3.0, 0.0, 60.0)
