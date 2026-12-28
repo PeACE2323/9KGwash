@@ -89,6 +89,7 @@ def save_config():
         "STEP_DELAY_MAX",
         "SUBMIT_GAP_SEC",
         "DAILY_LIMIT",
+        "DAILY_OFFLINE_LIMIT",
     ):
         if key in data:
             merged[key] = data[key]
@@ -104,6 +105,7 @@ def save_config():
         f"定时={'启用' if res.get('ENABLED') else '关闭'}，"
         f"演练={'是' if res.get('DRY_RUN') else '否'}，"
         f"最小体积={min_sz}，"
+        f"每日离线上限={res.get('DAILY_OFFLINE_LIMIT') or '不限'}，"
         f"CD2离线目录={res.get('CD2_OFFLINE_DIR') or '未设置'}，"
         f"代理={ltx_submit_store.mask_proxy_url(res.get('PROXY_URL') or '') or '无'}。"
     )

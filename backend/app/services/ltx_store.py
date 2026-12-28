@@ -65,8 +65,6 @@ DEFAULT_LTX_CONFIG = {
     "LTXLIB_FALLBACK_ENABLED": False,
     "LTXLIB_BASE": "https://ltxlib.dpdns.org",
     "LTXLIB_COOKIE": "",
-    "TRAWL_BASE": "http://192.168.6.2:8191",
-    "TRAWL_API_KEY": "",
     "LTXLIB_CD2_OFFLINE_DIR": "",
     "LTXLIB_CD2_BASE": "",
     "LTXLIB_CD2_USER": "",
@@ -452,11 +450,9 @@ def normalize_ltx_config(raw: dict) -> dict:
         or DEFAULT_LTX_CONFIG["LTXLIB_BASE"]
     )
     out["LTXLIB_COOKIE"] = str(out.get("LTXLIB_COOKIE") or "").strip()
-    out["TRAWL_BASE"] = (
-        str(out.get("TRAWL_BASE") or "").strip().rstrip("/")
-        or DEFAULT_LTX_CONFIG["TRAWL_BASE"]
-    )
-    out["TRAWL_API_KEY"] = str(out.get("TRAWL_API_KEY") or "").strip()
+    # 兼容老配置：已精简移除 Trawl，显式丢弃残留字段
+    out.pop("TRAWL_BASE", None)
+    out.pop("TRAWL_API_KEY", None)
     out["LTXLIB_CD2_OFFLINE_DIR"] = str(out.get("LTXLIB_CD2_OFFLINE_DIR") or "").strip()
     out["LTXLIB_CD2_BASE"] = str(out.get("LTXLIB_CD2_BASE") or "").strip().rstrip("/")
     out["LTXLIB_CD2_USER"] = str(out.get("LTXLIB_CD2_USER") or "").strip()
@@ -544,7 +540,6 @@ def masked_config() -> dict:
         "AVDB_TOKEN",
         "AVDB_PASS",
         "LTXLIB_COOKIE",
-        "TRAWL_API_KEY",
         "LTXLIB_CD2_PASS",
         "LTXLIB_CD2_TOKEN",
     ):

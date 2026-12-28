@@ -3401,8 +3401,6 @@
     if ($("ltx-ltxlib-enabled")) $("ltx-ltxlib-enabled").checked = !!cfg.LTXLIB_FALLBACK_ENABLED;
     set("ltx-ltxlib-base", cfg.LTXLIB_BASE);
     set("ltx-ltxlib-cookie", cfg.LTXLIB_COOKIE);
-    set("ltx-trawl-base", cfg.TRAWL_BASE);
-    set("ltx-trawl-api-key", cfg.TRAWL_API_KEY);
     set("ltx-ltxlib-cd2-dir", cfg.LTXLIB_CD2_OFFLINE_DIR);
     set("ltx-ltxlib-gap", cfg.LTXLIB_GAP != null ? cfg.LTXLIB_GAP : 1);
     set("ltx-ltxlib-cd2-base", cfg.LTXLIB_CD2_BASE);
@@ -3432,8 +3430,6 @@
       LTXLIB_FALLBACK_ENABLED: $("ltx-ltxlib-enabled") ? $("ltx-ltxlib-enabled").checked : false,
       LTXLIB_BASE: val("ltx-ltxlib-base"),
       LTXLIB_COOKIE: rawVal("ltx-ltxlib-cookie").trim(),
-      TRAWL_BASE: val("ltx-trawl-base"),
-      TRAWL_API_KEY: rawVal("ltx-trawl-api-key").trim(),
       LTXLIB_CD2_OFFLINE_DIR: val("ltx-ltxlib-cd2-dir"),
       LTXLIB_GAP: val("ltx-ltxlib-gap"),
       LTXLIB_CD2_BASE: val("ltx-ltxlib-cd2-base"),
@@ -3519,22 +3515,22 @@
       }
       const ltxlib = r.ltxlib || {};
       let ltxlibOk = true;
-      if (!ltxlib.skipped && (ltxlib.trawl || ltxlib.site || ltxlib.cd2)) {
+      if (!ltxlib.skipped && (ltxlib.session || ltxlib.site || ltxlib.cd2)) {
         ltxlibOk = !!ltxlib.ok;
         const ck = ltxlib.cookie || {};
-        const tr = ltxlib.trawl || {};
+        const ss = ltxlib.session || {};
         const st = ltxlib.site || {};
         const cd = ltxlib.cd2 || {};
         const parts = [];
-        parts.push(
-          tr.ok
-            ? `Trawl 正常（可用 ${tr.available != null ? tr.available : "?"}/${tr.total != null ? tr.total : "?"}）`
-            : `Trawl 异常：${escapeHtml(tr.error || "连接失败")}`
-        );
         parts.push(escapeHtml(ck.summary || "未配置 Cookie"));
         parts.push(
+          ss.ok
+            ? "加密会话正常"
+            : `加密会话异常：${escapeHtml(ss.error || "握手失败")}`
+        );
+        parts.push(
           st.ok
-            ? `LTXLib 试探${st.found ? `命中 SNIS-614${st.size_label ? " (" + escapeHtml(st.size_label) + ")" : ""}` : "连通（未命中测试番号）"}`
+            ? `LTXLib 试探${st.found ? `命中 SNIS-614${st.size_label ? " (" + escapeHtml(st.size_label) + ")" : ""}` : "连通（未命中已确认测试番号）"}`
             : `LTXLib 异常：${escapeHtml(st.error || "查询失败")}`
         );
         parts.push(

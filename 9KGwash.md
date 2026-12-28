@@ -4,7 +4,7 @@
 
 ## 1. 现状速览
 
-- 当前版本：`9.38.2`（定义于 `backend/app/__init__.py` 的 `BASE_VERSION`）
+- 当前版本：`9.39.0`（定义于 `backend/app/__init__.py` 的 `BASE_VERSION`）
 - 技术栈：Python 3.12 + Flask 3 + gunicorn（单 worker 多线程）+ Telethon/PySocks/segno（频道投稿 Userbot）+ ffmpeg/ffprobe（抽帧探测）+ RapidOCR（本地离线识图回退）；前端原生 HTML/CSS/JS，零 CDN、无构建步骤
 - 镜像：`ghcr.io/peace2323/9kgwash:latest` / `sha-<commit7>` / `<version>`
 - CI：`.github/workflows/build.yml`（先跑全部 39 套回归测试，全绿才构建推送多架构镜像）
@@ -27,7 +27,7 @@ backend/app/
     emby_cache.py      Emby 同步缓存（/config/emby_cache.json），与 LTX 洗版完全隔离
     ltx.py             LTX 洗版核心 + 独立 refresh_emby()（封面缓存 /config/emby_covers/，兼容旧 ltx_covers/）
     ltx_store.py       LTX 配置/状态（/config/ltx.json、ltx_state.json）+ cron 调度线程
-    ltxlib_client.py   LTXLib（ltxlib.dpdns.org）兜底客户端：Cookie 有效期解析、阶段 A 轻量探测、阶段 B trawl 会话取链与 CD2 离线提交
+    ltxlib_client.py   LTXLib（ltxlib.dpdns.org）兜底客户端：Cookie 有效期解析、阶段 A 轻量探测（仅已确认资源）、阶段 B 直连 ECDH+AES-GCM 加密领链与 CD2 离线提交
     ltx_submit_store.py / ltx_submit_pipeline.py   频道投稿配置/队列/熔断状态与单 Worker 调度
     tg_submitter.py    Telethon Userbot（扫码/手机/2FA 登录）与串行 Bot 状态机
     cd2_client.py      CloudDrive2 纯 Python gRPC-Web 客户端（离线提交/轮询/删除）

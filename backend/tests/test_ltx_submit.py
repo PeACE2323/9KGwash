@@ -1799,13 +1799,135 @@ with ltx_submit_store._lock:  # noqa: SLF001
 client.post("/api/ltx/submit/config", json={"MIN_SIZE_GB": 0.0})
 
 # ===========================================================================
+print("\n=== F2. 每日离线上限（默认 0 不限，达上限自动停巡检） ===")
+ltx_submit_store.clear_state()
+r_def_off = client.get("/api/ltx/submit/config").get_json() or {}
+check("DAILY_OFFLINE_LIMIT 默认为 0（不限）", (r_def_off.get("config") or {}).get("DAILY_OFFLINE_LIMIT") == 0, r_def_off)
+
+# 保存 DAILY_OFFLINE_LIMIT=1，验证手动模式与全自动模式均生效
+ltx_submit_store.save_submit_config({
+    "ENABLED": True,
+    "JAVDB_CRON": "* * * * *",
+    "SUBMIT_MODE": "manual",
+    "DRY_RUN": True,
+    "TG_API_ID": "123",
+    "TG_API_HASH": "hash",
+    "TG_BOT_USERNAME": "bot",
+    "CD2_BASE": "http://127.0.0.1:19798",
+    "CD2_OFFLINE_DIR": "/115open/tmp",
+    "CD2_TOKEN": "tok",
+    "DAILY_LIMIT": 10,
+    "DAILY_OFFLINE_LIMIT": 1,
+    "SUBMIT_GAP_SEC": 0,
+})
+_off_events = []
+_orig_sub_off = tg_submitter.submit_item_with_bot
+_orig_chk_off = tg_submitter.check_item_with_bot
+_orig_tg_ready_off = ltx_submit_pipeline._tg_ready
+_orig_cd2_ready_off = ltx_submit_pipeline._cd2_ready
+_orig_cd2_cli_off = cd2_client.client_from_config
+_orig_find_off = frame_probe.find_offline_file
+_orig_probe_off = frame_probe.probe_video
+_orig_extract_off = frame_probe.extract_frames
+_orig_cleanup_off = frame_probe.cleanup_temp_file
+_orig_inspect_off = frame_inspector.inspect_item_frames
+_orig_trig_off = ltx_submit_pipeline.trigger_crawl_async
+try:
+    ltx_submit_pipeline._tg_ready = lambda _cfg: True
+    ltx_submit_pipeline._cd2_ready = lambda _cfg: True
+    tg_submitter.check_item_with_bot = lambda it, _cfg: (_off_events.append(("check", it["fanhao"])), {"ok": True, "can_submit": True, "bot_reply": "ok"})[1]
+    tg_submitter.submit_item_with_bot = lambda it, _cfg: (_off_events.append(("submit", it["fanhao"])), {"ok": True, "status": "submitted", "dry_run": True})[1]
+
+    _cd2_should_fail = [True]
+
+    class _MockOffCD2:
+        def add_offline_files(self, *a, **kw):
+            if _cd2_should_fail[0]:
+                return {"success": False, "error_message": "mock fail"}
+            return {"success": True}
+
+    cd2_client.client_from_config = lambda _cfg: _MockOffCD2()
+    frame_probe.find_offline_file = lambda **kw: (os.path.join(MOUNT_DIR, "115open", "tmp", "v.mp4"), "")
+    frame_probe.probe_video = lambda _p: ({"width": 1920, "height": 1080, "fps": 30.0, "duration": 60.0, "is_4k": False, "is_60fps": False, "has_cn_sub_stream": False}, "")
+    frame_probe.extract_frames = lambda _p, _d, duration=0.0: (["frame_1.jpg"], ["corner_tl.jpg"], "")
+    frame_probe.cleanup_temp_file = lambda *a, **kw: (True, "local")
+    frame_inspector.inspect_item_frames = lambda *a, **kw: {"ok": True, "engine": "ocr", "has_98t_watermark": False, "has_other_watermark": False, "has_chinese_subtitle": False, "confidence": "high", "summary": "ok"}
+
+    # CD2 提交失败时不递增离线上限计数
+    ltx_submit_store.upsert_item("D" * 31 + "1", fanhao="OFF-0", status="need_preview", ed2k="ed2k://|file|OFF-0.mp4|1000|" + "D" * 31 + "1|/")
+    ltx_submit_pipeline._worker_tick()
+    check("CD2 离线失败不计入每日离线上限", ltx_submit_store.daily_offlined_count() == 0, ltx_submit_store.daily_offlined_count())
+
+    # 挂起巡检游标后，第 1 次离线成功触发自动停巡检
+    _cd2_should_fail[0] = False
+    _off_sess = _MockSerialSess(_s_details, _s_list_3)
+    ok_off_trig, _ = ltx_submit_pipeline.trigger_crawl_async(session=_off_sess)
+    check("离线上限未满时允许启动巡检", ok_off_trig is True)
+    ltx_submit_store.upsert_item("D" * 31 + "2", fanhao="OFF-1", status="need_preview", ed2k="ed2k://|file|OFF-1.mp4|1000|" + "D" * 31 + "2|/")
+    ltx_submit_pipeline._worker_tick()
+    wk_off = ltx_submit_pipeline.worker_status()
+    check(
+        "CD2 离线成功计数 +1 且达上限后立即停止活跃巡检",
+        ltx_submit_store.daily_offlined_count() == 1
+        and wk_off.get("daily_offline_limit_reached") is True
+        and wk_off.get("stopped_by_offline_limit") is True
+        and wk_off.get("crawl_active") is False,
+        wk_off,
+    )
+
+    # 达离线上限后：手动 trigger_crawl_async 与定时 _sched_tick 均被阻止
+    ok_blocked, err_blocked = ltx_submit_pipeline.trigger_crawl_async(session=_off_sess)
+    check("达离线上限后手动启动巡检返回拒绝", not ok_blocked and "离线上限" in err_blocked, (ok_blocked, err_blocked))
+    _sched_calls = []
+    ltx_submit_pipeline.trigger_crawl_async = lambda **kw: (_sched_calls.append(kw), (True, ""))[1]
+    ltx_submit_store._sched_tick()
+    check("达离线上限后定时巡检自动跳过", len(_sched_calls) == 0, _sched_calls)
+
+    # 达离线上限后：need_preview 与 collected 暂停，但已入队的 queued_submit 仍允许完成
+    ltx_submit_store.upsert_item("D" * 31 + "3", fanhao="OFF-2", status="need_preview", ed2k="ed2k://|file|OFF-2.mp4|1000|" + "D" * 31 + "3|/")
+    ltx_submit_store.upsert_item("D" * 31 + "4", fanhao="OFF-3", status="collected")
+    _off_events.clear()
+    t_off_blk = ltx_submit_pipeline._worker_tick()
+    check("达离线上限后阻断 need_preview 与 collected", t_off_blk is False and _off_events == [], (t_off_blk, _off_events))
+
+    ltx_submit_store.upsert_item("D" * 31 + "5", fanhao="OFF-Q", status="queued_submit")
+    t_off_sub = ltx_submit_pipeline._worker_tick()
+    check("达离线上限后已入队 queued_submit 仍正常完成投稿", t_off_sub is True and ("submit", "OFF-Q") in _off_events, (t_off_sub, _off_events))
+
+    # 跨天自动双清零（submitted + offlined）
+    with ltx_submit_store._lock:  # noqa: SLF001
+        _st_day = ltx_submit_store._ensure_state_loaded_locked()  # noqa: SLF001
+        _st_day["daily"] = {"date": "2020-01-01", "submitted": 9, "offlined": 7}
+        ltx_submit_store._save_state_locked()  # noqa: SLF001
+    check(
+        "跨天自动同步清零 submitted 与 offlined",
+        ltx_submit_store.daily_offlined_count() == 0 and ltx_submit_store.daily_submitted_count() == 0,
+    )
+finally:
+    ltx_submit_pipeline.stop_crawl("测试结束")
+    ltx_submit_pipeline.trigger_crawl_async = _orig_trig_off
+    tg_submitter.submit_item_with_bot = _orig_sub_off
+    tg_submitter.check_item_with_bot = _orig_chk_off
+    ltx_submit_pipeline._tg_ready = _orig_tg_ready_off
+    ltx_submit_pipeline._cd2_ready = _orig_cd2_ready_off
+    cd2_client.client_from_config = _orig_cd2_cli_off
+    frame_probe.find_offline_file = _orig_find_off
+    frame_probe.probe_video = _orig_probe_off
+    frame_probe.extract_frames = _orig_extract_off
+    frame_probe.cleanup_temp_file = _orig_cleanup_off
+    frame_inspector.inspect_item_frames = _orig_inspect_off
+    client.post("/api/ltx/submit/config", json={"DAILY_OFFLINE_LIMIT": 0, "ENABLED": False, "JAVDB_CRON": ""})
+
+# ===========================================================================
 print("\n=== G. HTML / JS / CSS 与红线校验 ===")
 html = open(os.path.join(BASE, "app", "templates", "index.html"), "r", encoding="utf-8").read()
 js_main = open(os.path.join(BASE, "app", "static", "js", "app.js"), "r", encoding="utf-8").read()
 js_sub = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), "r", encoding="utf-8").read()
 css = open(os.path.join(BASE, "app", "static", "css", "app.css"), "r", encoding="utf-8").read()
 
-check("版本号已升至 9.38.2", BASE_VERSION == "9.38.2", BASE_VERSION)
+check("版本号已升至 9.39.0", BASE_VERSION == "9.39.0", BASE_VERSION)
+check("HTML 含每日离线上限输入框与徽章", 'id="ltxs-daily-offline-limit"' in html and 'id="ltxs-offline-daily-badge"' in html)
+check("ltx_submit.js 含 DAILY_OFFLINE_LIMIT 读写", "DAILY_OFFLINE_LIMIT" in js_sub and "ltxs-daily-offline-limit" in js_sub)
 check("HTML 含最小文件大小输入框", 'id="ltxs-min-size-gb"' in html)
 check("ltx_submit.js 含 MIN_SIZE_GB 读写", "MIN_SIZE_GB" in js_sub and "ltxs-min-size-gb" in js_sub)
 check("HTML 保持恰有 3 个 class=\"progress\"", html.count('class="progress"') == 3, html.count('class="progress"'))

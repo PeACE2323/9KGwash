@@ -1,29 +1,40 @@
-"""LTXLib（ltxlib.dpdns.org）兜底客户端：两阶段探测 + Trawl 会话取链 + CD2 离线提交。
+"""LTXLib（ltxlib.dpdns.org）兜底客户端：直连元数据探测 + 加密会话领链 + CD2 离线提交。
 
 设计原则：
 1. **严格两阶段分离**：
    - 阶段 A（``lookup_fanhao``）：直接 GET ``/movie/{CODE}`` 并解析 ``__LTX_INIT__`` JSON，
-     仅判断是否存在有效 LTX 资源及体积/标题，**不消耗每日领链配额**。
-   - 阶段 B（``claim_link``）：仅在真实下载提交（非 dry_run）时调用 Unraid 上部署的
-     ``trawl`` 持久化会话（``keepPage: true``），优先打开详情页 ``/movie/{CODE}``
-     （未找到目标时同一会话回退 ``/?q={CODE}&status=ok``），注入用户的
-     ``ltx_c`` / ``ltx_pass`` / ``ltx_u`` Cookie，严格匹配目标番号点击复制链接，
-     提取 ``ed2k://`` 或 ``magnet:``。
+     仅判断是否存在**已确认**的有效 LTX 资源及体积/标题，**不消耗每日领链配额**。
+     严格过滤作品级 ``pending`` 与资源级 ``linkPending`` / ``resources[].pending``。
+   - 阶段 B（``claim_link``）：仅在真实下载提交（非 dry_run）时，使用白名单 Cookie
+     直连 ``POST /api/crypto/session``（ECDH P-256 + HKDF-SHA256）协商会话密钥，
+     再请求 ``POST /api/resources/claim`` 并用 AES-256-GCM 解密（兼容 ``+json`` 与
+     ``+bin`` 及 gzip 压缩），提取 ``ed2k://`` 或 ``magnet:``。无需外部 Trawl 容器。
 2. **合规与安全边界**：
-   - 绝不调用任何 CAPTCHA / Turnstile 自动破解接口（如 ``/solveCaptchas``）。
-   - 检测到 Turnstile 门禁、Cookie 过期或 429 每日配额用尽时立即中止并返回明确原因。
+   - 绝不调用任何 CAPTCHA / Turnstile 自动破解接口。
+   - 检测到 Turnstile 门禁（``403 reason=verify`` 或页面特征）、Cookie 过期或
+     ``429 dailyQuotaExceeded`` 每日配额用尽时立即中止并返回明确熔断原因。
    - 绝不访问页面隐藏蜜罐链接 ``/api/export``。
 """
 
 from __future__ import annotations
 
+import base64
+import gzip
+import hashlib
 import json
+import os
 import re
+import struct
+import threading
 import time
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 
 import requests
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from ..logging_setup import categorized
 from . import cd2_client, javdb_crawler
@@ -31,7 +42,6 @@ from . import cd2_client, javdb_crawler
 logger = categorized("ltx")
 
 DEFAULT_LTXLIB_BASE = "https://ltxlib.dpdns.org"
-DEFAULT_TRAWL_BASE = "http://192.168.6.2:8191"
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -39,9 +49,16 @@ DEFAULT_UA = (
 )
 
 HTTP_TIMEOUT = 20
-TRAWL_TIMEOUT = 45
 # 仅保留 LTXLib 业务需要的 Cookie（忽略 cf_clearance 等与 IP/UA 强绑定的字段）
 _COOKIE_WHITELIST = ("ltx_c", "ltx_pass", "ltx_u")
+
+_CRYPTO_SESSION_PATH = "/api/crypto/session"
+_CLAIM_PATH = "/api/resources/claim"
+_CRYPTO_DOMAIN = "ltx-api-response-v1"
+_SESSION_HEADER = "X-LTX-Session"
+_REQUEST_HEADER = "X-LTX-Request"
+_SESSION_REFRESH_MARGIN_MS = 15_000
+_MAX_ENCRYPTED_BYTES = 64 * 1024 * 1024
 
 _INIT_SCRIPT_RE = re.compile(
     r'<script[^>]*type=["\']application/json["\'][^>]*id=["\']__LTX_INIT__["\'][^>]*>(.*?)</script>',
@@ -60,24 +77,15 @@ CIRCUIT_BREAK_KINDS = frozenset(
     {"cookie_expired", "turnstile", "rate_limited", "quota_exceeded", "cd2_config"}
 )
 
+_crypto_lock = threading.Lock()
+_crypto_sessions: dict[tuple[str, str], dict] = {}
+
 
 # ---------------------------------------------------------------------------
 # 基础小工具
 # ---------------------------------------------------------------------------
 def _ltxlib_base(cfg: dict) -> str:
     return str(cfg.get("LTXLIB_BASE") or "").strip().rstrip("/") or DEFAULT_LTXLIB_BASE
-
-
-def _trawl_base(cfg: dict) -> str:
-    return str(cfg.get("TRAWL_BASE") or "").strip().rstrip("/") or DEFAULT_TRAWL_BASE
-
-
-def _trawl_headers(cfg: dict) -> dict[str, str]:
-    headers = {"Accept": "application/json", "Content-Type": "application/json"}
-    api_key = str(cfg.get("TRAWL_API_KEY") or "").strip()
-    if api_key:
-        headers["X-API-Key"] = api_key
-    return headers
 
 
 def _format_size(size_bytes: int | float) -> str:
@@ -91,6 +99,32 @@ def _format_size(size_bytes: int | float) -> str:
         if n >= scale:
             return f"{n / scale:.2f} {unit}"
     return ""
+
+
+def _b64u_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64u_decode(text: str) -> bytes:
+    raw = str(text or "").strip()
+    if not raw or not re.fullmatch(r"[A-Za-z0-9_-]+", raw) or len(raw) % 4 == 1:
+        raise ValueError("非法的 base64url 数据")
+    pad = "=" * ((4 - len(raw) % 4) % 4)
+    return base64.urlsafe_b64decode((raw + pad).encode("ascii"))
+
+
+def _content_type(resp) -> str:
+    headers = getattr(resp, "headers", None) or {}
+    raw = headers.get("Content-Type") or headers.get("content-type") or ""
+    return str(raw).split(";", 1)[0].strip().lower()
+
+
+def _safe_json(resp) -> dict | None:
+    try:
+        data = resp.json()
+        return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -121,17 +155,6 @@ def cookie_header(raw_cookie: str) -> str:
     """生成用于直连 HTTP 请求的精简 Cookie 请求头。"""
     ck = parse_cookie_dict(raw_cookie)
     return "; ".join(f"{k}={ck[k]}" for k in _COOKIE_WHITELIST if k in ck)
-
-
-def trawl_cookies(raw_cookie: str, base_url: str = DEFAULT_LTXLIB_BASE) -> list[dict]:
-    """生成用于 trawl ``/scrape`` 注入的 Cookie 对象列表。"""
-    ck = parse_cookie_dict(raw_cookie)
-    host = (urlparse(base_url).hostname or "ltxlib.dpdns.org").strip()
-    return [
-        {"name": k, "value": ck[k], "domain": host, "path": "/"}
-        for k in _COOKIE_WHITELIST
-        if k in ck
-    ]
 
 
 def parse_cookie_info(raw_cookie: str, now: float | None = None) -> dict:
@@ -201,7 +224,7 @@ def parse_cookie_info(raw_cookie: str, now: float | None = None) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 阶段 A：轻量元数据探测（不消耗每日领链配额）
+# 阶段 A：轻量元数据探测（不消耗每日领链配额，仅保留已确认资源）
 # ---------------------------------------------------------------------------
 def _extract_init_json(html_text: str) -> dict | None:
     if not html_text:
@@ -216,10 +239,18 @@ def _extract_init_json(html_text: str) -> dict | None:
         return None
 
 
+def _normalize_size(raw) -> int:
+    try:
+        return max(0, int(raw or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def lookup_fanhao(cfg: dict, fanhao: str) -> dict:
-    """阶段 A：访问 ``/movie/{FANHAO}`` 解析 ``__LTX_INIT__`` 判断是否有 LTX 资源。
+    """阶段 A：访问 ``/movie/{FANHAO}`` 解析 ``__LTX_INIT__`` 判断是否有**已确认**的 LTX 资源。
 
     此接口只读元数据，**不触发** ``/api/resources/claim``，不消耗每日配额。
+    作品级 ``pending`` 与资源级 ``linkPending`` / ``resources[].pending`` 均会被过滤。
     """
     code = str(fanhao or "").strip().upper()
     if not code:
@@ -282,13 +313,16 @@ def lookup_fanhao(cfg: dict, fanhao: str) -> dict:
             "error_kind": "",
         }
     if r.status_code in (401, 403):
+        err_msg, err_kind = _classify_http_error(
+            r, f"LTXLib 拒绝访问（HTTP {r.status_code}），请检查 Cookie 是否有效"
+        )
         return {
             "ok": False,
             "found": False,
             "code": code,
             "detail_url": detail_url,
-            "error": f"LTXLib 拒绝访问（HTTP {r.status_code}），请检查 Cookie 是否有效",
-            "error_kind": "cookie_expired",
+            "error": err_msg,
+            "error_kind": err_kind,
         }
     if r.status_code != 200:
         return {
@@ -358,34 +392,80 @@ def lookup_fanhao(cfg: dict, fanhao: str) -> dict:
             "error_kind": "",
         }
 
-    has_link = bool(matched.get("hasLink") or matched.get("link"))
-    if not has_link:
-        if gated:
-            return {
-                "ok": False,
-                "found": False,
-                "code": code,
-                "detail_url": detail_url,
-                "error": "LTXLib Cookie 未生效或已过期（页面处于受限模式）",
-                "error_kind": "cookie_expired",
-            }
+    # 作品级「待确认」过滤：仅保留 Jasna 已确认收录的作品
+    if matched.get("pending"):
         return {
             "ok": True,
             "found": False,
             "code": code,
             "detail_url": detail_url,
+            "skipped_pending": True,
             "error": "",
             "error_kind": "",
         }
 
-    size_val = matched.get("size") or 0
-    try:
-        size_bytes = int(size_val)
-    except (TypeError, ValueError):
-        size_bytes = 0
     title = str(matched.get("title_zh") or matched.get("title") or "").strip()
-    link_type = str(matched.get("linkType") or "").strip().lower()
-    link_name = str(matched.get("linkName") or "").strip()
+    resources = matched.get("resources")
+    resource_id = ""
+    direct_link = ""
+    size_bytes = 0
+    link_type = ""
+    link_name = ""
+
+    if isinstance(resources, list) and len(resources) > 0:
+        confirmed = [r for r in resources if isinstance(r, dict) and not r.get("pending")]
+        if not confirmed:
+            return {
+                "ok": True,
+                "found": False,
+                "code": code,
+                "detail_url": detail_url,
+                "skipped_pending": True,
+                "error": "",
+                "error_kind": "",
+            }
+        chosen = confirmed[0]
+        resource_id = str(chosen.get("id") or "").strip()
+        direct_link = str(chosen.get("link") or "").strip()
+        size_bytes = _normalize_size(chosen.get("size") or matched.get("size"))
+        link_type = str(chosen.get("type") or matched.get("linkType") or "").strip().lower()
+        link_name = str(chosen.get("name") or matched.get("linkName") or "").strip()
+    else:
+        if matched.get("linkPending"):
+            return {
+                "ok": True,
+                "found": False,
+                "code": code,
+                "detail_url": detail_url,
+                "skipped_pending": True,
+                "error": "",
+                "error_kind": "",
+            }
+        has_link = bool(matched.get("hasLink") or matched.get("link"))
+        if not has_link:
+            if gated:
+                return {
+                    "ok": False,
+                    "found": False,
+                    "code": code,
+                    "detail_url": detail_url,
+                    "error": "LTXLib Cookie 未生效或已过期（页面处于受限模式）",
+                    "error_kind": "cookie_expired",
+                }
+            return {
+                "ok": True,
+                "found": False,
+                "code": code,
+                "detail_url": detail_url,
+                "error": "",
+                "error_kind": "",
+            }
+        resource_id = str(matched.get("linkId") or "").strip()
+        direct_link = str(matched.get("link") or "").strip()
+        size_bytes = _normalize_size(matched.get("size"))
+        link_type = str(matched.get("linkType") or "").strip().lower()
+        link_name = str(matched.get("linkName") or "").strip()
+
     return {
         "ok": True,
         "found": True,
@@ -395,6 +475,9 @@ def lookup_fanhao(cfg: dict, fanhao: str) -> dict:
         "size_label": _format_size(size_bytes),
         "link_type": link_type,
         "link_name": link_name,
+        "resource_id": resource_id,
+        "direct_link": direct_link,
+        "skipped_pending": False,
         "detail_url": detail_url,
         "error": "",
         "error_kind": "",
@@ -402,411 +485,376 @@ def lookup_fanhao(cfg: dict, fanhao: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 阶段 B：通过 Trawl 会话按需取链（仅在真正提交下载时调用）
+# 阶段 B：ECDH P-256 + HKDF-SHA256 会话协商与 AES-256-GCM 领链
 # ---------------------------------------------------------------------------
-_CLAIM_EVAL_JS = r"""(async () => {
-  const TARGET = __TARGET_CODE__;
-  const norm = (s) => String(s || "").trim().toUpperCase();
-  const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const tokenRe = new RegExp("(^|[^A-Z0-9])" + escRe(TARGET) + "($|[^A-Z0-9])");
-  const hasCodeToken = (s) => {
-    const t = norm(s);
-    return t === TARGET || tokenRe.test(t);
-  };
-
-  window.__ltx_captured = [];
-  window.__ltx_last_toast = "";
-
-  try {
-    Object.defineProperty(navigator, "clipboard", {
-      configurable: true,
-      value: {
-        writeText: async (t) => {
-          if (t) window.__ltx_captured.push(String(t));
-          return undefined;
-        }
-      }
-    });
-  } catch (e) {
-    if (navigator.clipboard) {
-      navigator.clipboard.writeText = async (t) => {
-        if (t) window.__ltx_captured.push(String(t));
-      };
-    }
-  }
-  window.prompt = (msg, val) => {
-    if (val) window.__ltx_captured.push(String(val));
-    return val;
-  };
-
-  const makeDiag = () => {
-    const cards = Array.from(document.querySelectorAll("article.card[data-code]"));
-    const codes = [];
-    for (const c of cards.slice(0, 5)) {
-      const dc = norm(c.getAttribute("data-code"));
-      if (dc) codes.push(dc);
-    }
-    if (codes.length === 0) {
-      const codeEls = Array.from(document.querySelectorAll("button.code-pill, button.code"));
-      for (const el of codeEls.slice(0, 5)) {
-        const txt = norm(el.textContent);
-        if (txt) codes.push(txt);
-      }
-    }
-    return {
-      url: String(location.href || ""),
-      gate: !!document.querySelector("dialog.gate[open]"),
-      guide: !!document.querySelector(".guide-root"),
-      loading: !!document.querySelector(".sk-page, .sk-grid, .hero-sk"),
-      cards: cards.length,
-      codes,
-      empty: !!document.querySelector(".empty-stage, .state-stage, .resource-empty"),
-      boot: String(document.querySelector(".boot[role=alert]")?.innerText || "").trim().slice(0, 120),
-    };
-  };
-
-  // 查找目标的复制按钮：同时支持详情页（MovieDetailPage）与列表卡片（MovieCard）
-  const findTargetCopyBtn = () => {
-    // 1. 详情页结构：button.code-pill + .action-dock button.copy-btn
-    const pills = Array.from(document.querySelectorAll("button.code-pill"));
-    const hitPill = pills.find((b) => hasCodeToken(b.textContent) || hasCodeToken(b.getAttribute("aria-label")));
-    if (hitPill) {
-      const detailCopy = document.querySelector(
-        ".action-dock button.copy-btn, .detail-hero button.copy-btn, button.res-btn.copy-btn"
-      );
-      if (detailCopy) return { found: true, copyBtn: detailCopy };
-      if (document.querySelector(".resource-empty")) {
-        return { found: true, copyBtn: null, missingReason: "详情页存在目标作品但无可用复制链接按钮" };
-      }
-      return { found: false, copyBtn: null };
-    }
-
-    // 2. 列表卡片结构：优先 article.card[data-code]
-    const cards = Array.from(document.querySelectorAll("article.card[data-code]"));
-    const hitCard = cards.find((c) => norm(c.getAttribute("data-code")) === TARGET);
-    if (hitCard) {
-      const cardCopy = hitCard.querySelector("button.copy-btn");
-      return { found: true, copyBtn: cardCopy || null };
-    }
-
-    // 3. 兼容旧列表卡片：button.code 逐层向上寻找 button.copy-btn
-    const btns = Array.from(document.querySelectorAll("button.code"));
-    const codeBtn = btns.find((b) => hasCodeToken(b.textContent) || hasCodeToken(b.getAttribute("aria-label")));
-    if (codeBtn) {
-      let card = codeBtn.parentElement;
-      let copyBtn = null;
-      for (let depth = 0; depth < 8 && card && card !== document.body; depth++) {
-        copyBtn = card.querySelector("button.copy-btn");
-        if (copyBtn) break;
-        card = card.parentElement;
-      }
-      return { found: true, copyBtn: copyBtn || null };
-    }
-    return { found: false, copyBtn: null };
-  };
-
-  // 等待卡片或详情页渲染（最多 15 秒）
-  let matched = { found: false, copyBtn: null };
-  for (let i = 0; i < 50; i++) {
-    if (document.querySelector(".hc-widget, iframe[src*=turnstile]")) {
-      return JSON.stringify({ ok: false, error_kind: "turnstile", error: "LTXLib 触发人机验证" });
-    }
-    const gateDlg = document.querySelector("dialog.gate[open]");
-    if (gateDlg) {
-      try { localStorage.setItem("ltx.disclaimer", "1"); } catch (e) {}
-      const gateBtn = gateDlg.querySelector("button.btn.primary");
-      if (gateBtn) gateBtn.click();
-      await new Promise((r) => setTimeout(r, 300));
-      continue;
-    }
-    const guideRoot = document.querySelector(".guide-root");
-    if (guideRoot) {
-      const skipBtn = guideRoot.querySelector("button.guide-skip");
-      if (skipBtn) {
-        skipBtn.click();
-      } else {
-        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
-      }
-      await new Promise((r) => setTimeout(r, 300));
-      continue;
-    }
-    const bootAlert = document.querySelector(".boot[role=alert]");
-    if (bootAlert) {
-      const msg = String(bootAlert.innerText || bootAlert.textContent || "").trim().slice(0, 160) || "LTXLib 页面加载失败";
-      if (/429|限流|rate/i.test(msg)) {
-        return JSON.stringify({ ok: false, error_kind: "rate_limited", error: msg, diag: makeDiag() });
-      }
-      if (/401|403|未登录|请先登录|登录已过期|unauthorized/i.test(msg)) {
-        return JSON.stringify({ ok: false, error_kind: "cookie_expired", error: msg, diag: makeDiag() });
-      }
-      return JSON.stringify({ ok: false, error_kind: "site_error", error: msg, diag: makeDiag() });
-    }
-    matched = findTargetCopyBtn();
-    if (matched.found && matched.copyBtn) break;
-    if (matched.found && !matched.copyBtn && matched.missingReason) break;
-    if (i >= 5 && !document.querySelector(".sk-page, .sk-grid, .hero-sk") && document.querySelector(".empty-stage, .state-stage, .resource-empty")) {
-      break;
-    }
-    await new Promise((r) => setTimeout(r, 300));
-  }
-  if (!matched.found) {
-    return JSON.stringify({ ok: false, error_kind: "not_found", error: "页面未找到目标番号卡片", diag: makeDiag() });
-  }
-  if (!matched.copyBtn) {
-    return JSON.stringify({
-      ok: false,
-      error_kind: "not_found",
-      error: matched.missingReason || "目标卡片缺少可用复制链接按钮",
-      diag: makeDiag(),
-    });
-  }
-
-  const copyBtn = matched.copyBtn;
-  const btnTitle = String(copyBtn.getAttribute("title") || "").trim();
-  copyBtn.click();
-
-  // 轮询等待加密领链完成并写入剪贴板（最多 12 秒）
-  for (let i = 0; i < 40; i++) {
-    if (window.__ltx_captured.length > 0) {
-      const link = String(window.__ltx_captured[0] || "").trim();
-      if (/^(ed2k:\/\/|magnet:)/i.test(link)) {
-        return JSON.stringify({ ok: true, link, title: btnTitle });
-      }
-    }
-    if (document.querySelector(".hc-widget, iframe[src*=turnstile]")) {
-      return JSON.stringify({ ok: false, error_kind: "turnstile", error: "LTXLib 领链触发人机验证" });
-    }
-    const bodyText = Array.from(document.querySelectorAll(".toast, [role=alert], .hc-err, .quota-dialog, dialog[open]"))
-      .map((el) => String(el.innerText || el.textContent || "").trim())
-      .join(" ");
-    if (/429|dailyquota|quota|配额|今日.*上限|已达上限|次数已用完/i.test(bodyText)) {
-      return JSON.stringify({ ok: false, error_kind: "quota_exceeded", error: bodyText.slice(0, 160) || "LTXLib 今日领链配额已用尽" });
-    }
-    if (/未登录|请先登录|登录已过期|session.*expired|unauthorized/i.test(bodyText)) {
-      return JSON.stringify({ ok: false, error_kind: "cookie_expired", error: bodyText.slice(0, 160) || "LTXLib 登录态已失效" });
-    }
-    await new Promise((r) => setTimeout(r, 300));
-  }
-  return JSON.stringify({ ok: false, error_kind: "timeout", error: "等待 LTXLib 返回链接超时", diag: makeDiag() });
-})()"""
+def clear_crypto_sessions() -> None:
+    """清空内存中的加密会话缓存（供测试或 Cookie 变更时使用）。"""
+    with _crypto_lock:
+        _crypto_sessions.clear()
 
 
-def _build_claim_js(code: str) -> str:
-    return _CLAIM_EVAL_JS.replace("__TARGET_CODE__", json.dumps(code.upper()))
+def _session_cache_key(base: str, ck_hdr: str) -> tuple[str, str]:
+    digest = hashlib.sha256(ck_hdr.encode("utf-8")).hexdigest()[:16]
+    return (base, digest)
 
 
-def _trawl_eval_json(trawl_base: str, sid: str, expression: str, headers: dict) -> dict:
-    r = requests.post(
-        f"{trawl_base}/sessions/{sid}/eval",
-        json={"expression": expression},
-        headers=headers,
-        timeout=TRAWL_TIMEOUT,
-    )
-    if r.status_code != 200:
-        raise RuntimeError(f"trawl eval 返回 HTTP {r.status_code}: {r.text[:200]}")
-    payload = r.json()
-    val = payload.get("value")
-    if isinstance(val, dict):
-        return val
-    if isinstance(val, str) and val.strip():
-        return json.loads(val)
-    return {}
+def _classify_http_error(resp, default_msg: str) -> tuple[str, str]:
+    """统一将 LTXLib 的 HTTP 错误响应归类为明确文案与熔断 error_kind。"""
+    status = int(getattr(resp, "status_code", 0) or 0)
+    payload = _safe_json(resp) or {}
+    reason = str(payload.get("reason") or "").strip()
+    err_text = str(payload.get("error") or payload.get("message") or "").strip()
+    low_body = (getattr(resp, "text", "") or "").lower()
+
+    if status == 429:
+        if reason == "dailyQuotaExceeded":
+            quota = payload.get("quota") if isinstance(payload.get("quota"), dict) else {}
+            limit = quota.get("limit")
+            remaining = quota.get("remaining")
+            extra = f"（上限 {limit}，剩余 {remaining}）" if limit is not None else ""
+            return (err_text or "LTXLib 今日领链配额已用尽") + extra, "quota_exceeded"
+        return err_text or "LTXLib 触发限流（HTTP 429）", "rate_limited"
+
+    if status == 403:
+        if (
+            reason == "verify"
+            or "sitekey" in payload
+            or "turnstile" in low_body
+            or "human-check" in low_body
+        ):
+            return err_text or "LTXLib 触发人机验证，请更新 LTXLib Cookie", "turnstile"
+        return err_text or default_msg, "cookie_expired"
+
+    if status == 401:
+        return err_text or default_msg, "cookie_expired"
+
+    return err_text or default_msg, "http"
 
 
-def _scrape_and_claim(
-    trawl_base: str,
+def _decrypt_encrypted_response(
+    resp,
     sid: str,
-    target_url: str,
-    code: str,
-    cookies: list[dict],
-    headers: dict,
+    rid: str,
+    method: str,
+    path_and_query: str,
+    aes_key: bytes,
 ) -> dict:
-    """在指定 trawl 会话中打开目标页面并尝试提取下载链接。"""
-    r_nav = requests.post(
-        f"{trawl_base}/scrape",
-        json={
-            "url": target_url,
-            "sessionId": sid,
-            "skipHttp": True,
-            "cookies": cookies,
-            "maxTimeout": 30000,
-        },
-        headers=headers,
-        timeout=TRAWL_TIMEOUT,
-    )
-    if r_nav.status_code != 200:
-        return {
-            "ok": False,
-            "link": "",
-            "link_type": "",
-            "title": "",
-            "error": f"trawl 打开页面失败（HTTP {r_nav.status_code}）",
-            "error_kind": "trawl",
-        }
+    """解密 ``application/vnd.ltx.encrypted+json`` 或 ``+bin`` 响应。"""
+    ct = _content_type(resp)
+    if ct == "application/vnd.ltx.encrypted+json":
+        env = resp.json()
+        if (
+            not isinstance(env, dict)
+            or env.get("v") != 1
+            or env.get("sid") != sid
+            or env.get("rid") != rid
+            or env.get("encoding") not in ("identity", "gzip")
+        ):
+            raise ValueError("非法的加密 JSON 响应信封")
+        encoding = str(env["encoding"])
+        iv = _b64u_decode(str(env.get("iv") or ""))
+        if len(iv) != 12:
+            raise ValueError("加密响应 IV 长度异常")
+        ciphertext = _b64u_decode(str(env.get("body") or ""))
+    elif ct == "application/vnd.ltx.encrypted+bin":
+        raw = bytes(getattr(resp, "content", b"") or b"")
+        if len(raw) < 18 or len(raw) > _MAX_ENCRYPTED_BYTES:
+            raise ValueError("加密二进制响应长度异常")
+        if raw[0] != 2 or raw[1] not in (0, 1):
+            raise ValueError("不支持的加密二进制响应版本或编码")
+        encoding = "gzip" if raw[1] == 1 else "identity"
+        iv = raw[2:14]
+        sid_len, rid_len = struct.unpack(">HH", raw[14:18])
+        if sid_len == 0 or sid_len > 128 or rid_len < 16 or rid_len > 128:
+            raise ValueError("加密二进制响应头字段长度异常")
+        header_end = 18 + sid_len + rid_len
+        if header_end + 16 > len(raw):
+            raise ValueError("加密二进制响应体被截断")
+        resp_sid = raw[18 : 18 + sid_len].decode("utf-8")
+        resp_rid = raw[18 + sid_len : header_end].decode("utf-8")
+        if resp_sid != sid or resp_rid != rid:
+            raise ValueError("加密二进制响应会话或请求 ID 不匹配")
+        ciphertext = raw[header_end:]
+    elif ct == "application/json" or not ct:
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+    else:
+        raise ValueError(f"非预期的响应 Content-Type: {ct}")
 
-    state = _trawl_eval_json(
-        trawl_base,
-        sid,
-        "JSON.stringify({hasGate: !!document.querySelector('dialog.gate[open]'), hasTurnstile: !!document.querySelector('.hc-widget, iframe[src*=turnstile]')})",
-        headers,
-    )
-    if state.get("hasTurnstile"):
-        return {
-            "ok": False,
-            "link": "",
-            "link_type": "",
-            "title": "",
-            "error": "LTXLib 触发人机验证，请更新 LTXLib Cookie",
-            "error_kind": "turnstile",
-        }
-    if state.get("hasGate"):
-        r_clk = requests.post(
-            f"{trawl_base}/sessions/{sid}/click",
-            json={"selector": "dialog.gate button.btn.primary"},
-            headers=headers,
-            timeout=TRAWL_TIMEOUT,
-        )
-        if r_clk.status_code != 200:
-            return {
-                "ok": False,
-                "link": "",
-                "link_type": "",
-                "title": "",
-                "error": f"trawl 确认免责声明失败（HTTP {r_clk.status_code}）",
-                "error_kind": "trawl",
-            }
-        time.sleep(1.0)
-
-    res = _trawl_eval_json(trawl_base, sid, _build_claim_js(code), headers)
-    if not res.get("ok"):
-        diag = res.get("diag")
-        if diag:
-            logger.warning(f"🧩 [LTXLib] {code} 页面取链诊断 ({target_url}): {diag}")
-        return {
-            "ok": False,
-            "link": "",
-            "link_type": "",
-            "title": "",
-            "error": str(res.get("error") or "LTXLib 取链失败"),
-            "error_kind": str(res.get("error_kind") or "claim_failed"),
-        }
-    return {
-        "ok": True,
-        "link": str(res.get("link") or "").strip(),
-        "title": str(res.get("title") or "").strip(),
-    }
+    aad = json.dumps(
+        [_CRYPTO_DOMAIN, sid, rid, method.upper(), path_and_query, int(resp.status_code), encoding],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    plaintext = AESGCM(aes_key).decrypt(iv, ciphertext, aad)
+    if encoding == "gzip":
+        plaintext = gzip.decompress(plaintext)
+    decoded = json.loads(plaintext.decode("utf-8"))
+    if not isinstance(decoded, dict):
+        raise ValueError("解密后的响应不是 JSON 对象")
+    return decoded
 
 
-def claim_link(cfg: dict, fanhao: str) -> dict:
-    """阶段 B：通过 Unraid ``trawl`` 会话从 LTXLib 获取目标番号的 ed2k/magnet 链接。"""
-    code = str(fanhao or "").strip().upper()
-    if not code:
-        return {"ok": False, "link": "", "link_type": "", "title": "", "error": "番号为空", "error_kind": "invalid"}
-
+def _negotiate_crypto_session(cfg: dict, *, force_refresh: bool = False) -> dict:
+    """与 LTXLib 协商 ECDH P-256 + HKDF-SHA256 加密会话并缓存。"""
     base = _ltxlib_base(cfg)
-    trawl_base = _trawl_base(cfg)
     raw_cookie = str(cfg.get("LTXLIB_COOKIE") or "")
     ck_info = parse_cookie_info(raw_cookie)
     if ck_info["status"] == "missing":
-        return {
-            "ok": False,
-            "link": "",
-            "link_type": "",
-            "title": "",
-            "error": "未配置 LTXLib Cookie",
-            "error_kind": "cookie_expired",
-        }
+        return {"ok": False, "error": "未配置 LTXLib Cookie", "error_kind": "cookie_expired"}
     if ck_info["status"] == "expired":
         return {
             "ok": False,
-            "link": "",
-            "link_type": "",
-            "title": "",
             "error": f"LTXLib {ck_info['summary']}，请更新 Cookie",
             "error_kind": "cookie_expired",
         }
 
-    headers = _trawl_headers(cfg)
-    cookies = trawl_cookies(raw_cookie, base)
-    sid = ""
+    ck_hdr = cookie_header(raw_cookie)
+    cache_key = _session_cache_key(base, ck_hdr)
+    now_ms = int(time.time() * 1000)
+
+    if not force_refresh:
+        with _crypto_lock:
+            cached = _crypto_sessions.get(cache_key)
+            if cached and int(cached.get("expires_at_ms") or 0) > now_ms + _SESSION_REFRESH_MARGIN_MS:
+                return {"ok": True, "session": cached, "reused": True}
+
+    priv_key = ec.generate_private_key(ec.SECP256R1())
+    pub_bytes = priv_key.public_key().public_bytes(
+        serialization.Encoding.X962,
+        serialization.PublicFormat.UncompressedPoint,
+    )
+    headers = {
+        "User-Agent": DEFAULT_UA,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Origin": base,
+        "Referer": f"{base}/",
+        "Cookie": ck_hdr,
+    }
     try:
-        rs = requests.post(
-            f"{trawl_base}/sessions",
-            json={"keepPage": True},
+        r = requests.post(
+            f"{base}{_CRYPTO_SESSION_PATH}",
+            json={"v": 1, "publicKey": _b64u_encode(pub_bytes)},
             headers=headers,
-            timeout=TRAWL_TIMEOUT,
+            timeout=HTTP_TIMEOUT,
         )
-        if rs.status_code not in (200, 201):
-            return {
-                "ok": False,
-                "link": "",
-                "link_type": "",
-                "title": "",
-                "error": f"trawl 创建会话失败（HTTP {rs.status_code}）",
-                "error_kind": "trawl",
-            }
-        sid = str((rs.json() or {}).get("id") or "").strip()
-        if not sid:
-            return {
-                "ok": False,
-                "link": "",
-                "link_type": "",
-                "title": "",
-                "error": "trawl 未返回会话 ID",
-                "error_kind": "trawl",
-            }
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"LTXLib 加密会话连接失败: {e}", "error_kind": "network"}
 
-        encoded = quote(code, safe="-_.")
-        detail_url = f"{base}/movie/{encoded}"
-        res = _scrape_and_claim(trawl_base, sid, detail_url, code, cookies, headers)
-        if not res.get("ok") and res.get("error_kind") == "not_found":
-            search_url = f"{base}/?q={encoded}&status=ok"
-            logger.info(f"🧩 [LTXLib] {code} 详情页未定位到复制按钮，回退搜索页重试：{search_url}")
-            res = _scrape_and_claim(trawl_base, sid, search_url, code, cookies, headers)
+    if r.status_code != 200:
+        err_msg, err_kind = _classify_http_error(r, f"LTXLib 加密会话协商失败（HTTP {r.status_code}）")
+        return {"ok": False, "error": err_msg, "error_kind": err_kind}
 
-        if not res.get("ok"):
-            return res
+    payload = _safe_json(r) or {}
+    sid = str(payload.get("sid") or "").strip()
+    expires_at_ms = payload.get("expiresAt")
+    if (
+        payload.get("v") != 1
+        or not sid
+        or not isinstance(expires_at_ms, (int, float))
+        or expires_at_ms <= now_ms
+    ):
+        return {"ok": False, "error": "LTXLib 加密会话响应无效", "error_kind": "crypto"}
 
-        raw_link = str(res.get("link") or "").strip()
-        if raw_link.lower().startswith("ed2k://"):
-            link = javdb_crawler.optimize_ed2k(raw_link)
-            link_type = "ed2k"
-        elif raw_link.lower().startswith("magnet:"):
-            link = raw_link
-            link_type = "magnet"
-        else:
-            return {
-                "ok": False,
-                "link": "",
-                "link_type": "",
-                "title": "",
-                "error": "LTXLib 返回的链接格式不受支持",
-                "error_kind": "invalid_link",
-            }
+    try:
+        srv_pub_bytes = _b64u_decode(str(payload.get("publicKey") or ""))
+        salt_bytes = _b64u_decode(str(payload.get("salt") or ""))
+        if len(srv_pub_bytes) != 65 or len(salt_bytes) != 32:
+            return {"ok": False, "error": "LTXLib 加密会话密钥参数长度异常", "error_kind": "crypto"}
+        srv_pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), srv_pub_bytes)
+        shared_secret = priv_key.exchange(ec.ECDH(), srv_pub)
+        aes_key = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=salt_bytes,
+            info=f"{_CRYPTO_DOMAIN}:{sid}".encode("utf-8"),
+        ).derive(shared_secret)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": f"LTXLib 会话密钥派生失败: {e}", "error_kind": "crypto"}
 
+    sess = {
+        "sid": sid,
+        "key": aes_key,
+        "expires_at_ms": int(expires_at_ms),
+        "base": base,
+    }
+    with _crypto_lock:
+        _crypto_sessions[cache_key] = sess
+    return {"ok": True, "session": sess, "reused": False}
+
+
+def _normalize_claimed_link(raw_link: str, title: str = "", quota: dict | None = None) -> dict:
+    text = str(raw_link or "").strip()
+    if text.lower().startswith("ed2k://"):
         return {
             "ok": True,
-            "link": link,
-            "link_type": link_type,
-            "title": str(res.get("title") or "").strip(),
+            "link": javdb_crawler.optimize_ed2k(text),
+            "link_type": "ed2k",
+            "title": title,
+            "quota": quota,
             "error": "",
             "error_kind": "",
         }
-    except Exception as e:  # noqa: BLE001
+    if text.lower().startswith("magnet:"):
         return {
-            "ok": False,
-            "link": "",
-            "link_type": "",
-            "title": "",
-            "error": f"LTXLib 取链异常: {e}",
-            "error_kind": "trawl",
+            "ok": True,
+            "link": text,
+            "link_type": "magnet",
+            "title": title,
+            "quota": quota,
+            "error": "",
+            "error_kind": "",
         }
-    finally:
-        if sid:
-            try:
-                requests.delete(f"{trawl_base}/sessions/{sid}", headers=headers, timeout=10)
-            except Exception:  # noqa: BLE001
-                logger.warning(f"🧩 [LTXLib] 清理 trawl 会话 {sid} 失败（已忽略）")
+    return {
+        "ok": False,
+        "link": "",
+        "link_type": "",
+        "title": title,
+        "quota": quota,
+        "error": "LTXLib 返回的链接格式不受支持",
+        "error_kind": "invalid_link",
+    }
+
+
+def claim_link(cfg: dict, fanhao: str, resource_id: str = "", direct_link: str = "") -> dict:
+    """阶段 B：直连 LTXLib 加密领链接口获取目标番号的 ed2k/magnet 链接。"""
+    code = str(fanhao or "").strip().upper()
+    if not code:
+        return {"ok": False, "link": "", "link_type": "", "title": "", "error": "番号为空", "error_kind": "invalid"}
+
+    if direct_link and re.match(r"^(ed2k://|magnet:)", str(direct_link).strip(), re.IGNORECASE):
+        return _normalize_claimed_link(direct_link)
+
+    base = _ltxlib_base(cfg)
+    raw_cookie = str(cfg.get("LTXLIB_COOKIE") or "")
+    ck_hdr = cookie_header(raw_cookie)
+    cache_key = _session_cache_key(base, ck_hdr)
+    res_id = str(resource_id or "").strip()
+
+    item_req = {"code": code}
+    if res_id:
+        item_req["resourceId"] = res_id
+
+    for attempt in range(2):
+        sess_res = _negotiate_crypto_session(cfg, force_refresh=(attempt > 0))
+        if not sess_res.get("ok"):
+            return {
+                "ok": False,
+                "link": "",
+                "link_type": "",
+                "title": "",
+                "error": str(sess_res.get("error") or "LTXLib 会话协商失败"),
+                "error_kind": str(sess_res.get("error_kind") or "crypto"),
+            }
+        sess = sess_res["session"]
+        rid = _b64u_encode(os.urandom(16))
+        headers = {
+            "User-Agent": DEFAULT_UA,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Origin": base,
+            "Referer": f"{base}/",
+            "Cookie": ck_hdr,
+            _SESSION_HEADER: sess["sid"],
+            _REQUEST_HEADER: rid,
+        }
+        try:
+            r = requests.post(
+                f"{base}{_CLAIM_PATH}",
+                json={"items": [item_req]},
+                headers=headers,
+                timeout=HTTP_TIMEOUT,
+            )
+        except Exception as e:  # noqa: BLE001
+            return {
+                "ok": False,
+                "link": "",
+                "link_type": "",
+                "title": "",
+                "error": f"LTXLib 领链连接失败: {e}",
+                "error_kind": "network",
+            }
+
+        if r.status_code == 428 and attempt == 0:
+            body_428 = _safe_json(r) or {}
+            if body_428.get("reason") == "cryptoSession":
+                with _crypto_lock:
+                    if _crypto_sessions.get(cache_key) is sess:
+                        _crypto_sessions.pop(cache_key, None)
+                continue
+
+        if r.status_code != 200:
+            err_msg, err_kind = _classify_http_error(r, f"LTXLib 领链失败（HTTP {r.status_code}）")
+            return {
+                "ok": False,
+                "link": "",
+                "link_type": "",
+                "title": "",
+                "error": err_msg,
+                "error_kind": err_kind,
+            }
+
+        try:
+            payload = _decrypt_encrypted_response(r, sess["sid"], rid, "POST", _CLAIM_PATH, sess["key"])
+        except Exception as e:  # noqa: BLE001
+            return {
+                "ok": False,
+                "link": "",
+                "link_type": "",
+                "title": "",
+                "error": f"LTXLib 领链响应解密失败: {e}",
+                "error_kind": "crypto",
+            }
+
+        quota = payload.get("quota") if isinstance(payload.get("quota"), dict) else None
+        results = payload.get("results") or []
+        picked = None
+        if res_id:
+            for entry in results:
+                if (
+                    isinstance(entry, dict)
+                    and str(entry.get("code") or "").strip().upper() == code
+                    and str(entry.get("resourceId") or "").strip() == res_id
+                    and entry.get("link")
+                ):
+                    picked = entry
+                    break
+        if picked is None:
+            for entry in results:
+                if (
+                    isinstance(entry, dict)
+                    and str(entry.get("code") or "").strip().upper() == code
+                    and entry.get("link")
+                ):
+                    picked = entry
+                    break
+
+        if not picked:
+            return {
+                "ok": False,
+                "link": "",
+                "link_type": "",
+                "title": "",
+                "quota": quota,
+                "error": str(payload.get("error") or "LTXLib 未返回可用下载链接"),
+                "error_kind": "not_found",
+            }
+
+        return _normalize_claimed_link(
+            str(picked.get("link") or ""),
+            title=str(picked.get("name") or "").strip(),
+            quota=quota,
+        )
+
+    return {
+        "ok": False,
+        "link": "",
+        "link_type": "",
+        "title": "",
+        "error": "LTXLib 加密会话重试耗尽",
+        "error_kind": "crypto",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -891,8 +939,7 @@ def submit_to_cd2(cfg: dict, link: str) -> tuple[bool, str, str]:
 
 
 def selftest(cfg: dict) -> dict:
-    """自检 Trawl、Cookie 有效期、LTXLib 元数据连通性与 CD2 离线目录。"""
-    trawl_base = _trawl_base(cfg)
+    """自检 Cookie 有效期、LTXLib 元数据连通性、加密会话握手（零配额消耗）与 CD2 离线目录。"""
     ck_info = parse_cookie_info(str(cfg.get("LTXLIB_COOKIE") or ""))
     cd2_cfg, cd2_source = resolve_cd2_config(cfg)
 
@@ -901,8 +948,8 @@ def selftest(cfg: dict) -> dict:
         "skipped": False,
         "ok": False,
         "cookie": ck_info,
-        "trawl": {"ok": False, "error": "", "base": trawl_base},
         "site": {"ok": False, "error": "", "found": False},
+        "session": {"ok": False, "error": ""},
         "cd2": {
             "ok": False,
             "error": "",
@@ -911,32 +958,20 @@ def selftest(cfg: dict) -> dict:
         },
     }
 
-    # 1. Trawl /health
-    try:
-        rt = requests.get(f"{trawl_base}/health", headers=_trawl_headers(cfg), timeout=10)
-        if rt.status_code == 200:
-            data = rt.json() if "json" in (rt.headers.get("Content-Type") or "").lower() else {}
-            pool = data.get("pool") or {}
-            out["trawl"].update(
-                {
-                    "ok": True,
-                    "status": data.get("status") or "ok",
-                    "available": pool.get("available"),
-                    "total": pool.get("total"),
-                }
-            )
-        else:
-            out["trawl"]["error"] = f"HTTP {rt.status_code}"
-    except Exception as e:  # noqa: BLE001
-        out["trawl"]["error"] = f"连接失败: {e}"
-
-    # 2. LTXLib 阶段 A 试探（不消耗领链配额）
+    # 1. LTXLib 阶段 A 试探（不消耗领链配额）
     probe = lookup_fanhao(cfg, "SNIS-614")
     out["site"] = {
         "ok": bool(probe.get("ok")),
         "found": bool(probe.get("found")),
         "size_label": probe.get("size_label") or "",
         "error": probe.get("error") or "",
+    }
+
+    # 2. 加密会话握手试探（不消耗领链配额）
+    sess_res = _negotiate_crypto_session(cfg, force_refresh=True)
+    out["session"] = {
+        "ok": bool(sess_res.get("ok")),
+        "error": str(sess_res.get("error") or ""),
     }
 
     # 3. CD2 离线目录检查（只验 API 与目标目录，不强制容器本地挂载权限）
@@ -960,5 +995,5 @@ def selftest(cfg: dict) -> dict:
         except Exception as e:  # noqa: BLE001
             out["cd2"]["error"] = f"CD2 连接失败: {e}"
 
-    out["ok"] = bool(out["trawl"]["ok"] and out["site"]["ok"] and out["cd2"]["ok"])
+    out["ok"] = bool(out["site"]["ok"] and out["session"]["ok"] and out["cd2"]["ok"])
     return out

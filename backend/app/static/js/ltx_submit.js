@@ -224,6 +224,15 @@
       dailyBadge.textContent = `今日 ${ds}/${dl}` + (wk.auto_stopped_by_limit ? " (已停)" : "");
       dailyBadge.className = "ltx-badge" + (wk.daily_limit_reached ? " warn" : "");
     }
+    const offDailyBadge = $("ltxs-offline-daily-badge");
+    if (offDailyBadge) {
+      const osCnt = wk.daily_offlined || 0;
+      const ol = Number(wk.daily_offline_limit || 0);
+      offDailyBadge.textContent = ol > 0
+        ? `今日离线 ${osCnt}/${ol}` + (wk.stopped_by_offline_limit ? " (已停)" : "")
+        : `今日离线 ${osCnt}/不限`;
+      offDailyBadge.className = "ltx-badge" + (wk.daily_offline_limit_reached ? " warn" : "");
+    }
     const fhBadge = $("ltxs-fanhao-badge");
     if (fhBadge) {
       const fs = st.fanhaoStats || {};
@@ -253,6 +262,9 @@
     if (alertEl) {
       if (st.paused) {
         alertEl.textContent = "⛔ 队列已暂停：" + (wk.circuit_reason || "手动暂停");
+        alertEl.hidden = false;
+      } else if (wk.stopped_by_offline_limit) {
+        alertEl.textContent = `🛑 已达今日离线上限（${wk.daily_offlined || 0}/${wk.daily_offline_limit || 0}），离线抽帧与巡检已自动停止；次日零点自动恢复，或调高上限（0 为不限）保存后继续。`;
         alertEl.hidden = false;
       } else if (wk.auto_stopped_by_limit) {
         alertEl.textContent = `🛑 已达今日投稿上限（${wk.daily_submitted || 0}/${wk.daily_limit || 30}），全自动投稿已自动停止；次日零点自动恢复，或调高上限保存后继续。`;
@@ -585,6 +597,7 @@
       STEP_DELAY_MAX: Number(($("ltxs-delay-max") && $("ltxs-delay-max").value) || 3.0),
       SUBMIT_GAP_SEC: Number(($("ltxs-submit-gap") && $("ltxs-submit-gap").value) || 20),
       DAILY_LIMIT: Number(($("ltxs-daily-limit") && $("ltxs-daily-limit").value) || 30),
+      DAILY_OFFLINE_LIMIT: Math.max(0, Number(($("ltxs-daily-offline-limit") && $("ltxs-daily-offline-limit").value) || 0) || 0),
       DRY_RUN: !!($("ltxs-dry-run") && $("ltxs-dry-run").checked),
       SUBMIT_MODE: ($("ltxs-submit-mode") && $("ltxs-submit-mode").value) || "manual",
       VLM_API_BASE: ($("ltxs-vlm-base") && $("ltxs-vlm-base").value.trim()) || "",
@@ -624,6 +637,7 @@
     setVal("ltxs-delay-max", c.STEP_DELAY_MAX);
     setVal("ltxs-submit-gap", c.SUBMIT_GAP_SEC);
     setVal("ltxs-daily-limit", c.DAILY_LIMIT);
+    setVal("ltxs-daily-offline-limit", c.DAILY_OFFLINE_LIMIT != null ? c.DAILY_OFFLINE_LIMIT : 0);
     setChk("ltxs-dry-run", c.DRY_RUN);
     setVal("ltxs-submit-mode", c.SUBMIT_MODE || "manual");
     setVal("ltxs-vlm-base", c.VLM_API_BASE);

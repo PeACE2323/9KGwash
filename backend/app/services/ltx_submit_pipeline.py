@@ -45,6 +45,7 @@ _runtime: dict = {
     "last_crawl_at": 0.0,
     "last_crawl_result": None,
     "limit_logged_date": "",
+    "offline_limit_logged_date": "",
 }
 
 
@@ -64,6 +65,7 @@ def worker_status() -> dict:
     paused, reason = ltx_submit_store.is_paused()
     cfg = ltx_submit_store.current_submit_config()
     limit_hit, submitted_cnt, daily_limit = ltx_submit_store.is_daily_limit_reached(cfg)
+    offline_hit, offlined_cnt, offline_limit = ltx_submit_store.is_daily_offline_limit_reached(cfg)
     is_auto = str(cfg.get("SUBMIT_MODE") or "manual").strip().lower() == "auto"
     snap["thread_running"] = bool(_worker_thread and _worker_thread.is_alive())
     snap["crawl_active"] = _has_active_crawl()
@@ -73,6 +75,10 @@ def worker_status() -> dict:
     snap["daily_limit"] = daily_limit
     snap["daily_limit_reached"] = bool(limit_hit)
     snap["auto_stopped_by_limit"] = bool(is_auto and limit_hit)
+    snap["daily_offlined"] = offlined_cnt
+    snap["daily_offline_limit"] = offline_limit
+    snap["daily_offline_limit_reached"] = bool(offline_hit)
+    snap["stopped_by_offline_limit"] = bool(offline_hit)
     return snap
 
 
@@ -200,6 +206,15 @@ def _process_check(item: dict, cfg: dict) -> bool:
 
 
 def _process_preview(item: dict, cfg: dict) -> bool:
+    offline_hit, offlined_cnt, offline_limit = ltx_submit_store.is_daily_offline_limit_reached(cfg)
+    if offline_hit:
+        _set_runtime(
+            action=f"已达今日离线上限（{offlined_cnt}/{offline_limit}），已自动停止巡检",
+            current_id="",
+            current_fanhao="",
+        )
+        return False
+
     iid = item["id"]
     fh = item.get("fanhao") or iid[:8]
     off_dir = str(cfg.get("CD2_OFFLINE_DIR") or "").strip()
@@ -222,6 +237,16 @@ def _process_preview(item: dict, cfg: dict) -> bool:
                 error=f"CD2 提交离线失败：{add_res.get('error_message') or '未知错误'}",
             )
             return True
+
+        new_offlined = ltx_submit_store.inc_daily_offlined()
+        if offline_limit > 0 and new_offlined >= offline_limit:
+            if _has_active_crawl():
+                stop_crawl(f"已达今日离线上限（{new_offlined}/{offline_limit}），自动结束本轮巡检")
+            today = time.strftime("%Y-%m-%d")
+            _set_runtime(offline_limit_logged_date=today)
+            logger.info(
+                f"📮 [投稿] 已达今日离线上限（{new_offlined}/{offline_limit}），离线抽帧与巡检已自动停止，次日自动恢复（或调高上限保存后继续）。"
+            )
 
         wait_sec = int(cfg.get("OFFLINE_WAIT_SECONDS") or 180)
         local_file, ferr = frame_probe.find_offline_file(
@@ -402,6 +427,27 @@ def _worker_tick() -> bool:
         _set_runtime(action="等待 Telegram 登录后投稿", current_id="", current_fanhao="")
         return False
 
+    # 1.5) 每日离线上限（手动与全自动模式均生效）：已入队投稿仍可完成，但停止后续离线/查重/巡检
+    offline_hit, offlined_cnt, offline_limit = ltx_submit_store.is_daily_offline_limit_reached(cfg)
+    if offline_hit:
+        if _has_active_crawl():
+            stop_crawl(f"已达今日离线上限（{offlined_cnt}/{offline_limit}），自动结束本轮巡检")
+        today = time.strftime("%Y-%m-%d")
+        with _status_lock:
+            logged_off_date = str(_runtime.get("offline_limit_logged_date") or "")
+        if logged_off_date != today:
+            _set_runtime(offline_limit_logged_date=today)
+            logger.info(
+                f"📮 [投稿] 已达今日离线上限（{offlined_cnt}/{offline_limit}），离线抽帧与巡检已自动停止，次日自动恢复（或调高上限保存后继续）。"
+            )
+        _set_runtime(
+            action=f"已达今日离线上限（{offlined_cnt}/{offline_limit}），已自动停止巡检",
+            current_id="",
+            current_fanhao="",
+        )
+        return False
+    _set_runtime(offline_limit_logged_date="")
+
     # 2) 再消化 need_preview（完成转存、抽帧、识图后再查重或抓取下一条）
     nxt_prev = ltx_submit_store.pop_next_by_status("need_preview")
     if nxt_prev:
@@ -506,6 +552,9 @@ def trigger_crawl_async(
     if paused:
         return False, "队列已暂停，请先点击恢复"
     cfg = ltx_submit_store.current_submit_config()
+    offline_hit, offlined_cnt, offline_limit = ltx_submit_store.is_daily_offline_limit_reached(cfg)
+    if offline_hit:
+        return False, f"已达今日离线上限（{offlined_cnt}/{offline_limit}），请次日再巡检或调高上限"
     with _crawl_lock:
         if _crawl_session is not None and not _crawl_session.done:
             return False, "已有巡检任务正在运行（单条串行处理中）"

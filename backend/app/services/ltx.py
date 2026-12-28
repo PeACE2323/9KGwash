@@ -1308,9 +1308,15 @@ def is_ltxlib_enabled(cfg: dict, lib: dict | None = None) -> bool:
     return True
 
 
-def _submit_ltxlib_candidate(cfg: dict, key: str) -> dict:
-    """阶段 B：通过 trawl 取链并推送到 CD2 指定离线目录。"""
-    claim = ltxlib_client.claim_link(cfg, key)
+def _submit_ltxlib_candidate(
+    cfg: dict,
+    key: str,
+    *,
+    resource_id: str = "",
+    direct_link: str = "",
+) -> dict:
+    """阶段 B：直连 LTXLib 加密接口取链并推送到 CD2 指定离线目录。"""
+    claim = ltxlib_client.claim_link(cfg, key, resource_id=resource_id, direct_link=direct_link)
     if not claim.get("ok"):
         err = str(claim.get("error") or "LTXLib 取链失败")
         return {
@@ -1686,12 +1692,17 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
                 details.append({"fanhao": key, "title": cand["title"], "state": "找到资源（超出单次上限）", "note": lb_title})
                 continue
             if dry_run:
-                logger.info(f"   [-] 🧪 [模拟] [LTXLib] 将通过 trawl 取链并推送 CD2: {key} {lb_title}")
+                logger.info(f"   [-] 🧪 [模拟] [LTXLib] 将从 LTXLib 取链并推送 CD2: {key} {lb_title}")
                 details.append({"fanhao": key, "title": cand["title"], "state": "模拟提交（LTXLib）", "note": lb_title})
                 ltx_store.upsert_item(key, download_state="dry_run", download_note=f"模拟 · {lb_note}")
                 continue
 
-            sub = _submit_ltxlib_candidate(cfg, key)
+            sub = _submit_ltxlib_candidate(
+                cfg,
+                key,
+                resource_id=str(probe.get("resource_id") or ""),
+                direct_link=str(probe.get("direct_link") or ""),
+            )
             if sub["ok"]:
                 submitted += 1
                 logger.info(f"   [-] ✅ [下载·LTXLib] {key} {sub['note']} {sub['title'] or lb_title}")
@@ -1928,7 +1939,12 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
                 "note": f"模拟 · {lb_note}",
             }
 
-        sub = _submit_ltxlib_candidate(cfg, key)
+        sub = _submit_ltxlib_candidate(
+            cfg,
+            key,
+            resource_id=str(probe.get("resource_id") or ""),
+            direct_link=str(probe.get("direct_link") or ""),
+        )
         ok = bool(sub["ok"])
         ltx_store.upsert_item(
             key,

@@ -503,6 +503,7 @@
                   <span class="ltx-badge" id="ltxs-mode-badge">演练模式</span>
                   <span class="ltx-badge" id="ltxs-submit-mode-badge">手动投稿</span>
                   <span class="ltx-badge" id="ltxs-daily-badge">今日 0/30</span>
+                  <span class="ltx-badge" id="ltxs-offline-daily-badge">今日离线 0/不限</span>
                   <span class="ltx-badge" id="ltxs-fanhao-badge" title="已持久记录的番号状态（删除列表时默认保留，用于 JavDB 自动跳过）">已记录番号 0</span>
                   <span class="ltx-submit-action-text" id="ltxs-worker-action">空闲</span>
                 </div>
@@ -701,6 +702,10 @@
                     <label class="field">
                       <span>每日投稿上限</span>
                       <input type="number" id="ltxs-daily-limit" min="1" max="500" value="30">
+                    </label>
+                    <label class="field">
+                      <span>每日离线上限（0 表示不限）</span>
+                      <input type="number" id="ltxs-daily-offline-limit" min="0" max="1000" value="0" placeholder="0 表示不限，达上限自动停巡检">
                     </label>
                   </div>
                   <div class="ltx-submit-checks">
@@ -944,7 +949,7 @@
                 <input type="checkbox" id="ltx-ltxlib-enabled">
                 <span>启用 LTXLib 兜底</span>
                 <span class="help-dot" tabindex="0" role="note" aria-label="LTXLib 兜底说明"
-                      data-tip="开启后，仅当 avdb 正常返回无资源且对应媒体库也开启兜底时，才查询 LTXLib。扫描阶段仅查元数据不耗配额；实际下载时经由 Trawl 会话取链并推送到下方 CD2 离线目录。">?</span>
+                      data-tip="开启后，仅当 avdb 正常返回无资源且对应媒体库也开启兜底时，才查询 LTXLib 中已确认的资源（自动跳过待确认）。扫描阶段仅查元数据不耗配额；实际下载时使用 Cookie 直连加密领链并推送到下方 CD2 离线目录。">?</span>
               </label>
               <span class="ltx-badge" id="ltx-ltxlib-cookie-badge">未配置 Cookie</span>
               <span class="ltx-dim" id="ltx-ltxlib-cd2-hint"></span>
@@ -955,8 +960,8 @@
                 <input type="text" id="ltx-ltxlib-base" placeholder="https://ltxlib.dpdns.org">
               </label>
               <label class="field">
-                <span>Trawl 地址</span>
-                <input type="text" id="ltx-trawl-base" placeholder="http://192.168.6.2:8191">
+                <span>LTXLib 请求间隔（秒）</span>
+                <input type="text" id="ltx-ltxlib-gap" placeholder="1">
               </label>
               <label class="field">
                 <span>LTXLib Cookie</span>
@@ -964,17 +969,9 @@
                 <small class="field-hint">自动提取 <code>ltx_c</code> / <code>ltx_pass</code> / <code>ltx_u</code> 并解析剩余有效期；遇过期、配额上限或人机验证自动熔断提醒。</small>
               </label>
               <label class="field">
-                <span>Trawl API Key（可选）</span>
-                <input type="password" id="ltx-trawl-api-key" autocomplete="off" placeholder="未启用鉴权可留空">
-              </label>
-              <label class="field">
                 <span>CD2 离线保存目录</span>
                 <input type="text" id="ltx-ltxlib-cd2-dir" placeholder="如 /115open/9KG/洗版">
                 <small class="field-hint">请填写含 CD2 根目录云盘名的完整逻辑路径，兜底获取的磁力/ED2K 会直接推送到此目录。</small>
-              </label>
-              <label class="field">
-                <span>LTXLib 请求间隔（秒）</span>
-                <input type="text" id="ltx-ltxlib-gap" placeholder="1">
               </label>
             </div>
             <details class="ltx-cd2-override">

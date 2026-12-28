@@ -94,6 +94,7 @@ DEFAULT_SUBMIT_CONFIG = {
     "STEP_DELAY_MAX": 3.0,
     "SUBMIT_GAP_SEC": 20,
     "DAILY_LIMIT": 30,
+    "DAILY_OFFLINE_LIMIT": 0,
 }
 
 _lock = threading.RLock()
@@ -255,6 +256,7 @@ def normalize_submit_config(raw: dict) -> dict:
     out["STEP_DELAY_MAX"] = dmax
     out["SUBMIT_GAP_SEC"] = _clamp_int(out.get("SUBMIT_GAP_SEC"), 20, 0, 600)
     out["DAILY_LIMIT"] = _clamp_int(out.get("DAILY_LIMIT"), 30, 1, 500)
+    out["DAILY_OFFLINE_LIMIT"] = _clamp_int(out.get("DAILY_OFFLINE_LIMIT"), 0, 0, 1000)
     return out
 
 
@@ -308,7 +310,7 @@ def _empty_state() -> dict:
         "items": {},
         "seen_javdb": {},
         "fanhao_records": {},
-        "daily": {"date": time.strftime("%Y-%m-%d"), "submitted": 0},
+        "daily": {"date": time.strftime("%Y-%m-%d"), "submitted": 0, "offlined": 0},
         "paused": False,
         "circuit_reason": "",
         "sched": {},
@@ -441,6 +443,7 @@ def _ensure_state_loaded_locked() -> dict:
             st["daily"] = {
                 "date": str(raw["daily"].get("date") or time.strftime("%Y-%m-%d")),
                 "submitted": int(raw["daily"].get("submitted") or 0),
+                "offlined": int(raw["daily"].get("offlined") or 0),
             }
         st["paused"] = bool(raw.get("paused", False))
         st["circuit_reason"] = str(raw.get("circuit_reason") or "")
@@ -907,12 +910,36 @@ def fanhao_stats() -> dict:
         return _fanhao_stats_from_records(st.get("fanhao_records") or {})
 
 
+def _ensure_daily_today_locked(st: dict) -> tuple[dict, bool]:
+    """确保 ``daily`` 计数器对应当天；跨天时同步清零 submitted 与 offlined。"""
+    today = time.strftime("%Y-%m-%d")
+    daily = st.setdefault("daily", {"date": today, "submitted": 0, "offlined": 0})
+    if daily.get("date") != today:
+        daily["date"] = today
+        daily["submitted"] = 0
+        daily["offlined"] = 0
+        return daily, True
+    if "offlined" not in daily:
+        daily["offlined"] = 0
+    if "submitted" not in daily:
+        daily["submitted"] = 0
+    return daily, False
+
+
 def is_daily_limit_reached(cfg: dict | None = None) -> tuple[bool, int, int]:
     """返回 ``(reached, submitted_today, daily_limit)``，并保证跨天自动清零。"""
     conf = cfg if isinstance(cfg, dict) else current_submit_config()
     limit = _clamp_int(conf.get("DAILY_LIMIT"), 30, 1, 500)
     submitted = daily_submitted_count()
     return (submitted >= limit, submitted, limit)
+
+
+def is_daily_offline_limit_reached(cfg: dict | None = None) -> tuple[bool, int, int]:
+    """返回 ``(reached, offlined_today, offline_limit)``；``offline_limit == 0`` 表示不限。"""
+    conf = cfg if isinstance(cfg, dict) else current_submit_config()
+    limit = _clamp_int(conf.get("DAILY_OFFLINE_LIMIT"), 0, 0, 1000)
+    offlined = daily_offlined_count()
+    return ((limit > 0 and offlined >= limit), offlined, limit)
 
 
 def is_javdb_seen(javdb_id: str) -> bool:
@@ -935,28 +962,39 @@ def mark_javdb_seen(javdb_id: str) -> None:
 
 
 def daily_submitted_count() -> int:
-    today = time.strftime("%Y-%m-%d")
     with _lock:
         st = _ensure_state_loaded_locked()
-        daily = st.setdefault("daily", {"date": today, "submitted": 0})
-        if daily.get("date") != today:
-            daily["date"] = today
-            daily["submitted"] = 0
+        daily, reset = _ensure_daily_today_locked(st)
+        if reset:
             _save_state_locked()
         return int(daily.get("submitted") or 0)
 
 
 def inc_daily_submitted() -> int:
-    today = time.strftime("%Y-%m-%d")
     with _lock:
         st = _ensure_state_loaded_locked()
-        daily = st.setdefault("daily", {"date": today, "submitted": 0})
-        if daily.get("date") != today:
-            daily["date"] = today
-            daily["submitted"] = 0
+        daily, _reset = _ensure_daily_today_locked(st)
         daily["submitted"] = int(daily.get("submitted") or 0) + 1
         _save_state_locked()
         return daily["submitted"]
+
+
+def daily_offlined_count() -> int:
+    with _lock:
+        st = _ensure_state_loaded_locked()
+        daily, reset = _ensure_daily_today_locked(st)
+        if reset:
+            _save_state_locked()
+        return int(daily.get("offlined") or 0)
+
+
+def inc_daily_offlined() -> int:
+    with _lock:
+        st = _ensure_state_loaded_locked()
+        daily, _reset = _ensure_daily_today_locked(st)
+        daily["offlined"] = int(daily.get("offlined") or 0) + 1
+        _save_state_locked()
+        return daily["offlined"]
 
 
 def is_paused() -> tuple[bool, str]:
@@ -1004,6 +1042,12 @@ def _sched_tick() -> None:
         return
     paused, _ = is_paused()
     if paused:
+        return
+    offline_hit, offlined_cnt, offline_limit = is_daily_offline_limit_reached(cfg)
+    if offline_hit:
+        logger.info(
+            f"📮 [投稿] 已达今日离线上限（{offlined_cnt}/{offline_limit}），跳过本轮定时巡检。"
+        )
         return
     if str(cfg.get("SUBMIT_MODE") or "manual").strip().lower() == "auto":
         limit_hit, submitted_cnt, daily_limit = is_daily_limit_reached(cfg)

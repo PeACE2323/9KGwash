@@ -1,23 +1,31 @@
 """LTXLib（ltxlib.dpdns.org）兜底来源单元测试。
 
-全程 Mock HTTP / trawl / CD2，不包含真实 Cookie，不访问外网或内网服务。
+全程 Mock HTTP 与 CD2，不包含真实 Cookie，不访问外网或内网服务。
 覆盖：
   A. Cookie 白名单提取与 ltx_pass 到期时间/剩余天数解析
-  B. 阶段 A 轻量探测（命中/未收录/待补/gated 过期/429/Turnstile）
-  C. 阶段 B trawl 会话取链（成功 ed2k 优化 / 磁力 / 遇 Turnstile 不绕过 / 429 配额熔断 / finally 释放会话）
+  B. 阶段 A 轻量元数据探测（已确认命中/未收录/待补/作品级 pending/资源级 linkPending/多资源混合过滤/gated/429）
+  C. 阶段 B 直连 ECDH P-256 + HKDF-SHA256 + AES-256-GCM 领链（+json/+bin × identity/gzip、会话复用、428 重协商、403 verify、429 dailyQuotaExceeded、resourceId 透传、明文 direct_link 短路）
   D. CD2 配置解析（自动复用频道投稿 CD2 / 独立覆盖）与离线提交
   E. 开关组合（全局总开关 × 单媒体库开关）与严格 avdb 优先原则
-  F. 扫描阶段与模拟运行绝不调 trawl；自动补全与手动下载走完整兜底闭环与熔断
-  G. API 脱敏保存、自检接口、老配置无损兼容与前端 DOM 存在性检查
+  F. 扫描阶段与模拟运行绝不调领链；自动补全与手动下载走完整兜底闭环与熔断
+  G. API 脱敏保存、老配置移除 Trawl 无损兼容、自检接口（site + session + cd2）与前端 DOM 检查
 """
 
 from __future__ import annotations
 
+import base64
+import gzip
 import json
 import os
 import shutil
+import struct
 import sys
 import time
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = os.environ.get("XIBAN_TEST_TMP") or os.path.join(BASE, "tests", "_tmp_ltxlib")
@@ -47,10 +55,9 @@ def check(name: str, cond: bool, detail="") -> None:
         print(f"  FAIL {name}: {detail}")
 
 
-# 构造假 Cookie（完全虚构，非真实凭据）
 def make_cookie(exp_sec: float | None = None, with_user: bool = True, extra: str = "cf_clearance=SHOULD_DROP") -> str:
     ts_ms = int((exp_sec if exp_sec is not None else time.time() + 5 * 86400) * 1000)
-    parts = [f"ltx_c=fakeclient123", f"ltx_pass=fakeid.{ts_ms}.fakesig"]
+    parts = ["ltx_c=fakeclient123", f"ltx_pass=fakeid.{ts_ms}.fakesig"]
     if extra:
         parts.append(extra)
     if with_user:
@@ -58,17 +65,106 @@ def make_cookie(exp_sec: float | None = None, with_user: bool = True, extra: str
     return "; ".join(parts)
 
 
+def b64u(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def b64u_dec(text: str) -> bytes:
+    pad = "=" * ((4 - len(text) % 4) % 4)
+    return base64.urlsafe_b64decode((text + pad).encode("ascii"))
+
+
 class Resp:
-    def __init__(self, status=200, payload=None, text="", headers=None):
+    def __init__(self, status=200, payload=None, text="", content=None, headers=None):
         self.status_code = status
         self._p = payload
-        self.text = text if text else (json.dumps(payload, ensure_ascii=False) if payload is not None else "")
-        self.headers = headers or ({"Content-Type": "application/json"} if payload is not None else {"Content-Type": "text/html"})
+        if content is not None:
+            self.content = content
+            self.text = ""
+        else:
+            self.text = text if text else (json.dumps(payload, ensure_ascii=False) if payload is not None else "")
+            self.content = self.text.encode("utf-8")
+        self.headers = headers or (
+            {"Content-Type": "application/json"} if payload is not None else {"Content-Type": "text/html"}
+        )
 
     def json(self):
         if self._p is None:
             return json.loads(self.text)
         return self._p
+
+
+class FakeCryptoServer:
+    """模拟 LTXLib 的 ECDH P-256 + HKDF-SHA256 + AES-256-GCM 服务端。"""
+
+    def __init__(self):
+        self.sessions: dict[str, bytes] = {}
+        self.session_counter = 0
+
+    def handle_session(self, kw: dict) -> Resp:
+        body = kw.get("json") or {}
+        cli_pub_bytes = b64u_dec(body["publicKey"])
+        cli_pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), cli_pub_bytes)
+        srv_priv = ec.generate_private_key(ec.SECP256R1())
+        srv_pub_bytes = srv_priv.public_key().public_bytes(
+            serialization.Encoding.X962,
+            serialization.PublicFormat.UncompressedPoint,
+        )
+        salt = os.urandom(32)
+        self.session_counter += 1
+        sid = f"srv-sid-{self.session_counter}"
+        shared = srv_priv.exchange(ec.ECDH(), cli_pub)
+        aes_key = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=salt,
+            info=f"ltx-api-response-v1:{sid}".encode("utf-8"),
+        ).derive(shared)
+        self.sessions[sid] = aes_key
+        return Resp(
+            200,
+            {
+                "v": 1,
+                "sid": sid,
+                "publicKey": b64u(srv_pub_bytes),
+                "salt": b64u(salt),
+                "expiresAt": int((time.time() + 600) * 1000),
+                "capabilities": {"transportFormats": ["bin-v2"]},
+            },
+        )
+
+    def encrypt_response(
+        self,
+        kw: dict,
+        payload: dict,
+        *,
+        status: int = 200,
+        fmt: str = "json",
+        encoding: str = "identity",
+        path: str = "/api/resources/claim",
+    ) -> Resp:
+        headers = kw.get("headers") or {}
+        sid = headers["X-LTX-Session"]
+        rid = headers["X-LTX-Request"]
+        aes_key = self.sessions[sid]
+        plain = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if encoding == "gzip":
+            plain = gzip.compress(plain)
+        iv = os.urandom(12)
+        aad = json.dumps(
+            ["ltx-api-response-v1", sid, rid, "POST", path, status, encoding],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        ct = AESGCM(aes_key).encrypt(iv, plain, aad)
+        if fmt == "json":
+            env = {"v": 1, "sid": sid, "rid": rid, "encoding": encoding, "iv": b64u(iv), "body": b64u(ct)}
+            return Resp(status, payload=env, headers={"Content-Type": "application/vnd.ltx.encrypted+json"})
+        sid_b = sid.encode("utf-8")
+        rid_b = rid.encode("utf-8")
+        enc_byte = 1 if encoding == "gzip" else 0
+        raw = bytes([2, enc_byte]) + iv + struct.pack(">HH", len(sid_b), len(rid_b)) + sid_b + rid_b + ct
+        return Resp(status, content=raw, headers={"Content-Type": "application/vnd.ltx.encrypted+bin"})
 
 
 class FakeHTTP:
@@ -105,14 +201,15 @@ class FakeHTTP:
 
 def init_html(payload: dict) -> str:
     return (
-        '<!doctype html><html><body>'
+        "<!doctype html><html><body>"
         f'<script type="application/json" id="__LTX_INIT__">{json.dumps(payload, ensure_ascii=False)}</script>'
-        '</body></html>'
+        "</body></html>"
     )
 
 
 FAKE_LTX = FakeHTTP()
 FAKE_LIB = FakeHTTP()
+CRYPTO_SRV = FakeCryptoServer()
 
 ltx.requests = FAKE_LTX
 ltx.AVDB_GAP = 0
@@ -157,6 +254,9 @@ cd2_client.CD2Client = FakeCD2
 def reset_all():
     FAKE_LTX.reset()
     FAKE_LIB.reset()
+    CRYPTO_SRV.sessions.clear()
+    CRYPTO_SRV.session_counter = 0
+    ltxlib_client.clear_crypto_sessions()
     FakeCD2.calls = []
     FakeCD2.next_result = {"success": True, "error_message": "", "result_file_paths": []}
     FakeCD2.raise_err = None
@@ -179,7 +279,6 @@ def base_ltx_cfg(**over):
             "LTXLIB_FALLBACK_ENABLED": True,
             "LTXLIB_BASE": "https://ltxlib.test",
             "LTXLIB_COOKIE": make_cookie(),
-            "TRAWL_BASE": "http://trawl.test:8191",
             "LTXLIB_CD2_OFFLINE_DIR": "/115open/9KG/LTXFallback",
             "LTXLIB_CD2_BASE": "http://cd2.test:19798",
             "LTXLIB_CD2_USER": "admin",
@@ -197,8 +296,7 @@ raw_ok = make_cookie(exp_sec=NOW_TS + 5 * 86400)
 ck_dict = ltxlib_client.parse_cookie_dict("Cookie: " + raw_ok)
 check("提取白名单 Cookie 字段", set(ck_dict.keys()) == {"ltx_c", "ltx_pass", "ltx_u"}, ck_dict)
 check("剥离 cf_clearance", "cf_clearance" not in ltxlib_client.cookie_header(raw_ok))
-tc = ltxlib_client.trawl_cookies(raw_ok, "https://ltxlib.test")
-check("生成 trawl cookie domain 正确", len(tc) == 3 and all(c["domain"] == "ltxlib.test" for c in tc), tc)
+check("已移除 trawl_cookies 辅助函数", not hasattr(ltxlib_client, "trawl_cookies"))
 
 info_ok = ltxlib_client.parse_cookie_info(raw_ok, now=NOW_TS)
 check("有效 Cookie 状态为 ok", info_ok["status"] == "ok" and info_ok["remaining_days"] == 5.0, info_ok)
@@ -210,13 +308,13 @@ info_miss = ltxlib_client.parse_cookie_info("")
 check("空 Cookie 状态为 missing", info_miss["status"] == "missing", info_miss)
 
 
-print("\n=== B. 阶段 A 轻量元数据探测 ===")
+print("\n=== B. 阶段 A 轻量探测（仅保留已确认资源） ===")
 reset_all()
 cfg = base_ltx_cfg()
 FAKE_LIB.add(
     "GET",
     "https://ltxlib.test/movie/SNIS-614",
-    lambda _u, kw: Resp(
+    lambda _u, _kw: Resp(
         200,
         text=init_html(
             {
@@ -226,7 +324,10 @@ FAKE_LIB.add(
                         {
                             "code": "SNIS-614",
                             "title_zh": "测试中文片名",
+                            "pending": False,
+                            "linkPending": False,
                             "hasLink": True,
+                            "linkId": "res-main",
                             "linkType": "ed2k",
                             "size": 10 * 1024**3,
                             "missing": False,
@@ -239,8 +340,102 @@ FAKE_LIB.add(
     ),
 )
 r_hit = ltxlib_client.lookup_fanhao(cfg, "snis-614")
-check("阶段 A 命中有效资源", r_hit["ok"] and r_hit["found"] and r_hit["size_label"] == "10.00 GB", r_hit)
+check("阶段 A 命中已确认资源并提取 linkId", r_hit["ok"] and r_hit["found"] and r_hit["size_label"] == "10.00 GB" and r_hit["resource_id"] == "res-main", r_hit)
 check("阶段 A 不访问 /api/export 蜜罐", FAKE_LIB.count("GET", "/api/export") == 0)
+
+# 作品级 pending=True 必须跳过
+FAKE_LIB.reset()
+FAKE_LIB.add(
+    "GET",
+    "/movie/PEND-001",
+    lambda _u, _kw: Resp(
+        200,
+        text=init_html(
+            {
+                "gated": False,
+                "firstPage": {"items": [{"code": "PEND-001", "pending": True, "hasLink": True, "linkType": "ed2k"}]},
+            }
+        ),
+    ),
+)
+r_pend_item = ltxlib_client.lookup_fanhao(cfg, "PEND-001")
+check("作品级 pending=True 被过滤", r_pend_item["ok"] and not r_pend_item["found"] and r_pend_item.get("skipped_pending") is True, r_pend_item)
+
+# 资源级 linkPending=True 必须跳过
+FAKE_LIB.reset()
+FAKE_LIB.add(
+    "GET",
+    "/movie/PEND-002",
+    lambda _u, _kw: Resp(
+        200,
+        text=init_html(
+            {
+                "gated": False,
+                "firstPage": {"items": [{"code": "PEND-002", "pending": False, "linkPending": True, "hasLink": True, "linkType": "ed2k"}]},
+            }
+        ),
+    ),
+)
+r_pend_link = ltxlib_client.lookup_fanhao(cfg, "PEND-002")
+check("资源级 linkPending=True 被过滤", r_pend_link["ok"] and not r_pend_link["found"] and r_pend_link.get("skipped_pending") is True, r_pend_link)
+
+# 多资源混合：跳过 pending 子资源，精准选中已确认子资源并保留其 id
+FAKE_LIB.reset()
+FAKE_LIB.add(
+    "GET",
+    "/movie/MULTI-001",
+    lambda _u, _kw: Resp(
+        200,
+        text=init_html(
+            {
+                "gated": False,
+                "firstPage": {
+                    "items": [
+                        {
+                            "code": "MULTI-001",
+                            "pending": False,
+                            "resources": [
+                                {"id": "r-pend", "pending": True, "type": "ed2k", "size": 9 * 1024**3},
+                                {"id": "r-ok", "pending": False, "type": "ed2k", "size": 12 * 1024**3, "name": "MULTI-001.mp4"},
+                            ],
+                        }
+                    ]
+                },
+            }
+        ),
+    ),
+)
+r_multi = ltxlib_client.lookup_fanhao(cfg, "MULTI-001")
+check("多资源混合精准选中已确认子资源", r_multi["ok"] and r_multi["found"] and r_multi["resource_id"] == "r-ok" and r_multi["size_label"] == "12.00 GB", r_multi)
+
+# 多资源全部待确认 -> 未命中
+FAKE_LIB.reset()
+FAKE_LIB.add(
+    "GET",
+    "/movie/MULTI-002",
+    lambda _u, _kw: Resp(
+        200,
+        text=init_html(
+            {
+                "gated": False,
+                "firstPage": {
+                    "items": [
+                        {
+                            "code": "MULTI-002",
+                            "pending": False,
+                            "resources": [
+                                {"id": "r-p1", "pending": True, "type": "ed2k"},
+                                {"id": "r-p2", "pending": True, "type": "magnet"},
+                            ],
+                        }
+                    ]
+                },
+            }
+        ),
+    ),
+)
+r_multi_all_p = ltxlib_client.lookup_fanhao(cfg, "MULTI-002")
+check("多资源全部 pending 时判定未命中", r_multi_all_p["ok"] and not r_multi_all_p["found"] and r_multi_all_p.get("skipped_pending") is True, r_multi_all_p)
 
 FAKE_LIB.reset()
 FAKE_LIB.add(
@@ -262,78 +457,77 @@ r_rate = ltxlib_client.lookup_fanhao(cfg, "RATE-001")
 check("429 判定 rate_limited", not r_rate["ok"] and r_rate["error_kind"] == "rate_limited", r_rate)
 
 
-print("\n=== C. 阶段 B trawl 会话取链 ===")
-reset_all()
+print("\n=== C. 阶段 B 直连 ECDH + AES-256-GCM 领链 ===")
 raw_ed2k = "ed2k://|file|SSNI-644.mp4 LTX|11590455685|EB60F900D952A855C403C81111111111|/"
-eval_seq = [
-    {"value": json.dumps({"hasGate": True, "hasTurnstile": False})},
-    {"value": json.dumps({"ok": True, "link": raw_ed2k, "title": "SSNI-644_LTX.mp4"})},
-]
-FAKE_LIB.add("POST", "/sessions/sid-1/click", lambda _u, _kw: Resp(200, {"status": "ok"}))
-FAKE_LIB.add("POST", "/sessions/sid-1/eval", lambda _u, _kw: Resp(200, eval_seq.pop(0)))
-FAKE_LIB.add("POST", "/sessions", lambda _u, _kw: Resp(201, {"id": "sid-1"}))
-FAKE_LIB.add("POST", "/scrape", lambda _u, _kw: Resp(200, {"statusCode": 200}))
-FAKE_LIB.add("DELETE", "/sessions/sid-1", lambda _u, _kw: Resp(200, {"status": "ok"}))
-res_claim = ltxlib_client.claim_link(cfg, "SSNI-644")
-check("trawl 取链成功并优化 ED2K 文件名", res_claim["ok"] and res_claim["link"] == "ed2k://|file|SSNI-644.mp4|11590455685|EB60F900D952A855C403C81111111111|/", res_claim)
-check("trawl 取链优先使用 /movie/ 详情路径", any("/movie/SSNI-644" in str(c.get("json", {}).get("url", "")) for c in FAKE_LIB.calls if "/scrape" in c["url"]) and FAKE_LIB.count("POST", "/scrape") == 1)
-check("trawl 绝不调用 solveCaptchas", FAKE_LIB.count("POST", "solveCaptcha") == 0)
-check("finally 已删除 trawl 会话", FAKE_LIB.count("DELETE", "/sessions/sid-1") == 1)
+opt_ed2k = "ed2k://|file|SSNI-644.mp4|11590455685|EB60F900D952A855C403C81111111111|/"
 
-# 详情页返回 not_found 时，同一会话回退 /?q={CODE}&status=ok 并取链成功
-reset_all()
-fb_eval_seq = [
-    {"value": json.dumps({"hasGate": False, "hasTurnstile": False})},
-    {"value": json.dumps({"ok": False, "error_kind": "not_found", "error": "页面未找到目标番号卡片", "diag": {"url": "https://ltxlib.test/movie/YRZ-019", "cards": 0}})},
-    {"value": json.dumps({"hasGate": False, "hasTurnstile": False})},
-    {"value": json.dumps({"ok": True, "link": "ed2k://|file|YRZ-019.mp4 LTX|15304534105|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/", "title": "YRZ-019.mp4"})},
-]
-FAKE_LIB.add("POST", "/sessions/sid-fb/eval", lambda _u, _kw: Resp(200, fb_eval_seq.pop(0)))
-FAKE_LIB.add("POST", "/sessions", lambda _u, _kw: Resp(201, {"id": "sid-fb"}))
-FAKE_LIB.add("POST", "/scrape", lambda _u, _kw: Resp(200, {"statusCode": 200}))
-FAKE_LIB.add("DELETE", "/sessions/sid-fb", lambda _u, _kw: Resp(200, {"status": "ok"}))
-res_fb = ltxlib_client.claim_link(cfg, "YRZ-019")
-scrape_urls = [str(c.get("json", {}).get("url", "")) for c in FAKE_LIB.calls if "/scrape" in c["url"]]
-check("详情页 not_found 自动回退搜索页取链成功", res_fb["ok"] and res_fb["link"] == "ed2k://|file|YRZ-019.mp4|15304534105|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/", res_fb)
-check("回退场景恰好调用 2 次 /scrape（先 /movie/ 后 /?q=&status=ok）", len(scrape_urls) == 2 and "/movie/YRZ-019" in scrape_urls[0] and "/?q=YRZ-019&status=ok" in scrape_urls[1], scrape_urls)
-check("回退场景仍仅释放 1 次会话", FAKE_LIB.count("DELETE", "/sessions/sid-fb") == 1)
+# 1) 测试 4 种组合：(+json / +bin) × (identity / gzip)
+for fmt in ("json", "bin"):
+    for enc in ("identity", "gzip"):
+        reset_all()
+        FAKE_LIB.add("POST", "/api/crypto/session", lambda _u, kw: CRYPTO_SRV.handle_session(kw))
 
-# 遇 Turnstile 立即中止并清理会话，且绝不回退
+        def _claim_fn(_u, kw, _fmt=fmt, _enc=enc):
+            items = (kw.get("json") or {}).get("items") or []
+            return CRYPTO_SRV.encrypt_response(
+                kw,
+                {
+                    "results": [{"code": items[0]["code"], "resourceId": items[0].get("resourceId", ""), "link": raw_ed2k, "name": "SSNI-644.mp4"}],
+                    "quota": {"limit": 60, "remaining": 59},
+                },
+                fmt=_fmt,
+                encoding=_enc,
+            )
+
+        FAKE_LIB.add("POST", "/api/resources/claim", _claim_fn)
+        res_c = ltxlib_client.claim_link(cfg, "SSNI-644", resource_id="r-ok")
+        check(
+            f"加密领链 {fmt}/{enc} 成功并优化 ED2K 与透传 resourceId",
+            res_c["ok"]
+            and res_c["link"] == opt_ed2k
+            and (res_c.get("quota") or {}).get("remaining") == 59
+            and any((c.get("json") or {}).get("items") == [{"code": "SSNI-644", "resourceId": "r-ok"}] for c in FAKE_LIB.calls if "/api/resources/claim" in c["url"]),
+            res_c,
+        )
+
+# 2) 会话缓存复用：连续 2 次领链只协商 1 次 /api/crypto/session
+res_c2 = ltxlib_client.claim_link(cfg, "SSNI-644", resource_id="r-ok")
+check("加密会话复用不重复协商", res_c2["ok"] and FAKE_LIB.count("POST", "/api/crypto/session") == 1, FAKE_LIB.calls)
+
+# 3) 428 cryptoSession 自动清除缓存并重协商重试成功
 reset_all()
-FAKE_LIB.add("POST", "/sessions/sid-ts/eval", lambda _u, _kw: Resp(200, {"value": json.dumps({"hasGate": False, "hasTurnstile": True})}))
-FAKE_LIB.add("POST", "/sessions", lambda _u, _kw: Resp(201, {"id": "sid-ts"}))
-FAKE_LIB.add("POST", "/scrape", lambda _u, _kw: Resp(200, {"statusCode": 200}))
-FAKE_LIB.add("DELETE", "/sessions/sid-ts", lambda _u, _kw: Resp(200, {"status": "ok"}))
+FAKE_LIB.add("POST", "/api/crypto/session", lambda _u, kw: CRYPTO_SRV.handle_session(kw))
+_claim_try = [0]
+
+
+def _claim_428(_u, kw):
+    _claim_try[0] += 1
+    if _claim_try[0] == 1:
+        return Resp(428, {"reason": "cryptoSession"})
+    return CRYPTO_SRV.encrypt_response(kw, {"results": [{"code": "RETRY-01", "link": "magnet:?xt=urn:btih:1234567890ABCDEF1234567890ABCDEF12345678"}]})
+
+
+FAKE_LIB.add("POST", "/api/resources/claim", _claim_428)
+res_428 = ltxlib_client.claim_link(cfg, "RETRY-01")
+check("428 cryptoSession 自动重协商重试成功", res_428["ok"] and res_428["link_type"] == "magnet" and FAKE_LIB.count("POST", "/api/crypto/session") == 2, (res_428, FAKE_LIB.calls))
+
+# 4) 403 reason=verify -> turnstile 熔断（绝不绕过）
+reset_all()
+FAKE_LIB.add("POST", "/api/crypto/session", lambda _u, _kw: Resp(403, {"error": "请先完成人机验证", "reason": "verify", "sitekey": "0xFAKE"}))
 res_ts = ltxlib_client.claim_link(cfg, "SSNI-644")
-check("遇 Turnstile 立即中止并返回 turnstile", not res_ts["ok"] and res_ts["error_kind"] == "turnstile", res_ts)
-check("遇 Turnstile 绝不回退搜索页", FAKE_LIB.count("POST", "/scrape") == 1)
-check("遇 Turnstile 仍释放 trawl 会话", FAKE_LIB.count("DELETE", "/sessions/sid-ts") == 1)
-check("遇 Turnstile 不调用 solveCaptchas", FAKE_LIB.count("POST", "solveCaptcha") == 0)
+check("403 reason=verify 返回 turnstile 熔断", not res_ts["ok"] and res_ts["error_kind"] == "turnstile", res_ts)
 
-# 遇 429 配额上限（绝不回退）
+# 5) 429 dailyQuotaExceeded -> quota_exceeded 熔断
 reset_all()
-FAKE_LIB.add(
-    "POST",
-    "/sessions/sid-q/eval",
-    lambda _u, _kw: Resp(
-        200,
-        {"value": json.dumps({"hasGate": False, "hasTurnstile": False})}
-        if FAKE_LIB.count("POST", "/sessions/sid-q/eval") == 1
-        else {"value": json.dumps({"ok": False, "error_kind": "quota_exceeded", "error": "今日配额已用尽"})},
-    ),
-)
-FAKE_LIB.add("POST", "/sessions", lambda _u, _kw: Resp(201, {"id": "sid-q"}))
-FAKE_LIB.add("POST", "/scrape", lambda _u, _kw: Resp(200, {"statusCode": 200}))
-FAKE_LIB.add("DELETE", "/sessions/sid-q", lambda _u, _kw: Resp(200, {"status": "ok"}))
+FAKE_LIB.add("POST", "/api/crypto/session", lambda _u, kw: CRYPTO_SRV.handle_session(kw))
+FAKE_LIB.add("POST", "/api/resources/claim", lambda _u, _kw: Resp(429, {"reason": "dailyQuotaExceeded", "error": "今日配额已用尽", "quota": {"limit": 60, "remaining": 0}}))
 res_q = ltxlib_client.claim_link(cfg, "SSNI-644")
-check("遇配额上限返回 quota_exceeded", not res_q["ok"] and res_q["error_kind"] == "quota_exceeded", res_q)
-check("遇配额上限绝不回退搜索页", FAKE_LIB.count("POST", "/scrape") == 1)
+check("429 dailyQuotaExceeded 返回 quota_exceeded 熔断", not res_q["ok"] and res_q["error_kind"] == "quota_exceeded" and "60" in res_q["error"], res_q)
 
-# 检查生成 JS 含双结构选择器、免责声明自愈、boot 报错与诊断信息
-claim_js = ltxlib_client._build_claim_js("YRZ-019")
-check("claim JS 包含 code-pill / data-code / dialog.gate / .guide-root / guide-skip / .boot[role=alert] / diag", all(
-    tok in claim_js for tok in ("code-pill", "data-code", "dialog.gate", ".guide-root", "guide-skip", ".boot[role=alert]", "diag")
-))
+# 6) direct_link 明文短路：零 API 请求
+reset_all()
+res_direct = ltxlib_client.claim_link(cfg, "SSNI-644", direct_link=raw_ed2k)
+check("direct_link 明文短路不发 HTTP 请求", res_direct["ok"] and res_direct["link"] == opt_ed2k and not FAKE_LIB.calls, (res_direct, FAKE_LIB.calls))
 
 
 print("\n=== D. CD2 配置继承与独立覆盖 ===")
@@ -378,7 +572,6 @@ FAKE_LTX.add(
         },
     ),
 )
-# avdb: AAA-001 有资源；BBB-002 无资源
 FAKE_LTX.add(
     "POST",
     "/api/v1/articles/search",
@@ -396,7 +589,15 @@ FAKE_LIB.add(
                 "gated": False,
                 "firstPage": {
                     "items": [
-                        {"code": "BBB-002", "title_zh": "BBB 兜底", "hasLink": True, "linkType": "ed2k", "size": 5 * 1024**3}
+                        {
+                            "code": "BBB-002",
+                            "title_zh": "BBB 兜底",
+                            "pending": False,
+                            "resources": [
+                                {"id": "r-p", "pending": True, "type": "ed2k"},
+                                {"id": "r-confirmed", "pending": False, "type": "ed2k", "size": 5 * 1024**3},
+                            ],
+                        }
                     ]
                 },
             }
@@ -406,18 +607,18 @@ FAKE_LIB.add(
     else Resp(404, text=""),
 )
 
-# 1) 手动扫描：avdb 有 AAA-001 绝不查 ltxlib；BBB-002 走阶段 A，且绝不调用 trawl
+# 1) 手动扫描：avdb 有 AAA-001 绝不查 ltxlib；BBB-002 走阶段 A，绝不调用领链接口
 scan_res = ltx.run_library_task("lib1", trigger="manual", dry_run=False, mode="full", auto_submit=False)
 check("手动扫描找到 2 个（1 avdb + 1 ltxlib）", scan_res["ok"] and scan_res["found"] == 2 and scan_res["submitted"] == 0, scan_res)
 check("avdb 命中的 AAA-001 绝不请求 ltxlib", FAKE_LIB.count("GET", "/movie/AAA-001") == 0)
 check("avdb 未命中的 BBB-002 触发 ltxlib 阶段 A", FAKE_LIB.count("GET", "/movie/BBB-002") == 1)
-check("手动扫描绝不调用 trawl 取链", FAKE_LIB.count("POST", "/sessions") == 0)
+check("手动扫描绝不调用加密领链", FAKE_LIB.count("POST", "/api/resources/claim") == 0 and FAKE_LIB.count("POST", "/api/crypto/session") == 0)
 it_aaa = ltx_store.get_item("AAA-001")
 it_bbb = ltx_store.get_item("BBB-002")
 check("AAA-001 标记 source_provider=avdb", it_aaa.get("source_provider") == "avdb", it_aaa)
 check("BBB-002 标记 source_provider=ltxlib", it_bbb.get("source_provider") == "ltxlib" and it_bbb.get("source_section") == "LTXLib", it_bbb)
 
-# 2) 单库开关关闭的 lib2：即使 avdb 无资源也不请求 ltxlib
+# 2) 单库开关关闭的 lib2
 FAKE_LIB.reset()
 scan_lib2 = ltx.run_library_task("lib2", trigger="manual", dry_run=False, mode="full", auto_submit=False)
 check("单库关闭兜底时仅命中 avdb 1 个", scan_lib2["ok"] and scan_lib2["found"] == 1, scan_lib2)
@@ -425,12 +626,10 @@ check("单库关闭兜底时零次请求 ltxlib", len(FAKE_LIB.calls) == 0, FAKE
 
 
 print("\n=== F. 真实下载闭环、模拟运行与熔断 ===")
-# BBB-002 刚被 lib2（关闭兜底）扫描过，先确认手动下载尊重单库关闭开关
 FAKE_LIB.reset()
 lib2_dl = ltx.download_by_fanhao("BBB-002", dry_run=False)
 check("单库关闭兜底时手动下载不请求 ltxlib", not lib2_dl["ok"] and len(FAKE_LIB.calls) == 0, lib2_dl)
 
-# 将 BBB-002 切回开启兜底的 lib1
 ltx_store.upsert_item("BBB-002", library_id="lib1", library_name="库1")
 
 # 模拟运行不耗配额
@@ -439,36 +638,82 @@ FakeCD2.calls = []
 FAKE_LIB.add(
     "GET",
     "/movie/BBB-002",
-    lambda _u, _kw: Resp(200, text=init_html({"gated": False, "firstPage": {"items": [{"code": "BBB-002", "title_zh": "BBB 兜底", "hasLink": True, "linkType": "ed2k", "size": 5 * 1024**3}]}})),
+    lambda _u, _kw: Resp(
+        200,
+        text=init_html(
+            {
+                "gated": False,
+                "firstPage": {
+                    "items": [
+                        {
+                            "code": "BBB-002",
+                            "title_zh": "BBB 兜底",
+                            "pending": False,
+                            "resources": [
+                                {"id": "r-p", "pending": True, "type": "ed2k"},
+                                {"id": "r-confirmed", "pending": False, "type": "ed2k", "size": 5 * 1024**3},
+                            ],
+                        }
+                    ]
+                },
+            }
+        ),
+    ),
 )
 dry_res = ltx.download_by_fanhao("BBB-002", dry_run=True)
 check("模拟下载返回 ok 且 provider=ltxlib", dry_res["ok"] and dry_res.get("dry_run") and dry_res.get("provider") == "ltxlib", dry_res)
-check("模拟下载不调 trawl 不推 CD2", FAKE_LIB.count("POST", "/sessions") == 0 and not FakeCD2.calls)
+check("模拟下载不调领链不推 CD2", FAKE_LIB.count("POST", "/api/resources/claim") == 0 and not FakeCD2.calls)
 
-# 真实下载：avdb 无 -> 阶段 A -> trawl 取链 -> CD2 离线提交
+# 真实下载：avdb 无 -> 阶段 A 选中已确认 r-confirmed -> 加密领链透传 resourceId -> CD2 离线提交
 FAKE_LIB.reset()
+CRYPTO_SRV.sessions.clear()
+ltxlib_client.clear_crypto_sessions()
 FakeCD2.calls = []
 FAKE_LIB.add(
     "GET",
     "/movie/BBB-002",
-    lambda _u, _kw: Resp(200, text=init_html({"gated": False, "firstPage": {"items": [{"code": "BBB-002", "title_zh": "BBB 兜底", "hasLink": True, "linkType": "ed2k", "size": 5 * 1024**3}]}})),
+    lambda _u, _kw: Resp(
+        200,
+        text=init_html(
+            {
+                "gated": False,
+                "firstPage": {
+                    "items": [
+                        {
+                            "code": "BBB-002",
+                            "title_zh": "BBB 兜底",
+                            "pending": False,
+                            "resources": [
+                                {"id": "r-p", "pending": True, "type": "ed2k"},
+                                {"id": "r-confirmed", "pending": False, "type": "ed2k", "size": 5 * 1024**3},
+                            ],
+                        }
+                    ]
+                },
+            }
+        ),
+    ),
 )
+FAKE_LIB.add("POST", "/api/crypto/session", lambda _u, kw: CRYPTO_SRV.handle_session(kw))
 FAKE_LIB.add(
     "POST",
-    "/sessions/sid-dl/eval",
-    lambda _u, _kw: Resp(200, {"value": json.dumps({"hasGate": False, "hasTurnstile": False})})
-    if FAKE_LIB.count("POST", "/sessions/sid-dl/eval") == 1
-    else Resp(200, {"value": json.dumps({"ok": True, "link": "ed2k://|file|BBB-002.mp4|5368709120|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/", "title": "BBB-002.mp4"})}),
+    "/api/resources/claim",
+    lambda _u, kw: CRYPTO_SRV.encrypt_response(
+        kw,
+        {"results": [{"code": "BBB-002", "resourceId": "r-confirmed", "link": "ed2k://|file|BBB-002.mp4|5368709120|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/", "name": "BBB-002.mp4"}]},
+    ),
 )
-FAKE_LIB.add("POST", "/sessions", lambda _u, _kw: Resp(201, {"id": "sid-dl"}))
-FAKE_LIB.add("POST", "/scrape", lambda _u, _kw: Resp(200, {"statusCode": 200}))
-FAKE_LIB.add("DELETE", "/sessions/sid-dl", lambda _u, _kw: Resp(200, {"status": "ok"}))
 real_dl = ltx.download_by_fanhao("BBB-002", dry_run=False)
 check("真实下载兜底提交 CD2 成功", real_dl["ok"] and real_dl.get("provider") == "ltxlib" and len(FakeCD2.calls) == 1, (real_dl, FakeCD2.calls))
+check(
+    "真实下载阶段 B 精确透传已确认 resourceId",
+    any((c.get("json") or {}).get("items") == [{"code": "BBB-002", "resourceId": "r-confirmed"}] for c in FAKE_LIB.calls if "/api/resources/claim" in c["url"]),
+    FAKE_LIB.calls,
+)
 check("CD2 收到目标离线目录", FakeCD2.calls[0]["to"] == "/115open/9KG/LTXFallback", FakeCD2.calls[0])
 check("状态落盘 download_state=submitted", ltx_store.get_item("BBB-002").get("download_state") == "submitted")
 
-# 熔断测试：定时扫描遇到首个编号 Cookie 过期，后续编号直接跳过 ltxlib
+# 熔断测试
 FAKE_LTX.reset()
 FAKE_LIB.reset()
 FAKE_LTX.add(
@@ -490,11 +735,18 @@ cb_res = ltx.run_library_task("lib1", trigger="schedule", dry_run=False, mode="f
 check("触发熔断后仅向 ltxlib 发起 1 次请求", cb_res["ok"] and FAKE_LIB.count("GET", "/movie/") == 1, FAKE_LIB.calls)
 
 
-print("\n=== G. API 脱敏保存、自检与前端检查 ===")
+print("\n=== G. API 脱敏保存、老配置无损兼容、自检与前端检查 ===")
 reset_all()
 app = create_app()
 client = app.test_client()
 cookie_val = make_cookie()
+
+# 老配置含 TRAWL_BASE / TRAWL_API_KEY 自动忽略不报错
+legacy_cfg = ltx_store.normalize_ltx_config(
+    {"TRAWL_BASE": "http://old-trawl:8191", "TRAWL_API_KEY": "old-key", "LTXLIB_FALLBACK_ENABLED": True}
+)
+check("normalize_ltx_config 自动丢弃旧 Trawl 字段", "TRAWL_BASE" not in legacy_cfg and "TRAWL_API_KEY" not in legacy_cfg, legacy_cfg)
+
 r_save = client.post(
     "/api/ltx/config",
     json={
@@ -504,34 +756,32 @@ r_save = client.post(
         "AVDB_TOKEN": "a-tok-123456",
         "LTXLIB_FALLBACK_ENABLED": True,
         "LTXLIB_COOKIE": cookie_val,
-        "TRAWL_BASE": "http://trawl.test:8191",
-        "TRAWL_API_KEY": "trawl-secret-9999",
         "LTXLIB_CD2_OFFLINE_DIR": "/115open/洗版",
     },
 )
 d_save = r_save.get_json() or {}
-check("POST /api/ltx/config 保存成功", r_save.status_code == 200 and d_save.get("ok"), d_save)
-check("返回 Cookie 与 Trawl Key 已打码", d_save["config"]["LTXLIB_COOKIE"].startswith("*") and cookie_val not in json.dumps(d_save), d_save["config"]["LTXLIB_COOKIE"])
+check("POST /api/ltx/config 保存成功且不含 Trawl 字段", r_save.status_code == 200 and d_save.get("ok") and "TRAWL_BASE" not in d_save["config"] and "TRAWL_API_KEY" not in d_save["config"], d_save)
+check("返回 Cookie 已打码", d_save["config"]["LTXLIB_COOKIE"].startswith("*") and cookie_val not in json.dumps(d_save), d_save["config"]["LTXLIB_COOKIE"])
 check("返回包含 ltxlib_cookie_info", (d_save.get("ltxlib_cookie_info") or {}).get("status") == "ok", d_save.get("ltxlib_cookie_info"))
 
-# 再次提交空/打码串保留旧值
-r_keep = client.post("/api/ltx/config", json={"LTXLIB_COOKIE": d_save["config"]["LTXLIB_COOKIE"], "TRAWL_API_KEY": ""})
-check("留空/打码保存保留原 Cookie 和 Key", r_keep.status_code == 200 and ltx_store.current_ltx_config()["LTXLIB_COOKIE"] == cookie_val and ltx_store.current_ltx_config()["TRAWL_API_KEY"] == "trawl-secret-9999")
+r_keep = client.post("/api/ltx/config", json={"LTXLIB_COOKIE": d_save["config"]["LTXLIB_COOKIE"]})
+check("留空/打码保存保留原 Cookie", r_keep.status_code == 200 and ltx_store.current_ltx_config()["LTXLIB_COOKIE"] == cookie_val)
 
-# 自检接口
+# 自检接口：校验 site + session + cd2（不再请求 trawl）
 FAKE_LTX.reset()
 FAKE_LIB.reset()
 FAKE_LTX.add("GET", "/Library/MediaFolders", lambda _u, _kw: Resp(200, {"Items": []}))
 FAKE_LTX.add("POST", "/api/v1/articles/search", lambda _u, _kw: Resp(200, {"data": []}))
-FAKE_LIB.add("GET", "http://trawl.test:8191/health", lambda _u, _kw: Resp(200, {"status": "ok", "pool": {"available": 2, "total": 3}}))
-FAKE_LIB.add("GET", "/movie/SNIS-614", lambda _u, _kw: Resp(200, text=init_html({"gated": False, "firstPage": {"items": [{"code": "SNIS-614", "hasLink": True, "linkType": "ed2k", "size": 9 * 1024**3}]}})))
+FAKE_LIB.add("GET", "/movie/SNIS-614", lambda _u, _kw: Resp(200, text=init_html({"gated": False, "firstPage": {"items": [{"code": "SNIS-614", "pending": False, "linkPending": False, "hasLink": True, "linkType": "ed2k", "size": 9 * 1024**3}]}})))
+FAKE_LIB.add("POST", "/api/crypto/session", lambda _u, kw: CRYPTO_SRV.handle_session(kw))
 r_st = client.post("/api/ltx/selftest", json={"LTXLIB_CD2_BASE": "http://cd2.test:19798"})
 d_st = (r_st.get_json() or {}).get("result") or {}
-check("selftest 返回 ltxlib 全部通过", d_st.get("ltxlib", {}).get("ok") is True, d_st.get("ltxlib"))
+check("selftest 返回 ltxlib 全部通过（site + session + cd2，无 trawl）", d_st.get("ltxlib", {}).get("ok") is True and d_st["ltxlib"]["session"]["ok"] is True and "trawl" not in d_st["ltxlib"], d_st.get("ltxlib"))
 
-# 前端 DOM 存在性
+# 前端 DOM 检查
 html = client.get("/").get_data(as_text=True)
-check("HTML 含 LTXLib 总开关与字段", all(tok in html for tok in ('id="ltx-ltxlib-enabled"', 'id="ltx-ltxlib-cookie"', 'id="ltx-trawl-base"', 'id="ltx-ltxlib-cd2-dir"', 'id="ltx-ltxlib-cookie-badge"')))
+check("HTML 含 LTXLib 总开关与字段", all(tok in html for tok in ('id="ltx-ltxlib-enabled"', 'id="ltx-ltxlib-cookie"', 'id="ltx-ltxlib-cd2-dir"', 'id="ltx-ltxlib-cookie-badge"')))
+check("HTML 已移除 Trawl 输入框", 'id="ltx-trawl-base"' not in html and 'id="ltx-trawl-api-key"' not in html)
 check("HTML 进度条数量仍为 3", html.count('class="progress"') == 3, html.count('class="progress"'))
 
 # 老配置无损迁移
