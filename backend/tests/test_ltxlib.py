@@ -99,9 +99,11 @@ class FakeCryptoServer:
 
     def __init__(self):
         self.sessions: dict[str, bytes] = {}
+        self.session_cookies: dict[str, str] = {}
+        self.require_session_cookie = False
         self.session_counter = 0
 
-    def handle_session(self, kw: dict) -> Resp:
+    def handle_session(self, kw: dict, *, set_cookie: bool = False) -> Resp:
         body = kw.get("json") or {}
         cli_pub_bytes = b64u_dec(body["publicKey"])
         cli_pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), cli_pub_bytes)
@@ -121,6 +123,11 @@ class FakeCryptoServer:
             info=f"ltx-api-response-v1:{sid}".encode("utf-8"),
         ).derive(shared)
         self.sessions[sid] = aes_key
+        headers = {"Content-Type": "application/json"}
+        if set_cookie:
+            cs_val = f"cs-{self.session_counter}"
+            self.session_cookies[sid] = cs_val
+            headers["Set-Cookie"] = f"ltx_cs={cs_val}; Path=/; HttpOnly; Secure; SameSite=Lax"
         return Resp(
             200,
             {
@@ -131,6 +138,7 @@ class FakeCryptoServer:
                 "expiresAt": int((time.time() + 600) * 1000),
                 "capabilities": {"transportFormats": ["bin-v2"]},
             },
+            headers=headers,
         )
 
     def encrypt_response(
@@ -141,18 +149,24 @@ class FakeCryptoServer:
         status: int = 200,
         fmt: str = "json",
         encoding: str = "identity",
+        method: str = "POST",
         path: str = "/api/resources/claim",
     ) -> Resp:
         headers = kw.get("headers") or {}
         sid = headers["X-LTX-Session"]
         rid = headers["X-LTX-Request"]
+        if self.require_session_cookie or sid in self.session_cookies:
+            expected_cs = self.session_cookies.get(sid, "")
+            ck_hdr = headers.get("Cookie") or ""
+            if not expected_cs or f"ltx_cs={expected_cs}" not in ck_hdr:
+                return Resp(428, {"error": "请重新建立安全会话", "reason": "cryptoSession"})
         aes_key = self.sessions[sid]
         plain = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         if encoding == "gzip":
             plain = gzip.compress(plain)
         iv = os.urandom(12)
         aad = json.dumps(
-            ["ltx-api-response-v1", sid, rid, "POST", path, status, encoding],
+            ["ltx-api-response-v1", sid, rid, method.upper(), path, status, encoding],
             separators=(",", ":"),
             ensure_ascii=False,
         ).encode("utf-8")
@@ -255,6 +269,8 @@ def reset_all():
     FAKE_LTX.reset()
     FAKE_LIB.reset()
     CRYPTO_SRV.sessions.clear()
+    CRYPTO_SRV.session_cookies.clear()
+    CRYPTO_SRV.require_session_cookie = False
     CRYPTO_SRV.session_counter = 0
     ltxlib_client.clear_crypto_sessions()
     FakeCD2.calls = []
@@ -296,6 +312,14 @@ raw_ok = make_cookie(exp_sec=NOW_TS + 5 * 86400)
 ck_dict = ltxlib_client.parse_cookie_dict("Cookie: " + raw_ok)
 check("提取白名单 Cookie 字段", set(ck_dict.keys()) == {"ltx_c", "ltx_pass", "ltx_u"}, ck_dict)
 check("剥离 cf_clearance", "cf_clearance" not in ltxlib_client.cookie_header(raw_ok))
+ck_extra = ltxlib_client.parse_cookie_dict(
+    raw_ok + "; ltx_cs=sess1; __Host-ltx_bind=bind2; __cf_bm=dropme"
+)
+check(
+    "保留新增 ltx_* 与 __Host-ltx_* 并剥离 cf_clearance/__cf_bm",
+    set(ck_extra.keys()) == {"ltx_c", "ltx_pass", "ltx_u", "ltx_cs", "__Host-ltx_bind"},
+    ck_extra,
+)
 check("已移除 trawl_cookies 辅助函数", not hasattr(ltxlib_client, "trawl_cookies"))
 
 info_ok = ltxlib_client.parse_cookie_info(raw_ok, now=NOW_TS)
@@ -528,6 +552,49 @@ check("429 dailyQuotaExceeded 返回 quota_exceeded 熔断", not res_q["ok"] and
 reset_all()
 res_direct = ltxlib_client.claim_link(cfg, "SSNI-644", direct_link=raw_ed2k)
 check("direct_link 明文短路不发 HTTP 请求", res_direct["ok"] and res_direct["link"] == opt_ed2k and not FAKE_LIB.calls, (res_direct, FAKE_LIB.calls))
+
+# 7) 服务端 Set-Cookie 下发安全会话 Cookie，领链必须自动透传
+reset_all()
+CRYPTO_SRV.require_session_cookie = True
+FAKE_LIB.add("POST", "/api/crypto/session", lambda _u, kw: CRYPTO_SRV.handle_session(kw, set_cookie=True))
+FAKE_LIB.add(
+    "POST",
+    "/api/resources/claim",
+    lambda _u, kw: CRYPTO_SRV.encrypt_response(
+        kw,
+        {"results": [{"code": "CK-001", "link": raw_ed2k, "name": "CK-001.mp4"}]},
+    ),
+)
+res_ck = ltxlib_client.claim_link(cfg, "CK-001")
+check("自动透传 /api/crypto/session 下发的 Set-Cookie 并领链成功", res_ck["ok"] and res_ck["link"] == opt_ed2k, res_ck)
+
+# 8) 验证真实 requests.Session 构造助手的 host-only Cookie 注入与 Set-Cookie 更新无重复
+import requests as real_requests  # noqa: E402
+from email.message import Message as EmailMessage  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+from requests.cookies import extract_cookies_to_jar  # noqa: E402
+
+orig_req_mod = ltxlib_client.requests
+try:
+    ltxlib_client.requests = real_requests
+    hs = ltxlib_client._build_http_session("https://ltxlib.dpdns.org", {"ltx_c": "old_c", "ltx_pass": "p1"})
+    req1 = real_requests.Request("POST", "https://ltxlib.dpdns.org/api/crypto/session").prepare()
+    req1.prepare_cookies(hs.cookies)
+    msg = EmailMessage()
+    msg.add_header("Set-Cookie", "ltx_c=new_c; Path=/; HttpOnly; Secure; SameSite=Lax")
+    msg.add_header("Set-Cookie", "__Host-ltx_cs=sealed123; Path=/; HttpOnly; Secure; SameSite=Lax")
+    extract_cookies_to_jar(hs.cookies, req1, SimpleNamespace(_original_response=SimpleNamespace(msg=msg)))
+    req2 = real_requests.Request("POST", "https://ltxlib.dpdns.org/api/resources/claim").prepare()
+    req2.prepare_cookies(hs.cookies)
+    ck_after = req2.headers.get("Cookie") or ""
+    check(
+        "真实 requests.Session host-only Cookie 更新无重复且接收 __Host-*",
+        "ltx_c=new_c" in ck_after and "old_c" not in ck_after and "__Host-ltx_cs=sealed123" in ck_after and "ltx_pass=p1" in ck_after,
+        ck_after,
+    )
+    hs.close()
+finally:
+    ltxlib_client.requests = orig_req_mod
 
 
 print("\n=== D. CD2 配置继承与独立覆盖 ===")
@@ -767,16 +834,45 @@ check("返回包含 ltxlib_cookie_info", (d_save.get("ltxlib_cookie_info") or {}
 r_keep = client.post("/api/ltx/config", json={"LTXLIB_COOKIE": d_save["config"]["LTXLIB_COOKIE"]})
 check("留空/打码保存保留原 Cookie", r_keep.status_code == 200 and ltx_store.current_ltx_config()["LTXLIB_COOKIE"] == cookie_val)
 
-# 自检接口：校验 site + session + cd2（不再请求 trawl）
+# 自检接口：校验 site + session（握手 + /api/auth/me 端到端解密） + cd2（不再请求 trawl）
 FAKE_LTX.reset()
 FAKE_LIB.reset()
+CRYPTO_SRV.sessions.clear()
+CRYPTO_SRV.session_cookies.clear()
+ltxlib_client.clear_crypto_sessions()
 FAKE_LTX.add("GET", "/Library/MediaFolders", lambda _u, _kw: Resp(200, {"Items": []}))
 FAKE_LTX.add("POST", "/api/v1/articles/search", lambda _u, _kw: Resp(200, {"data": []}))
 FAKE_LIB.add("GET", "/movie/SNIS-614", lambda _u, _kw: Resp(200, text=init_html({"gated": False, "firstPage": {"items": [{"code": "SNIS-614", "pending": False, "linkPending": False, "hasLink": True, "linkType": "ed2k", "size": 9 * 1024**3}]}})))
-FAKE_LIB.add("POST", "/api/crypto/session", lambda _u, kw: CRYPTO_SRV.handle_session(kw))
+FAKE_LIB.add("POST", "/api/crypto/session", lambda _u, kw: CRYPTO_SRV.handle_session(kw, set_cookie=True))
+FAKE_LIB.add("GET", "/api/auth/me", lambda _u, kw: CRYPTO_SRV.encrypt_response(kw, {"authenticated": True}, method="GET", path="/api/auth/me"))
 r_st = client.post("/api/ltx/selftest", json={"LTXLIB_CD2_BASE": "http://cd2.test:19798"})
 d_st = (r_st.get_json() or {}).get("result") or {}
-check("selftest 返回 ltxlib 全部通过（site + session + cd2，无 trawl）", d_st.get("ltxlib", {}).get("ok") is True and d_st["ltxlib"]["session"]["ok"] is True and "trawl" not in d_st["ltxlib"], d_st.get("ltxlib"))
+check(
+    "selftest 返回 ltxlib 全部通过（site + session verified + cd2，无 trawl）",
+    d_st.get("ltxlib", {}).get("ok") is True
+    and d_st["ltxlib"]["session"]["ok"] is True
+    and d_st["ltxlib"]["session"].get("verified") is True
+    and "trawl" not in d_st["ltxlib"],
+    d_st.get("ltxlib"),
+)
+
+# 自检负面用例：握手 200 但 /api/auth/me 返回 428 cryptoSession -> 必须判定 session 失败
+FAKE_LIB.reset()
+CRYPTO_SRV.sessions.clear()
+CRYPTO_SRV.session_cookies.clear()
+ltxlib_client.clear_crypto_sessions()
+FAKE_LIB.add("GET", "/movie/SNIS-614", lambda _u, _kw: Resp(200, text=init_html({"gated": False, "firstPage": {"items": [{"code": "SNIS-614", "pending": False, "linkPending": False, "hasLink": True, "linkType": "ed2k", "size": 9 * 1024**3}]}})))
+FAKE_LIB.add("POST", "/api/crypto/session", lambda _u, kw: CRYPTO_SRV.handle_session(kw))
+FAKE_LIB.add("GET", "/api/auth/me", lambda _u, _kw: Resp(428, {"error": "请重新建立安全会话", "reason": "cryptoSession"}))
+r_st_bad = client.post("/api/ltx/selftest", json={"LTXLIB_CD2_BASE": "http://cd2.test:19798"})
+d_st_bad = (r_st_bad.get_json() or {}).get("result") or {}
+check(
+    "selftest 在 /api/auth/me 返回 428 时准确判定 session 失败",
+    d_st_bad.get("ltxlib", {}).get("ok") is False
+    and d_st_bad["ltxlib"]["session"]["ok"] is False
+    and "请重新建立安全会话" in d_st_bad["ltxlib"]["session"]["error"],
+    d_st_bad.get("ltxlib"),
+)
 
 # 前端 DOM 检查
 html = client.get("/").get_data(as_text=True)

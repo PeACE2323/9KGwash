@@ -28,7 +28,8 @@ import struct
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from urllib.parse import quote
+from http.cookiejar import Cookie
+from urllib.parse import quote, urlparse
 
 import requests
 from cryptography.hazmat.primitives import hashes, serialization
@@ -51,9 +52,16 @@ DEFAULT_UA = (
 HTTP_TIMEOUT = 20
 # 仅保留 LTXLib 业务需要的 Cookie（忽略 cf_clearance 等与 IP/UA 强绑定的字段）
 _COOKIE_WHITELIST = ("ltx_c", "ltx_pass", "ltx_u")
+_LTX_EXTRA_COOKIE_RE = re.compile(r"^(?:__Host-|__Secure-)?ltx_[A-Za-z0-9_-]+$")
+_SAME_ORIGIN_FETCH_HEADERS = {
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Dest": "empty",
+}
 
 _CRYPTO_SESSION_PATH = "/api/crypto/session"
 _CLAIM_PATH = "/api/resources/claim"
+_AUTH_ME_PATH = "/api/auth/me"
 _CRYPTO_DOMAIN = "ltx-api-response-v1"
 _SESSION_HEADER = "X-LTX-Session"
 _REQUEST_HEADER = "X-LTX-Request"
@@ -131,7 +139,7 @@ def _safe_json(resp) -> dict | None:
 # Cookie 解析与有效期检测
 # ---------------------------------------------------------------------------
 def parse_cookie_dict(raw_cookie: str) -> dict[str, str]:
-    """从完整 Cookie 字符串提取白名单字段（ltx_c / ltx_pass / ltx_u）。"""
+    """从完整 Cookie 字符串提取 LTXLib 业务字段（ltx_c / ltx_pass / ltx_u 及其他 ltx_*）。"""
     out: dict[str, str] = {}
     text = str(raw_cookie or "").strip()
     if not text:
@@ -146,15 +154,122 @@ def parse_cookie_dict(raw_cookie: str) -> dict[str, str]:
         name, val = chunk.split("=", 1)
         key = name.strip()
         v = val.strip()
-        if key in _COOKIE_WHITELIST and v:
+        if v and (key in _COOKIE_WHITELIST or _LTX_EXTRA_COOKIE_RE.match(key)):
             out[key] = v
     return out
 
 
+def _format_cookie_dict(cookies: dict[str, str]) -> str:
+    """按固定顺序序列化 Cookie 字典（优先 _COOKIE_WHITELIST，其余按字母序）。"""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for k in _COOKIE_WHITELIST:
+        v = cookies.get(k)
+        if v:
+            ordered.append(f"{k}={v}")
+            seen.add(k)
+    for k in sorted(cookies.keys()):
+        if k in seen:
+            continue
+        v = cookies.get(k)
+        if v:
+            ordered.append(f"{k}={v}")
+    return "; ".join(ordered)
+
+
 def cookie_header(raw_cookie: str) -> str:
     """生成用于直连 HTTP 请求的精简 Cookie 请求头。"""
-    ck = parse_cookie_dict(raw_cookie)
-    return "; ".join(f"{k}={ck[k]}" for k in _COOKIE_WHITELIST if k in ck)
+    return _format_cookie_dict(parse_cookie_dict(raw_cookie))
+
+
+def _extract_response_cookies(resp) -> dict[str, str]:
+    """从响应 cookies 或 Set-Cookie 头提取 {name: value}（兼容测试 Mock）。"""
+    out: dict[str, str] = {}
+    jar = getattr(resp, "cookies", None)
+    if jar is not None:
+        try:
+            items = jar.items() if isinstance(jar, dict) else [(c.name, c.value) for c in jar]
+            for k, v in items:
+                if k and v is not None:
+                    out[str(k).strip()] = str(v)
+        except Exception:  # noqa: BLE001
+            pass
+
+    headers = getattr(resp, "headers", None) or {}
+    raw_sc = None
+    if isinstance(headers, dict):
+        for hk, hv in headers.items():
+            if str(hk).lower() == "set-cookie":
+                raw_sc = hv
+                break
+    else:
+        get_list = getattr(headers, "get_all", None) or getattr(headers, "getlist", None)
+        if callable(get_list):
+            vals = get_list("Set-Cookie") or get_list("set-cookie")
+            if vals:
+                raw_sc = vals
+        if raw_sc is None:
+            raw_sc = headers.get("Set-Cookie") or headers.get("set-cookie")
+
+    if raw_sc is not None:
+        sc_list = raw_sc if isinstance(raw_sc, (list, tuple)) else [str(raw_sc)]
+        for entry in sc_list:
+            first = str(entry or "").split(";", 1)[0].strip()
+            if "=" not in first:
+                continue
+            k, v = first.split("=", 1)
+            k = k.strip()
+            if k:
+                out[k] = v.strip()
+    return out
+
+
+def _build_http_session(base: str, initial_cookies: dict[str, str]):
+    """创建带主机级 CookieJar 的持久化 requests.Session（Mock 无 Session 时返回 None）。"""
+    session_cls = getattr(requests, "Session", None)
+    if session_cls is None:
+        return None
+    sess = session_cls()
+    parsed = urlparse(base)
+    host = parsed.hostname or ""
+    secure = parsed.scheme.lower() == "https"
+    if host:
+        for k, v in initial_cookies.items():
+            if not k or not v:
+                continue
+            sess.cookies.set_cookie(
+                Cookie(
+                    version=0,
+                    name=k,
+                    value=v,
+                    port=None,
+                    port_specified=False,
+                    domain=host,
+                    domain_specified=False,
+                    domain_initial_dot=False,
+                    path="/",
+                    path_specified=True,
+                    secure=secure,
+                    expires=None,
+                    discard=True,
+                    comment=None,
+                    comment_url=None,
+                    rest={"HttpOnly": None},
+                    rfc2109=False,
+                )
+            )
+    return sess
+
+
+def _close_http_session(sess: dict | None) -> None:
+    if not sess:
+        return
+    http_sess = sess.get("http")
+    if http_sess is not None:
+        try:
+            http_sess.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def parse_cookie_info(raw_cookie: str, now: float | None = None) -> dict:
@@ -490,7 +605,10 @@ def lookup_fanhao(cfg: dict, fanhao: str) -> dict:
 def clear_crypto_sessions() -> None:
     """清空内存中的加密会话缓存（供测试或 Cookie 变更时使用）。"""
     with _crypto_lock:
+        old_sessions = list(_crypto_sessions.values())
         _crypto_sessions.clear()
+    for sess in old_sessions:
+        _close_http_session(sess)
 
 
 def _session_cache_key(base: str, ck_hdr: str) -> tuple[str, str]:
@@ -596,7 +714,7 @@ def _decrypt_encrypted_response(
 
 
 def _negotiate_crypto_session(cfg: dict, *, force_refresh: bool = False) -> dict:
-    """与 LTXLib 协商 ECDH P-256 + HKDF-SHA256 加密会话并缓存。"""
+    """与 LTXLib 协商 ECDH P-256 + HKDF-SHA256 加密会话并缓存（复用 Session 保留 Set-Cookie）。"""
     base = _ltxlib_base(cfg)
     raw_cookie = str(cfg.get("LTXLIB_COOKIE") or "")
     ck_info = parse_cookie_info(raw_cookie)
@@ -609,7 +727,8 @@ def _negotiate_crypto_session(cfg: dict, *, force_refresh: bool = False) -> dict
             "error_kind": "cookie_expired",
         }
 
-    ck_hdr = cookie_header(raw_cookie)
+    initial_cookies = parse_cookie_dict(raw_cookie)
+    ck_hdr = _format_cookie_dict(initial_cookies)
     cache_key = _session_cache_key(base, ck_hdr)
     now_ms = int(time.time() * 1000)
 
@@ -624,25 +743,40 @@ def _negotiate_crypto_session(cfg: dict, *, force_refresh: bool = False) -> dict
         serialization.Encoding.X962,
         serialization.PublicFormat.UncompressedPoint,
     )
+    http_sess = _build_http_session(base, initial_cookies)
     headers = {
         "User-Agent": DEFAULT_UA,
         "Accept": "application/json",
         "Content-Type": "application/json",
         "Origin": base,
         "Referer": f"{base}/",
-        "Cookie": ck_hdr,
+        **_SAME_ORIGIN_FETCH_HEADERS,
     }
+    # 使用 requests.Session 时严禁传 Cookie 头，否则会跳过 CookieJar 导致 Set-Cookie 失效
+    if http_sess is None:
+        headers["Cookie"] = ck_hdr
+
     try:
-        r = requests.post(
-            f"{base}{_CRYPTO_SESSION_PATH}",
-            json={"v": 1, "publicKey": _b64u_encode(pub_bytes)},
-            headers=headers,
-            timeout=HTTP_TIMEOUT,
-        )
+        if http_sess is not None:
+            r = http_sess.post(
+                f"{base}{_CRYPTO_SESSION_PATH}",
+                json={"v": 1, "publicKey": _b64u_encode(pub_bytes)},
+                headers=headers,
+                timeout=HTTP_TIMEOUT,
+            )
+        else:
+            r = requests.post(
+                f"{base}{_CRYPTO_SESSION_PATH}",
+                json={"v": 1, "publicKey": _b64u_encode(pub_bytes)},
+                headers=headers,
+                timeout=HTTP_TIMEOUT,
+            )
     except Exception as e:  # noqa: BLE001
+        _close_http_session({"http": http_sess})
         return {"ok": False, "error": f"LTXLib 加密会话连接失败: {e}", "error_kind": "network"}
 
     if r.status_code != 200:
+        _close_http_session({"http": http_sess})
         err_msg, err_kind = _classify_http_error(r, f"LTXLib 加密会话协商失败（HTTP {r.status_code}）")
         return {"ok": False, "error": err_msg, "error_kind": err_kind}
 
@@ -655,12 +789,14 @@ def _negotiate_crypto_session(cfg: dict, *, force_refresh: bool = False) -> dict
         or not isinstance(expires_at_ms, (int, float))
         or expires_at_ms <= now_ms
     ):
+        _close_http_session({"http": http_sess})
         return {"ok": False, "error": "LTXLib 加密会话响应无效", "error_kind": "crypto"}
 
     try:
         srv_pub_bytes = _b64u_decode(str(payload.get("publicKey") or ""))
         salt_bytes = _b64u_decode(str(payload.get("salt") or ""))
         if len(srv_pub_bytes) != 65 or len(salt_bytes) != 32:
+            _close_http_session({"http": http_sess})
             return {"ok": False, "error": "LTXLib 加密会话密钥参数长度异常", "error_kind": "crypto"}
         srv_pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), srv_pub_bytes)
         shared_secret = priv_key.exchange(ec.ECDH(), srv_pub)
@@ -671,17 +807,87 @@ def _negotiate_crypto_session(cfg: dict, *, force_refresh: bool = False) -> dict
             info=f"{_CRYPTO_DOMAIN}:{sid}".encode("utf-8"),
         ).derive(shared_secret)
     except Exception as e:  # noqa: BLE001
+        _close_http_session({"http": http_sess})
         return {"ok": False, "error": f"LTXLib 会话密钥派生失败: {e}", "error_kind": "crypto"}
 
+    resp_cookies = _extract_response_cookies(r)
+    merged_cookies = {**initial_cookies, **resp_cookies}
+    resp_headers = getattr(r, "headers", None) or {}
+    cf_ray = str(resp_headers.get("CF-RAY") or resp_headers.get("cf-ray") or "").strip()
     sess = {
         "sid": sid,
         "key": aes_key,
         "expires_at_ms": int(expires_at_ms),
         "base": base,
+        "http": http_sess,
+        "cookies": merged_cookies,
+        "set_cookie_names": sorted(resp_cookies.keys()),
+        "cf_ray": cf_ray,
+        "lock": threading.Lock(),
     }
     with _crypto_lock:
+        old = _crypto_sessions.get(cache_key)
         _crypto_sessions[cache_key] = sess
+    if old is not None and old is not sess:
+        _close_http_session(old)
     return {"ok": True, "session": sess, "reused": False}
+
+
+def _encrypted_request(
+    sess: dict,
+    method: str,
+    path_and_query: str,
+    *,
+    json_body: dict | None = None,
+):
+    """通过指定加密会话发起请求，返回 ``(resp, rid)``。"""
+    base = str(sess.get("base") or "").rstrip("/")
+    m = method.upper()
+    rid = _b64u_encode(os.urandom(16))
+    headers = {
+        "User-Agent": DEFAULT_UA,
+        "Accept": "application/json",
+        "Origin": base,
+        "Referer": f"{base}/",
+        **_SAME_ORIGIN_FETCH_HEADERS,
+        _SESSION_HEADER: sess["sid"],
+        _REQUEST_HEADER: rid,
+    }
+    if json_body is not None:
+        headers["Content-Type"] = "application/json"
+
+    http_sess = sess.get("http")
+    sess_lock = sess.get("lock") or threading.Lock()
+    url = f"{base}{path_and_query}"
+    with sess_lock:
+        if http_sess is not None:
+            kw: dict = {"headers": headers, "timeout": HTTP_TIMEOUT}
+            if json_body is not None:
+                kw["json"] = json_body
+            resp = http_sess.request(m, url, **kw)
+        else:
+            headers["Cookie"] = _format_cookie_dict(sess.get("cookies") or {})
+            if m == "GET":
+                resp = requests.get(url, headers=headers, timeout=HTTP_TIMEOUT)
+            else:
+                kw = {"headers": headers, "timeout": HTTP_TIMEOUT}
+                if json_body is not None:
+                    kw["json"] = json_body
+                resp = requests.post(url, **kw)
+        new_cookies = _extract_response_cookies(resp)
+        if new_cookies:
+            sess_cookies = sess.setdefault("cookies", {})
+            sess_cookies.update(new_cookies)
+    return resp, rid
+
+
+def _evict_crypto_session(cache_key: tuple[str, str], sess: dict) -> None:
+    evicted = None
+    with _crypto_lock:
+        if _crypto_sessions.get(cache_key) is sess:
+            evicted = _crypto_sessions.pop(cache_key, None)
+    if evicted is not None:
+        _close_http_session(evicted)
 
 
 def _normalize_claimed_link(raw_link: str, title: str = "", quota: dict | None = None) -> dict:
@@ -748,24 +954,8 @@ def claim_link(cfg: dict, fanhao: str, resource_id: str = "", direct_link: str =
                 "error_kind": str(sess_res.get("error_kind") or "crypto"),
             }
         sess = sess_res["session"]
-        rid = _b64u_encode(os.urandom(16))
-        headers = {
-            "User-Agent": DEFAULT_UA,
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "Origin": base,
-            "Referer": f"{base}/",
-            "Cookie": ck_hdr,
-            _SESSION_HEADER: sess["sid"],
-            _REQUEST_HEADER: rid,
-        }
         try:
-            r = requests.post(
-                f"{base}{_CLAIM_PATH}",
-                json={"items": [item_req]},
-                headers=headers,
-                timeout=HTTP_TIMEOUT,
-            )
+            r, rid = _encrypted_request(sess, "POST", _CLAIM_PATH, json_body={"items": [item_req]})
         except Exception as e:  # noqa: BLE001
             return {
                 "ok": False,
@@ -776,13 +966,21 @@ def claim_link(cfg: dict, fanhao: str, resource_id: str = "", direct_link: str =
                 "error_kind": "network",
             }
 
-        if r.status_code == 428 and attempt == 0:
+        if r.status_code == 428:
             body_428 = _safe_json(r) or {}
             if body_428.get("reason") == "cryptoSession":
-                with _crypto_lock:
-                    if _crypto_sessions.get(cache_key) is sess:
-                        _crypto_sessions.pop(cache_key, None)
-                continue
+                _evict_crypto_session(cache_key, sess)
+                if attempt == 0:
+                    continue
+                claim_headers = getattr(r, "headers", None) or {}
+                cf_ray_claim = str(claim_headers.get("CF-RAY") or claim_headers.get("cf-ray") or "").strip()
+                logger.warning(
+                    f"🧩 [LTX] LTXLib 领链连续 428 cryptoSession: code={code}, "
+                    f"reused={bool(sess_res.get('reused'))}, "
+                    f"set_cookies={sess.get('set_cookie_names') or []}, "
+                    f"cf_ray_sess={sess.get('cf_ray') or ''}, "
+                    f"cf_ray_claim={cf_ray_claim}"
+                )
 
         if r.status_code != 200:
             err_msg, err_kind = _classify_http_error(r, f"LTXLib 领链失败（HTTP {r.status_code}）")
@@ -967,12 +1165,33 @@ def selftest(cfg: dict) -> dict:
         "error": probe.get("error") or "",
     }
 
-    # 2. 加密会话握手试探（不消耗领链配额）
+    # 2. 加密会话握手 + 零配额加密接口（/api/auth/me）端到端解密验证
     sess_res = _negotiate_crypto_session(cfg, force_refresh=True)
-    out["session"] = {
-        "ok": bool(sess_res.get("ok")),
-        "error": str(sess_res.get("error") or ""),
-    }
+    if not sess_res.get("ok"):
+        out["session"] = {
+            "ok": False,
+            "error": str(sess_res.get("error") or ""),
+            "verified": False,
+        }
+    else:
+        sess = sess_res["session"]
+        base = _ltxlib_base(cfg)
+        ck_hdr = cookie_header(str(cfg.get("LTXLIB_COOKIE") or ""))
+        cache_key = _session_cache_key(base, ck_hdr)
+        try:
+            r_me, rid_me = _encrypted_request(sess, "GET", _AUTH_ME_PATH)
+            if r_me.status_code != 200:
+                _evict_crypto_session(cache_key, sess)
+                err_msg, _ = _classify_http_error(
+                    r_me, f"LTXLib 安全会话校验失败（HTTP {r_me.status_code}）"
+                )
+                out["session"] = {"ok": False, "error": err_msg, "verified": False}
+            else:
+                _decrypt_encrypted_response(r_me, sess["sid"], rid_me, "GET", _AUTH_ME_PATH, sess["key"])
+                out["session"] = {"ok": True, "error": "", "verified": True}
+        except Exception as e:  # noqa: BLE001
+            _evict_crypto_session(cache_key, sess)
+            out["session"] = {"ok": False, "error": f"LTXLib 安全会话校验失败: {e}", "verified": False}
 
     # 3. CD2 离线目录检查（只验 API 与目标目录，不强制容器本地挂载权限）
     if not cd2_cfg.get("CD2_BASE"):

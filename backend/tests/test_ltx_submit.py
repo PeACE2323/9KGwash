@@ -1925,7 +1925,7 @@ js_main = open(os.path.join(BASE, "app", "static", "js", "app.js"), "r", encodin
 js_sub = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), "r", encoding="utf-8").read()
 css = open(os.path.join(BASE, "app", "static", "css", "app.css"), "r", encoding="utf-8").read()
 
-check("版本号已升至 9.39.0", BASE_VERSION == "9.39.0", BASE_VERSION)
+check("版本号已升至 9.39.1", BASE_VERSION == "9.39.1", BASE_VERSION)
 check("HTML 含每日离线上限输入框与徽章", 'id="ltxs-daily-offline-limit"' in html and 'id="ltxs-offline-daily-badge"' in html)
 check("ltx_submit.js 含 DAILY_OFFLINE_LIMIT 读写", "DAILY_OFFLINE_LIMIT" in js_sub and "ltxs-daily-offline-limit" in js_sub)
 check("HTML 含最小文件大小输入框", 'id="ltxs-min-size-gb"' in html)
