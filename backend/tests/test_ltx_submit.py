@@ -2186,6 +2186,501 @@ finally:
     sehuatang_client.test_sehuatang = _orig_sht_test
     sehuatang_client.find_matching_thread = _orig_sht_find_api
 
+# ---------------------------------------------------------------------------
+# 回归：复用初次查重消息（不重发 ED2K） + 98T 投稿成功后点击「立即发布」
+# ---------------------------------------------------------------------------
+print("\n=== F4. 复用查重消息继续投稿 & 98T 立即发布 ===")
+fig1_wanz_text = (
+    "🔍 ED2K 查重\n未在已收录资源或有效投稿中找到相同文件。\n"
+    "按文件大小和哈希比对，文件名不同也能识别相同文件。\n\n"
+    "📋 WANZ-966 · 番号状态\n没查询到此稿\n\n"
+    "收录状态：暂未收录\n进行中：暂无"
+)
+fig2_98t_success_text = (
+    "✅ 投稿成功\n\n"
+    "番号: WANZ-971\n"
+    "ED2K 查重已通过，资源已进入发布队列。\n\n"
+    "⏳ 为了保护投稿人，98T 资源将在6-12小时内随机发布。\n"
+    "✨ 有效已发布投稿满 10 条后可使用“立即发布”，仅适用于非新资源；自制和搬运不受延时约束。"
+)
+
+# 1) check_item_with_bot 返回 check_msg_id 与 check_submit_btn，并由 _process_check 持久化
+ltx_submit_store.clear_state()
+_reuse_id = "11223344556677889900AABBCCDDEEFF"
+_reuse_ed2k = f"ed2k://|file|WANZ-966.mp4|5000000000|{_reuse_id}|/"
+ltx_submit_store.upsert_item(
+    _reuse_id,
+    fanhao="WANZ-966",
+    ed2k=_reuse_ed2k,
+    javdb_url="https://javdb.com/v/Wanz966",
+    status="collected",
+)
+
+
+def _make_reuse_transport(source_mode="repost", *, push_noise_after_check=False, expire_on_reuse=False, risk_on_reuse=False, delete_old=False, pub_mode="ok", pub_click_raises=False):
+    state = {"check_msg_id": 0, "first_check_msg_id": 0, "pub_msg_id": 0, "pub_clicked": False, "confirmed": False}
+
+    class _ReuseFakeClient(_FakeTelethonClient):
+        async def _on_click(self, msg, btn_text):
+            if pub_click_raises and "立即发布" in btn_text:
+                raise RuntimeError("mock click immediate publish failed")
+            await super()._on_click(msg, btn_text)
+
+    def _on_send(cli: _FakeTelethonClient, text: str):
+        if text.startswith("ed2k://") and not state["confirmed"]:
+            m = cli.push_bot(fig1_wanz_text, ["📮 进行投稿", "🏠 返回面板"])
+            state["check_msg_id"] = m.id
+            if not state["first_check_msg_id"]:
+                state["first_check_msg_id"] = m.id
+        elif text.startswith("https://javdb.com/"):
+            cli.push_bot(
+                "📋 核对投稿番号\n来源：搬运\n番号: WANZ-966\n请选择水印情况。",
+                ["无水印", "98T 水印", "确认"],
+            )
+        elif text.startswith("https://www.sehuatang.net/"):
+            cli.push_bot(
+                "📋 核对投稿番号\n来源：色花堂\n番号: WANZ-966\n字幕: 无字幕",
+                ["确认", "修改", "✅ 无字幕", "硬字幕", "软字幕"],
+            )
+        elif text.startswith("ed2k://"):
+            if source_mode == "sehuatang":
+                m_pub = cli.push_bot(fig2_98t_success_text, ["立即发布", "继续投稿", "返回面板"])
+                state["pub_msg_id"] = m_pub.id
+            else:
+                cli.push_bot("✅ 投稿成功\n番号: WANZ-966\nED2K 查重已通过。", ["立即发布", "继续投稿"])
+
+    def _on_click(cli: _FakeTelethonClient, msg: _FakeMsg, btn_text: str):
+        if "进行投稿" in btn_text:
+            if risk_on_reuse and msg.id == state["first_check_msg_id"]:
+                cli.push_bot("账号违规，暂停使用 24 小时。", [])
+            elif expire_on_reuse and msg.id == state["first_check_msg_id"]:
+                cli.push_bot("本次会话已过期，请重新发送链接。", [])
+            elif push_noise_after_check and msg.id == state["first_check_msg_id"]:
+                # 模拟旧查重消息超出最近 15 条后被原地编辑为资源来源面板
+                cli._pending_edits.append((  # noqa: SLF001
+                    1,
+                    msg.id,
+                    "📮 投稿\n请选择资源来源。",
+                    ["色花堂", "自制", "搬运"],
+                ))
+            else:
+                cli.push_bot("📮 投稿\n请选择资源来源。", ["色花堂", "自制", "搬运"])
+        elif btn_text in ("搬运", "色花堂"):
+            if btn_text == "色花堂":
+                cli.push_bot("📮 色花堂投稿\n请提交色花堂对应的帖子链接。", ["🏠 返回面板"])
+            else:
+                cli.push_bot(p_fig2_rule, ["🏠 返回面板"])
+        elif btn_text == "无水印":
+            cli._pending_edits.append((  # noqa: SLF001
+                1,
+                msg.id,
+                "📋 核对投稿番号\n来源：搬运\n番号: WANZ-966\n水印: 无水印",
+                ["✅ 无水印", "98T 水印", "确认"],
+            ))
+        elif btn_text == "确认":
+            state["confirmed"] = True
+            cli.push_bot("✅ 已确认番号: WANZ-966\n请在 10 分钟内发送对应的完整 ED2K。", [])
+        elif btn_text == "立即发布":
+            state["pub_clicked"] = True
+            if pub_mode == "ok":
+                cli._pending_edits.append((  # noqa: SLF001
+                    1,
+                    msg.id,
+                    "✅ 投稿成功\n番号: WANZ-966\n已触发立即发布，正在推送。",
+                    ["继续投稿", "返回面板"],
+                ))
+            elif pub_mode == "deny":
+                cli.push_bot("⚠️ 当前仅适用于非新资源，暂时无法立即发布。", [])
+
+    fc = _ReuseFakeClient({"on_send": _on_send, "on_click": _on_click})
+    if delete_old:
+        orig_get = fc.get_messages
+
+        async def _get_with_deleted(entity, limit=8, ids=None):
+            if ids is not None and ids == state["check_msg_id"]:
+                return None
+            return await orig_get(entity, limit=limit, ids=ids)
+
+        fc.get_messages = _get_with_deleted
+
+    tr = tg_submitter._TelethonTransport(_FakeTGMgr(fc), live_cfg, "bot", poll_interval=0.01)  # noqa: SLF001
+    return fc, tr, state
+
+
+# 1) 初次查重 + 复用查重消息完成搬运投稿（且搬运不点立即发布）
+_fc_r1, _tr_r1, _st_r1 = _make_reuse_transport("repost")
+_orig_create_tr = tg_submitter._manager.create_transport  # noqa: SLF001
+try:
+    tg_submitter._manager.create_transport = lambda _cfg: _tr_r1  # noqa: SLF001
+    ltx_submit_pipeline._process_check(ltx_submit_store.get_item(_reuse_id), live_cfg)
+    _saved_after_chk = ltx_submit_store.get_item(_reuse_id)
+    check(
+        "_process_check 持久化 bot_check_msg_id 与 bot_check_submit_btn",
+        _saved_after_chk["status"] == "need_preview"
+        and _saved_after_chk["bot_check_msg_id"] == _st_r1["check_msg_id"]
+        and _saved_after_chk["bot_check_submit_btn"] == "📮 进行投稿",
+        _saved_after_chk,
+    )
+finally:
+    tg_submitter._manager.create_transport = _orig_create_tr  # noqa: SLF001
+
+_fc_r1.sent.clear()
+_fc_r1.clicked.clear()
+_res_r1_sub = tg_submitter.submit_item_with_bot(
+    {**_saved_after_chk, "decision": {"source": "repost", "watermark": "none"}},
+    live_cfg,
+    transport=_tr_r1,
+    timeout=2.0,
+)
+check(
+    "搬运复用查重消息直接点击进行投稿，不再重发 ED2K 查重，且不点立即发布",
+    _res_r1_sub["ok"]
+    and _res_r1_sub["status"] == "submitted"
+    and _res_r1_sub.get("published_immediately") is False
+    and _st_r1["pub_clicked"] is False
+    and _fc_r1.sent == ["https://javdb.com/v/Wanz966", _reuse_ed2k]
+    and _fc_r1.clicked == ["📮 进行投稿", "搬运", "无水印", "确认"],
+    (_res_r1_sub, _fc_r1.sent, _fc_r1.clicked, _st_r1),
+)
+
+# 2) 旧查重消息超过最近 15 条 + 原地编辑为资源来源面板
+_fc_r2, _tr_r2, _st_r2 = _make_reuse_transport("repost", push_noise_after_check=True)
+_chk_r2 = tg_submitter.check_item_with_bot({"id": _reuse_id, "fanhao": "WANZ-966", "ed2k": _reuse_ed2k}, live_cfg, transport=_tr_r2, timeout=2.0)
+for _i in range(18):
+    _fc_r2.push_bot(f"无关取链通知 #{_i}", [])
+_res_r2 = tg_submitter.submit_item_with_bot(
+    {
+        "id": _reuse_id,
+        "fanhao": "WANZ-966",
+        "ed2k": _reuse_ed2k,
+        "javdb_url": "https://javdb.com/v/Wanz966",
+        "bot_check_msg_id": _chk_r2["check_msg_id"],
+        "bot_check_submit_btn": _chk_r2["check_submit_btn"],
+        "decision": {"source": "repost", "watermark": "none"},
+    },
+    live_cfg,
+    transport=_tr_r2,
+    timeout=2.0,
+)
+check(
+    "旧查重消息超出最近 15 条后原地编辑仍可捕获并跳过重发查重",
+    _res_r2["ok"]
+    and len([x for x in _fc_r2.sent if x == _reuse_ed2k]) == 2,
+    (_res_r2, _fc_r2.sent, _fc_r2.clicked),
+)
+
+# 3) 98T 色花堂端到端：查重 1 次 + 复用直接点进行投稿 + 成功后点击立即发布（整流程仅发 2 次 ED2K）
+_fc_r3, _tr_r3, _st_r3 = _make_reuse_transport("sehuatang", pub_mode="ok")
+_chk_r3 = tg_submitter.check_item_with_bot({"id": _reuse_id, "fanhao": "WANZ-966", "ed2k": _reuse_ed2k}, live_cfg, transport=_tr_r3, timeout=2.0)
+_sht_url_966 = "https://www.sehuatang.net/forum.php?mod=viewthread&tid=4009666"
+_res_r3 = tg_submitter.submit_item_with_bot(
+    {
+        "id": _reuse_id,
+        "fanhao": "WANZ-966",
+        "ed2k": _reuse_ed2k,
+        "sehuatang_url": _sht_url_966,
+        "bot_check_msg_id": _chk_r3["check_msg_id"],
+        "bot_check_submit_btn": _chk_r3["check_submit_btn"],
+        "decision": {"source": "sehuatang", "watermark": "98t", "sehuatang_url": _sht_url_966, "sub_type": "none"},
+    },
+    live_cfg,
+    transport=_tr_r3,
+    timeout=2.0,
+)
+check(
+    "98T 端到端：复用查重消息且投稿成功后自动点击立即发布（ED2K 仅发 2 次）",
+    _res_r3["ok"]
+    and _res_r3["status"] == "submitted"
+    and _res_r3.get("published_immediately") is True
+    and _st_r3["pub_clicked"] is True
+    and _fc_r3.sent == [_reuse_ed2k, _sht_url_966, _reuse_ed2k]
+    and _fc_r3.clicked == ["📮 进行投稿", "色花堂", "确认", "立即发布"],
+    (_res_r3, _fc_r3.sent, _fc_r3.clicked, _st_r3),
+)
+
+# 4) 复用失败安全回退：过期提示 & 消息已删除
+_fc_exp, _tr_exp, _st_exp = _make_reuse_transport("repost", expire_on_reuse=True)
+_chk_exp = tg_submitter.check_item_with_bot({"id": _reuse_id, "fanhao": "WANZ-966", "ed2k": _reuse_ed2k}, live_cfg, transport=_tr_exp, timeout=2.0)
+_res_exp = tg_submitter.submit_item_with_bot(
+    {
+        "id": _reuse_id,
+        "fanhao": "WANZ-966",
+        "ed2k": _reuse_ed2k,
+        "javdb_url": "https://javdb.com/v/Wanz966",
+        "bot_check_msg_id": _chk_exp["check_msg_id"],
+        "bot_check_submit_btn": _chk_exp["check_submit_btn"],
+        "decision": {"source": "repost", "watermark": "none"},
+    },
+    live_cfg,
+    transport=_tr_exp,
+    timeout=2.0,
+)
+check(
+    "复用查重消息提示已过期时自动回退重发 ED2K 并投稿成功",
+    _res_exp["ok"] and len([x for x in _fc_exp.sent if x == _reuse_ed2k]) == 3,
+    (_res_exp, _fc_exp.sent),
+)
+
+_fc_del, _tr_del, _st_del = _make_reuse_transport("repost", delete_old=True)
+_chk_del = tg_submitter.check_item_with_bot({"id": _reuse_id, "fanhao": "WANZ-966", "ed2k": _reuse_ed2k}, live_cfg, transport=_tr_del, timeout=2.0)
+_res_del = tg_submitter.submit_item_with_bot(
+    {
+        "id": _reuse_id,
+        "fanhao": "WANZ-966",
+        "ed2k": _reuse_ed2k,
+        "javdb_url": "https://javdb.com/v/Wanz966",
+        "bot_check_msg_id": _chk_del["check_msg_id"],
+        "bot_check_submit_btn": _chk_del["check_submit_btn"],
+        "decision": {"source": "repost", "watermark": "none"},
+    },
+    live_cfg,
+    transport=_tr_del,
+    timeout=2.0,
+)
+check(
+    "历史查重消息已删除时自动回退重发 ED2K 并投稿成功",
+    _res_del["ok"] and len([x for x in _fc_del.sent if x == _reuse_ed2k]) == 3,
+    (_res_del, _fc_del.sent),
+)
+
+# 5) 复用点击命中风控文案立即熔断，绝不回退
+ltx_submit_store.set_paused(False, "")
+_fc_risk, _tr_risk, _st_risk = _make_reuse_transport("repost", risk_on_reuse=True)
+_chk_risk = tg_submitter.check_item_with_bot({"id": _reuse_id, "fanhao": "WANZ-966", "ed2k": _reuse_ed2k}, live_cfg, transport=_tr_risk, timeout=2.0)
+_res_risk = tg_submitter.submit_item_with_bot(
+    {
+        "id": _reuse_id,
+        "fanhao": "WANZ-966",
+        "ed2k": _reuse_ed2k,
+        "javdb_url": "https://javdb.com/v/Wanz966",
+        "bot_check_msg_id": _chk_risk["check_msg_id"],
+        "bot_check_submit_btn": _chk_risk["check_submit_btn"],
+        "decision": {"source": "repost", "watermark": "none"},
+    },
+    live_cfg,
+    transport=_tr_risk,
+    timeout=2.0,
+)
+_paused_risk, _reason_risk = ltx_submit_store.is_paused()
+check(
+    "复用点击命中风控立即熔断且不回退重发 ED2K",
+    (not _res_risk["ok"])
+    and _paused_risk is True
+    and len([x for x in _fc_risk.sent if x == _reuse_ed2k]) == 1,
+    (_res_risk, _paused_risk, _reason_risk, _fc_risk.sent),
+)
+ltx_submit_store.set_paused(False, "")
+
+# 6) 98T 点击「立即发布」被拒或抛异常时仍保持 status=submitted
+_fc_deny, _tr_deny, _st_deny = _make_reuse_transport("sehuatang", pub_mode="deny")
+_chk_deny = tg_submitter.check_item_with_bot({"id": _reuse_id, "fanhao": "WANZ-966", "ed2k": _reuse_ed2k}, live_cfg, transport=_tr_deny, timeout=2.0)
+_res_deny = tg_submitter.submit_item_with_bot(
+    {
+        "id": _reuse_id,
+        "fanhao": "WANZ-966",
+        "ed2k": _reuse_ed2k,
+        "sehuatang_url": _sht_url_966,
+        "bot_check_msg_id": _chk_deny["check_msg_id"],
+        "bot_check_submit_btn": _chk_deny["check_submit_btn"],
+        "decision": {"source": "sehuatang", "watermark": "98t", "sehuatang_url": _sht_url_966, "sub_type": "none"},
+    },
+    live_cfg,
+    transport=_tr_deny,
+    timeout=2.0,
+)
+check(
+    "98T 立即发布提示仅适用于非新资源时仍保持 submitted",
+    _res_deny["ok"]
+    and _res_deny["status"] == "submitted"
+    and _res_deny.get("published_immediately") is False
+    and _st_deny["pub_clicked"] is True,
+    (_res_deny, _st_deny),
+)
+
+_fc_err, _tr_err, _st_err = _make_reuse_transport("sehuatang", pub_click_raises=True)
+_chk_err = tg_submitter.check_item_with_bot({"id": _reuse_id, "fanhao": "WANZ-966", "ed2k": _reuse_ed2k}, live_cfg, transport=_tr_err, timeout=2.0)
+_res_err = tg_submitter.submit_item_with_bot(
+    {
+        "id": _reuse_id,
+        "fanhao": "WANZ-966",
+        "ed2k": _reuse_ed2k,
+        "sehuatang_url": _sht_url_966,
+        "bot_check_msg_id": _chk_err["check_msg_id"],
+        "bot_check_submit_btn": _chk_err["check_submit_btn"],
+        "decision": {"source": "sehuatang", "watermark": "98t", "sehuatang_url": _sht_url_966, "sub_type": "none"},
+    },
+    live_cfg,
+    transport=_tr_err,
+    timeout=2.0,
+)
+check(
+    "98T 点击立即发布抛异常时仍保持 submitted 不误判失败",
+    _res_err["ok"] and _res_err["status"] == "submitted" and _res_err.get("published_immediately") is False,
+    _res_err,
+)
+
+# 7) retry(stage=collected) 清空 bot_check_msg_id / bot_check_submit_btn
+_r_retry_col = client.post(f"/api/ltx/submit/items/{_reuse_id}/retry", json={"stage": "collected"})
+_retry_col_item = (_r_retry_col.get_json() or {}).get("item") or {}
+check(
+    "retry 回到 collected 时清空 bot_check_msg_id 与 bot_check_submit_btn",
+    _r_retry_col.status_code == 200
+    and _retry_col_item.get("bot_check_msg_id") == 0
+    and _retry_col_item.get("bot_check_submit_btn") == "",
+    _retry_col_item,
+)
+ltx_submit_store.delete_item(_reuse_id, clear_fanhao=True)
+
+# 8) 98T 帖子不符合 [Jansa-LTX] AI 专区要求：点击「返回面板」、记为 skipped_98t 并继续下一条
+_sht_reject_text = "❌ 仅接收色花堂 AI专区、标题前分类为 [Jansa-LTX] 的帖子"
+_p_sht_rej = tg_submitter.parse_verify_reply(_sht_reject_text, ["🏠 返回面板"], expected_fanhao="MIAB-142")
+check(
+    "parse_verify_reply 识别色花堂 [Jansa-LTX] 拒绝文案并标记 sehuatang_rejected",
+    _p_sht_rej["matched"] is True
+    and bool(_p_sht_rej["fatal_error"])
+    and _p_sht_rej.get("sehuatang_rejected") is True,
+    _p_sht_rej,
+)
+
+_miab_id = "223344556677889900AABBCCDDEEFF11"
+_miab_ed2k = f"ed2k://|file|MIAB-142.mp4|5200000000|{_miab_id}|/"
+_miab_sht = "https://www.sehuatang.net/forum.php?mod=viewthread&tid=3869857&highlight=MIAB-142"
+_next_id = "3344556677889900AABBCCDDEEFF1122"
+_next_ed2k = f"ed2k://|file|NEXT-001.mp4|4200000000|{_next_id}|/"
+_next_javdb = "https://javdb.com/v/Next001"
+
+
+def _make_sht_reject_client():
+    state = {"panel_returned": False, "confirmed_next": False}
+
+    def _on_send(cli: _FakeTelethonClient, text: str):
+        if text == _miab_ed2k:
+            cli.push_bot(
+                "🔍 ED2K 查重\n未在已收录资源或有效投稿中找到相同文件。\n📋 MIAB-142 · 番号状态\n没查询到此稿\n收录状态：暂未收录\n进行中：暂无",
+                ["📮 进行投稿", "🏠 返回面板"],
+            )
+        elif text == _miab_sht:
+            cli.push_bot("🔍 正在检查色花堂来源，请稍候......", [])
+            cli._pending_replies.append((1, _sht_reject_text, ["🏠 返回面板"]))  # noqa: SLF001
+        elif text == _next_ed2k and not state["confirmed_next"]:
+            cli.push_bot(
+                "🔍 ED2K 查重\n未在已收录资源或有效投稿中找到相同文件。\n📋 NEXT-001 · 番号状态\n没查询到此稿\n收录状态：暂未收录\n进行中：暂无",
+                ["📮 进行投稿", "🏠 返回面板"],
+            )
+        elif text == _next_javdb:
+            cli.push_bot(
+                "📋 核对投稿番号\n来源：搬运\n番号: NEXT-001\n请选择水印情况。",
+                ["无水印", "98T 水印", "确认"],
+            )
+        elif text == _next_ed2k and state["confirmed_next"]:
+            cli.push_bot("✅ 投稿成功\n番号: NEXT-001\nED2K 查重已通过。", ["继续投稿"])
+
+    def _on_click(cli: _FakeTelethonClient, msg: _FakeMsg, btn_text: str):
+        if "进行投稿" in btn_text:
+            cli.push_bot("📮 投稿\n请选择资源来源。", ["色花堂", "自制", "搬运", "🏠 返回面板"])
+        elif btn_text == "色花堂":
+            cli.push_bot("📮 色花堂投稿\n请提交色花堂对应的帖子链接。", ["🏠 返回面板"])
+        elif btn_text == "搬运":
+            cli.push_bot(p_fig2_rule, ["🏠 返回面板"])
+        elif "返回面板" in btn_text:
+            state["panel_returned"] = True
+            cli.push_bot("🏠 投稿主面板\n请发送 ED2K 或番号查重。", [])
+        elif btn_text == "无水印":
+            cli._pending_edits.append((  # noqa: SLF001
+                1,
+                msg.id,
+                "📋 核对投稿番号\n来源：搬运\n番号: NEXT-001\n水印: 无水印",
+                ["✅ 无水印", "98T 水印", "确认"],
+            ))
+        elif btn_text == "确认":
+            state["confirmed_next"] = True
+            cli.push_bot("✅ 已确认番号: NEXT-001\n请在 10 分钟内发送对应的完整 ED2K。", [])
+
+    fc = _FakeTelethonClient({"on_send": _on_send, "on_click": _on_click})
+    tr = tg_submitter._TelethonTransport(_FakeTGMgr(fc), live_cfg, "bot", poll_interval=0.01)  # noqa: SLF001
+    return fc, tr, state
+
+
+_fc_rej, _tr_rej, _st_rej = _make_sht_reject_client()
+_res_rej = tg_submitter.submit_item_with_bot(
+    {
+        "id": _miab_id,
+        "fanhao": "MIAB-142",
+        "ed2k": _miab_ed2k,
+        "sehuatang_url": _miab_sht,
+        "decision": {"source": "sehuatang", "watermark": "98t", "sehuatang_url": _miab_sht, "sub_type": "none"},
+    },
+    live_cfg,
+    transport=_tr_rej,
+    timeout=2.0,
+)
+check(
+    "98T 帖子不符合 [Jansa-LTX] 要求时点击返回面板、返回 skipped_98t 且不发最终 ED2K",
+    _res_rej["ok"] is False
+    and _res_rej["status"] == "skipped_98t"
+    and _res_rej.get("returned_to_panel") is True
+    and _st_rej["panel_returned"] is True
+    and _fc_rej.sent == [_miab_ed2k, _miab_sht]
+    and _fc_rej.clicked == ["📮 进行投稿", "色花堂", "🏠 返回面板"],
+    (_res_rej, _st_rej, _fc_rej.sent, _fc_rej.clicked),
+)
+
+# 串联流水线：第 1 条触发 98T 拒绝返回面板记为 skipped_98t，紧接下一 tick 完成第 2 条投稿
+ltx_submit_store.clear_state()
+ltx_submit_store.save_submit_config({
+    "SUBMIT_MODE": "auto",
+    "DRY_RUN": False,
+    "TG_API_ID": "123",
+    "TG_API_HASH": "hash",
+    "TG_BOT_USERNAME": "bot",
+    "SUBMIT_GAP_SEC": 0,
+    "STEP_DELAY_MIN": 0.0,
+    "STEP_DELAY_MAX": 0.0,
+    "DAILY_LIMIT": 10,
+})
+ltx_submit_store.upsert_item(
+    _miab_id,
+    fanhao="MIAB-142",
+    ed2k=_miab_ed2k,
+    sehuatang_url=_miab_sht,
+    status="queued_submit",
+    decision={"source": "sehuatang", "watermark": "98t", "sehuatang_url": _miab_sht, "sub_type": "none"},
+)
+ltx_submit_store.upsert_item(
+    _next_id,
+    fanhao="NEXT-001",
+    ed2k=_next_ed2k,
+    javdb_url=_next_javdb,
+    status="queued_submit",
+    decision={"source": "repost", "watermark": "none"},
+)
+_fc_seq, _tr_seq, _st_seq = _make_sht_reject_client()
+_orig_create_tr_seq = tg_submitter._manager.create_transport  # noqa: SLF001
+_orig_tg_ready_seq = ltx_submit_pipeline._tg_ready
+try:
+    tg_submitter._manager.create_transport = lambda _cfg: _tr_seq  # noqa: SLF001
+    ltx_submit_pipeline._tg_ready = lambda _cfg: True
+    _t_seq1 = ltx_submit_pipeline._worker_tick()
+    _t_seq2 = ltx_submit_pipeline._worker_tick()
+    _it_miab = ltx_submit_store.get_item(_miab_id)
+    _it_next = ltx_submit_store.get_item(_next_id)
+    _paused_seq, _ = ltx_submit_store.is_paused()
+    check(
+        "流水线遇到 98T [Jansa-LTX] 拒绝后记为 skipped_98t 并顺畅完成下一条投稿",
+        _t_seq1 is True
+        and _t_seq2 is True
+        and not _paused_seq
+        and _st_seq["panel_returned"] is True
+        and _it_miab["status"] == "skipped_98t"
+        and _it_next["status"] == "submitted",
+        (_t_seq1, _t_seq2, _paused_seq, _it_miab, _it_next),
+    )
+finally:
+    tg_submitter._manager.create_transport = _orig_create_tr_seq  # noqa: SLF001
+    ltx_submit_pipeline._tg_ready = _orig_tg_ready_seq
+ltx_submit_store.delete_item(_miab_id, clear_fanhao=True)
+ltx_submit_store.delete_item(_next_id, clear_fanhao=True)
+
 # ===========================================================================
 print("\n=== G. HTML / JS / CSS 与红线校验 ===")
 html = open(os.path.join(BASE, "app", "templates", "index.html"), "r", encoding="utf-8").read()
@@ -2193,7 +2688,7 @@ js_main = open(os.path.join(BASE, "app", "static", "js", "app.js"), "r", encodin
 js_sub = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), "r", encoding="utf-8").read()
 css = open(os.path.join(BASE, "app", "static", "css", "app.css"), "r", encoding="utf-8").read()
 
-check("版本号已升至 9.40.0", BASE_VERSION == "9.40.0", BASE_VERSION)
+check("版本号已升至 9.41.0", BASE_VERSION == "9.41.0", BASE_VERSION)
 check("HTML 含 Bot 超时、最大获取链接数与色花堂配置", 'id="ltxs-bot-timeout"' in html and 'id="ltxs-javdb-max-links"' in html and 'id="ltxs-sht-base"' in html and 'id="ltxs-sht-cookie"' in html and 'id="ltxs-sht-test-btn"' in html and 'id="ltxs-javdb-pages"' not in html)
 check("ltx_submit.js 含新配置与色花堂审图控件", "BOT_REPLY_TIMEOUT" in js_sub and "JAVDB_MAX_LINKS" in js_sub and "SEHUATANG_COOKIE" in js_sub and "submit_98t" in js_sub and "js-copy-ed2k" in js_sub and "js-sub-type" in js_sub and "js-sht-url" in js_sub)
 check("HTML 含每日离线上限输入框与徽章", 'id="ltxs-daily-offline-limit"' in html and 'id="ltxs-offline-daily-badge"' in html)

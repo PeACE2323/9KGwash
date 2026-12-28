@@ -531,6 +531,8 @@ def _default_item(item_id: str) -> dict:
         "sehuatang_info": {},
         "status": "collected",
         "bot_check_text": "",
+        "bot_check_msg_id": 0,
+        "bot_check_submit_btn": "",
         "frames": [],
         "corners": [],
         "probe": {},

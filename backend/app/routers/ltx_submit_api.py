@@ -533,7 +533,11 @@ def retry(item_id: str):
             target = "need_preview"
         else:
             target = "collected"
-    updated = ltx_submit_store.update_item(item_id, status=target, error="")
+    update_fields = {"status": target, "error": ""}
+    if target == "collected":
+        update_fields["bot_check_msg_id"] = 0
+        update_fields["bot_check_submit_btn"] = ""
+    updated = ltx_submit_store.update_item(item_id, **update_fields)
     ltx_submit_pipeline.wake_worker()
     return jsonify(
         {

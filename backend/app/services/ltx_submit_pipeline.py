@@ -142,7 +142,10 @@ def _process_submit(item: dict, cfg: dict) -> bool:
         )
         ltx_submit_store.remove_frames_dir(iid)
         new_cnt = ltx_submit_store.inc_daily_submitted()
-        logger.info(f"📮 [投稿] {fh} 投稿完成（{'Dry Run' if res.get('dry_run') else '实弹'}）。")
+        logger.info(
+            f"📮 [投稿] {fh} 投稿完成（{'Dry Run' if res.get('dry_run') else '实弹'}"
+            f"{'、已点击立即发布' if res.get('published_immediately') else ''}）。"
+        )
         is_auto = str(cfg.get("SUBMIT_MODE") or "manual").strip().lower() == "auto"
         if is_auto and new_cnt >= daily_limit:
             today = time.strftime("%Y-%m-%d")
@@ -166,6 +169,17 @@ def _process_submit(item: dict, cfg: dict) -> bool:
         )
         ltx_submit_store.remove_frames_dir(iid)
         logger.info(f"📮 [投稿] {fh} 投稿前二次查重跳过：{res.get('reason')}")
+    elif res.get("status") == "skipped_98t":
+        ltx_submit_store.update_item(
+            iid,
+            status="skipped_98t",
+            frames=[],
+            corners=[],
+            error=res.get("reason") or "98T 帖子不符合投稿要求",
+            bot_reply=res.get("bot_reply") or "",
+        )
+        ltx_submit_store.remove_frames_dir(iid)
+        logger.info(f"📮 [投稿] {fh} 98T 来源不符合要求，已跳过并继续下一条：{res.get('reason')}")
     else:
         ltx_submit_store.update_item(
             iid,
@@ -199,6 +213,8 @@ def _process_check(item: dict, cfg: dict) -> bool:
             iid,
             status="need_preview",
             bot_check_text=res.get("bot_reply") or "",
+            bot_check_msg_id=int(res.get("check_msg_id") or 0),
+            bot_check_submit_btn=str(res.get("check_submit_btn") or ""),
             error="",
         )
         logger.info(f"📮 [投稿] {fh} 查重通过，加入 CD2 离线抽帧队列。")
@@ -208,6 +224,8 @@ def _process_check(item: dict, cfg: dict) -> bool:
             iid,
             status="skipped_dup",
             bot_check_text=res.get("bot_reply") or "",
+            bot_check_msg_id=0,
+            bot_check_submit_btn="",
             error=reason,
         )
         jid = str(item.get("javdb_id") or "").strip()
