@@ -387,22 +387,51 @@
       ? `<div class="ltx-submit-inspect${insp.has_98t_watermark ? " is-warn" : (insp.ok ? " is-ok" : "")}">${esc(insp.summary)}</div>`
       : "";
 
+    const rawBytes = Number(it.size || 0);
+    const sizeTip = rawBytes ? `${fmtSize(rawBytes)}（${rawBytes} B）` : "-";
+    const subTypeVal = (dec.sub_type === "hard" || dec.sub_type === "soft" || dec.sub_type === "none")
+      ? dec.sub_type
+      : (probe.has_cn_sub_stream ? "soft" : (dec.is_cn_sub ? "hard" : "none"));
+    const shtUrlVal = dec.sehuatang_url || it.sehuatang_url || "";
+    const shtTitleVal = it.sehuatang_title || "";
+    const ed2kText = it.ed2k || "";
+
+    const ed2kHtml = ed2kText
+      ? `<div class="ltx-submit-ed2k-box">
+           <code class="ltx-submit-ed2k-text" title="${esc(ed2kText)}">${esc(ed2kText)}</code>
+           <button type="button" class="btn btn-ghost btn-xs js-copy-ed2k" data-ed2k="${esc(ed2kText)}">📋 复制ED2K</button>
+         </div>`
+      : "";
+
+    const shtRowHtml = `<div class="ltx-submit-sht-row">
+        <input type="text" class="js-sht-url ltx-submit-mini-input" placeholder="色花堂帖子链接（98T投稿必填）" value="${esc(shtUrlVal)}">
+        <button type="button" class="btn btn-ghost btn-xs js-search-sht">🔍 搜98堂</button>
+        ${shtUrlVal ? `<a class="btn btn-ghost btn-xs" href="${esc(shtUrlVal)}" target="_blank" rel="noopener" title="${esc(shtTitleVal || shtUrlVal)}">帖子 ↗</a>` : ""}
+      </div>` +
+      (shtTitleVal ? `<div class="ltx-submit-sht-title" title="${esc(shtTitleVal)}">🌸 ${esc(shtTitleVal)}</div>` : "");
+
     const canDecide = it.status === "ready_review" || it.status === "failed";
     const controls = canDecide
-      ? `<div class="ltx-submit-flags">
+      ? `${shtRowHtml}
+         <div class="ltx-submit-flags">
            <label class="skill-check"><input type="checkbox" class="js-4k" ${dec.is_4k ? "checked" : ""}><span>4K</span></label>
            <label class="skill-check"><input type="checkbox" class="js-60" ${dec.is_60fps ? "checked" : ""}><span>60帧</span></label>
-           <label class="skill-check"><input type="checkbox" class="js-cnsub" ${dec.is_cn_sub ? "checked" : ""}><span>中字</span></label>
+           <select class="js-sub-type ltx-submit-sub-select" aria-label="字幕类型">
+             <option value="none"${subTypeVal === "none" ? " selected" : ""}>无字幕</option>
+             <option value="hard"${subTypeVal === "hard" ? " selected" : ""}>硬字幕</option>
+             <option value="soft"${subTypeVal === "soft" ? " selected" : ""}>软字幕</option>
+           </select>
            <input type="text" class="js-wm ltx-submit-mini-input" placeholder="自定义水印(选填)" value="${esc(dec.custom_watermark || "")}">
            <input type="text" class="js-rm ltx-submit-mini-input" placeholder="备注(选填)" value="${esc(dec.remark || "")}">
          </div>
          <div class="ltx-submit-ops">
            <button type="button" class="btn btn-primary btn-xs" data-act="submit_none">✅ 无水印投稿</button>
+           <button type="button" class="btn btn-ghost btn-xs" data-act="submit_98t">🌸 98T色花堂投稿</button>
            <button type="button" class="btn btn-ghost btn-xs" data-act="submit_custom">🏷️ 自定义水印</button>
-           <button type="button" class="btn btn-ghost btn-xs" data-act="skip_98t">🌸 98T跳过</button>
-           <button type="button" class="btn btn-ghost btn-xs" data-act="ignore">⏭️ 忽略</button>
+           <button type="button" class="btn btn-ghost btn-xs" data-act="skip_98t">⏭️ 98T跳过</button>
+           <button type="button" class="btn btn-ghost btn-xs" data-act="ignore">🗑️ 忽略</button>
            ${it.status === "failed" ? `<button type="button" class="btn btn-ghost btn-xs" data-retry="1">🔁 重试</button>` : ""}
-           <button type="button" class="btn btn-ghost btn-xs" data-del="1">🗑️ 删除</button>
+           <button type="button" class="btn btn-ghost btn-xs" data-del="1">删除</button>
          </div>`
       : `<div class="ltx-submit-ops">
            ${it.status === "failed" ? `<button type="button" class="btn btn-primary btn-xs" data-retry="1">🔁 重试</button>` : ""}
@@ -415,7 +444,7 @@
           <div class="ltx-submit-card-title">
             <strong class="ltx-fanhao">${esc(it.fanhao || it.id.slice(0, 8))}</strong>
             <span class="ltx-badge ${badgeCls}">${esc(statusText)}</span>
-            <span class="ltx-submit-size">${esc(fmtSize(it.size))} · ${esc(probeText)}</span>
+            <span class="ltx-submit-size" title="${esc(sizeTip)}">${esc(fmtSize(it.size))} · ${esc(probeText)}</span>
           </div>
           <div class="ltx-submit-card-links">
             ${corners.length ? `<button type="button" class="btn btn-ghost btn-xs js-toggle-corners">🔍 四角放大</button>` : ""}
@@ -423,6 +452,7 @@
           </div>
         </header>
         <div class="ltx-submit-fname" title="${esc(it.raw_filename || it.filename)}">${esc(it.filename || it.title || "")}</div>
+        ${ed2kHtml}
         ${inspHtml}
         ${it.error ? `<div class="ltx-submit-err">${esc(it.error)}</div>` : ""}
         ${frameHtml}
@@ -437,9 +467,12 @@
     const statusText = STATUS_LABELS[it.status] || it.status;
     const badgeCls = statusBadgeCls(it.status);
     const tags = [];
+    if (dec.source === "sehuatang" || dec.watermark === "98t") tags.push(`<span class="ltx-submit-tag">98T</span>`);
     if (dec.is_4k) tags.push(`<span class="ltx-submit-tag">4K</span>`);
     if (dec.is_60fps) tags.push(`<span class="ltx-submit-tag">60帧</span>`);
-    if (dec.is_cn_sub) tags.push(`<span class="ltx-submit-tag">中字</span>`);
+    if (dec.sub_type === "hard") tags.push(`<span class="ltx-submit-tag">硬字幕</span>`);
+    else if (dec.sub_type === "soft") tags.push(`<span class="ltx-submit-tag">软字幕</span>`);
+    else if (dec.is_cn_sub) tags.push(`<span class="ltx-submit-tag">中字</span>`);
 
     const noteText = it.error || insp.summary || it.bot_reply || "";
     const noteCls = it.error
@@ -455,11 +488,16 @@
     }
     ops.push(`<button type="button" class="btn btn-ghost btn-xs" data-del="1">🗑️ 删除</button>`);
 
+    const shtLink = (dec.sehuatang_url || it.sehuatang_url)
+      ? `<a class="ltx-submit-row-link" href="${esc(dec.sehuatang_url || it.sehuatang_url)}" target="_blank" rel="noopener" title="打开色花堂帖子">🌸</a>`
+      : "";
+
     return `
       <div class="ltx-submit-row" data-item-id="${id}">
         <div class="ltx-submit-row-code">
           <strong class="ltx-fanhao" title="${esc(it.fanhao || it.id)}">${esc(it.fanhao || it.id.slice(0, 8))}</strong>
           ${it.javdb_url ? `<a class="ltx-submit-row-link" href="${esc(it.javdb_url)}" target="_blank" rel="noopener" title="打开 JavDB">↗</a>` : ""}
+          ${shtLink}
         </div>
         <div class="ltx-submit-row-status"><span class="ltx-badge ${badgeCls}">${esc(statusText)}</span></div>
         <div class="ltx-submit-row-file">
@@ -494,6 +532,35 @@
       el.querySelectorAll("[data-act]").forEach((btn) => {
         btn.addEventListener("click", () => submitDecision(id, btn.dataset.act, el));
       });
+      const copyEd2kBtn = el.querySelector(".js-copy-ed2k");
+      if (copyEd2kBtn) {
+        copyEd2kBtn.addEventListener("click", () => copyText(copyEd2kBtn.dataset.ed2k || "", "已复制 ED2K 链接"));
+      }
+      const searchShtBtn = el.querySelector(".js-search-sht");
+      if (searchShtBtn) {
+        searchShtBtn.addEventListener("click", async () => {
+          searchShtBtn.disabled = true;
+          searchShtBtn.textContent = "搜索中…";
+          try {
+            const { okHttp, data } = await api(`/api/ltx/submit/items/${encodeURIComponent(id)}/search_sehuatang`, {
+              method: "POST",
+              body: "{}",
+            });
+            const res = (data && data.result) || {};
+            if (okHttp && data.ok && res.matched && res.url) {
+              const inp = el.querySelector(".js-sht-url");
+              if (inp) inp.value = res.url;
+              showToast(`已匹配色花堂帖子（${res.matched_size || "大小一致"}）`);
+              loadItems();
+            } else {
+              showToast(res.error || data.error || "未找到同大小色花堂帖子");
+            }
+          } finally {
+            searchShtBtn.disabled = false;
+            searchShtBtn.textContent = "🔍 搜98堂";
+          }
+        });
+      }
       const gotoBtn = el.querySelector("[data-goto-review]");
       if (gotoBtn) {
         gotoBtn.addEventListener("click", () => {
@@ -534,12 +601,45 @@
     });
   }
 
+  function copyText(text, okMsg) {
+    if (!text) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        () => showToast(okMsg || "已复制"),
+        () => fallbackCopy(text, okMsg)
+      );
+    } else {
+      fallbackCopy(text, okMsg);
+    }
+  }
+
+  function fallbackCopy(text, okMsg) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      showToast(okMsg || "已复制");
+    } catch (_e) {
+      showToast("复制失败，请手动复制");
+    }
+    document.body.removeChild(ta);
+  }
+
   async function submitDecision(id, action, card) {
+    const subTypeEl = card && card.querySelector(".js-sub-type");
+    const subType = subTypeEl ? subTypeEl.value : "none";
+    const shtUrlEl = card && card.querySelector(".js-sht-url");
     const payload = {
       action,
       is_4k: !!(card && card.querySelector(".js-4k") && card.querySelector(".js-4k").checked),
       is_60fps: !!(card && card.querySelector(".js-60") && card.querySelector(".js-60").checked),
-      is_cn_sub: !!(card && card.querySelector(".js-cnsub") && card.querySelector(".js-cnsub").checked),
+      sub_type: subType,
+      is_cn_sub: subType === "hard" || subType === "soft",
+      sehuatang_url: shtUrlEl ? shtUrlEl.value.trim() : "",
       custom_watermark: card && card.querySelector(".js-wm") ? card.querySelector(".js-wm").value.trim() : "",
       remark: card && card.querySelector(".js-rm") ? card.querySelector(".js-rm").value.trim() : "",
     };
@@ -548,7 +648,14 @@
       body: JSON.stringify(payload),
     });
     if (okHttp && data.ok) {
-      showToast(action === "skip_98t" ? "已标记 98T 跳过" : action === "ignore" ? "已忽略" : "已加入投稿队列");
+      const msg = action === "skip_98t"
+        ? "已标记 98T 跳过"
+        : action === "ignore"
+          ? "已忽略"
+          : action === "submit_98t"
+            ? "已加入色花堂投稿队列"
+            : "已加入投稿队列";
+      showToast(msg);
       loadItems();
       loadStatus(false);
     } else {
@@ -579,6 +686,7 @@
       TG_API_HASH: ($("ltxs-tg-api-hash") && $("ltxs-tg-api-hash").value.trim()) || "",
       TG_BOT_USERNAME: ($("ltxs-tg-bot") && $("ltxs-tg-bot").value.trim()) || "",
       PROXY_URL: ($("ltxs-proxy-url") && $("ltxs-proxy-url").value.trim()) || "",
+      BOT_REPLY_TIMEOUT: Number(($("ltxs-bot-timeout") && $("ltxs-bot-timeout").value) || 90),
       CD2_BASE: ($("ltxs-cd2-base") && $("ltxs-cd2-base").value.trim()) || "",
       CD2_OFFLINE_DIR: ($("ltxs-cd2-dir") && $("ltxs-cd2-dir").value.trim()) || "",
       CD2_USER: ($("ltxs-cd2-user") && $("ltxs-cd2-user").value.trim()) || "",
@@ -588,11 +696,13 @@
       AUTO_CLEAN_OFFLINE: !!($("ltxs-auto-clean") && $("ltxs-auto-clean").checked),
       JAVDB_BASE: ($("ltxs-javdb-base") && $("ltxs-javdb-base").value.trim()) || "https://javdb.com",
       JAVDB_CRON: ($("ltxs-javdb-cron") && $("ltxs-javdb-cron").value.trim()) || "",
-      JAVDB_MAX_PAGES: Number(($("ltxs-javdb-pages") && $("ltxs-javdb-pages").value) || 3),
+      JAVDB_MAX_LINKS: Number(($("ltxs-javdb-max-links") && $("ltxs-javdb-max-links").value) || 20),
       EXCLUDE_KEYWORDS: ($("ltxs-exclude-kw") && $("ltxs-exclude-kw").value) || "",
       MIN_SIZE_GB: Math.max(0, Number(($("ltxs-min-size-gb") && $("ltxs-min-size-gb").value) || 0) || 0),
       JAVDB_ENTRY_URLS: ($("ltxs-javdb-entries") && $("ltxs-javdb-entries").value) || "",
       JAVDB_COOKIE: ($("ltxs-javdb-cookie") && $("ltxs-javdb-cookie").value.trim()) || "",
+      SEHUATANG_BASE: ($("ltxs-sht-base") && $("ltxs-sht-base").value.trim()) || "https://www.sehuatang.net",
+      SEHUATANG_COOKIE: ($("ltxs-sht-cookie") && $("ltxs-sht-cookie").value.trim()) || "",
       STEP_DELAY_MIN: Number(($("ltxs-delay-min") && $("ltxs-delay-min").value) || 1.5),
       STEP_DELAY_MAX: Number(($("ltxs-delay-max") && $("ltxs-delay-max").value) || 3.0),
       SUBMIT_GAP_SEC: Number(($("ltxs-submit-gap") && $("ltxs-submit-gap").value) || 20),
@@ -619,6 +729,7 @@
     setVal("ltxs-tg-api-hash", c.TG_API_HASH);
     setVal("ltxs-tg-bot", c.TG_BOT_USERNAME ? "@" + c.TG_BOT_USERNAME : "");
     setVal("ltxs-proxy-url", c.PROXY_URL);
+    setVal("ltxs-bot-timeout", c.BOT_REPLY_TIMEOUT != null ? c.BOT_REPLY_TIMEOUT : 90);
     setVal("ltxs-cd2-base", c.CD2_BASE);
     setVal("ltxs-cd2-dir", c.CD2_OFFLINE_DIR);
     setVal("ltxs-cd2-user", c.CD2_USER);
@@ -628,11 +739,13 @@
     setChk("ltxs-auto-clean", c.AUTO_CLEAN_OFFLINE);
     setVal("ltxs-javdb-base", c.JAVDB_BASE);
     setVal("ltxs-javdb-cron", c.JAVDB_CRON);
-    setVal("ltxs-javdb-pages", c.JAVDB_MAX_PAGES);
+    setVal("ltxs-javdb-max-links", c.JAVDB_MAX_LINKS != null ? c.JAVDB_MAX_LINKS : 20);
     setVal("ltxs-exclude-kw", (c.EXCLUDE_KEYWORDS || []).join(", "));
     setVal("ltxs-min-size-gb", c.MIN_SIZE_GB != null ? c.MIN_SIZE_GB : 0);
     setVal("ltxs-javdb-entries", (c.JAVDB_ENTRY_URLS || []).join("\n"));
     setVal("ltxs-javdb-cookie", c.JAVDB_COOKIE);
+    setVal("ltxs-sht-base", c.SEHUATANG_BASE || "https://www.sehuatang.net");
+    setVal("ltxs-sht-cookie", c.SEHUATANG_COOKIE);
     setVal("ltxs-delay-min", c.STEP_DELAY_MIN);
     setVal("ltxs-delay-max", c.STEP_DELAY_MAX);
     setVal("ltxs-submit-gap", c.SUBMIT_GAP_SEC);
@@ -859,6 +972,20 @@
           setMsg("ltxs-inspector-msg", `${ocrTxt} · ${vlmTxt}`, "ok");
         } else {
           setMsg("ltxs-inspector-msg", `${ocrTxt} · ${vlmTxt}`, "err");
+        }
+      });
+    }
+
+    // 色花堂搜索连通测试
+    if ($("ltxs-sht-test-btn")) {
+      $("ltxs-sht-test-btn").addEventListener("click", async () => {
+        setMsg("ltxs-sht-msg", "测试中…", "");
+        const { okHttp, data } = await api("/api/ltx/submit/sehuatang/test", { method: "POST", body: JSON.stringify(formPayload()) });
+        const r = (data && data.result) || {};
+        if (okHttp && data.ok) {
+          setMsg("ltxs-sht-msg", `成功（搜索 ${r.keyword || ""} 命中 ${r.count || 0} 条）`, "ok");
+        } else {
+          setMsg("ltxs-sht-msg", data.error || r.error || "测试失败", "err");
         }
       });
     }

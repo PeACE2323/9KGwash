@@ -574,6 +574,10 @@
                       <span>代理地址（TG 与 JavDB 共用）</span>
                       <input type="text" id="ltxs-proxy-url" placeholder="如 socks5://192.168.6.2:7890 或 http://...">
                     </label>
+                    <label class="field">
+                      <span>Bot 回复等待超时（秒）</span>
+                      <input type="number" id="ltxs-bot-timeout" min="10" max="600" value="90" placeholder="10~600，默认 90">
+                    </label>
                   </div>
                   <div class="ltx-submit-login-row">
                     <button type="button" class="btn btn-primary btn-sm" id="ltxs-tg-qr-btn">📷 扫码登录 TG</button>
@@ -649,8 +653,8 @@
                       <input type="text" id="ltxs-javdb-cron" placeholder="如 0 */4 * * *">
                     </label>
                     <label class="field">
-                      <span>每次最多翻页数</span>
-                      <input type="number" id="ltxs-javdb-pages" min="1" max="20" value="3">
+                      <span>每次最大获取链接数</span>
+                      <input type="number" id="ltxs-javdb-max-links" min="1" max="500" value="20" placeholder="默认 20">
                     </label>
                     <label class="field">
                       <span>排除文件名关键字（逗号分隔，可选）</span>
@@ -661,6 +665,7 @@
                       <input type="number" id="ltxs-min-size-gb" step="0.1" min="0" max="200" value="0" placeholder="0 表示不限，如 1.5">
                     </label>
                   </div>
+                  <div class="ltx-submit-hint">每次手动或 Cron 巡检均从各入口网址第 1 页开始；已记录番号自动跳过不计入获取链接数。</div>
                   <label class="field ltx-submit-full-field">
                     <span>巡检入口网址（每行一条）</span>
                     <textarea id="ltxs-javdb-entries" rows="2" placeholder="https://javdb.com/search?from_recent=1&amp;q=LTX"></textarea>
@@ -722,6 +727,27 @@
 
                 <div class="card">
                   <div class="card-head">
+                    <h2>🌸 色花堂（98T）搜索</h2>
+                    <div class="head-tools">
+                      <span class="status-msg" id="ltxs-sht-msg"></span>
+                      <button type="button" class="btn btn-ghost btn-sm" id="ltxs-sht-test-btn">🧪 测试搜索</button>
+                    </div>
+                  </div>
+                  <div class="field-grid">
+                    <label class="field">
+                      <span>色花堂域名</span>
+                      <input type="text" id="ltxs-sht-base" placeholder="https://www.sehuatang.net">
+                    </label>
+                    <label class="field">
+                      <span>色花堂 Cookie（可选，需要登录或过盾时填写）</span>
+                      <input type="password" id="ltxs-sht-cookie" autocomplete="off" placeholder="留空或保持打码表示沿用旧值">
+                    </label>
+                  </div>
+                  <div class="ltx-submit-hint">抽帧检出 98T/色花堂水印后，自动按番号搜索色花堂并匹配标题文件大小一致的最新帖子投稿；未找到或搜索被拦时降级到「待审核」列表。</div>
+                </div>
+
+                <div class="card">
+                  <div class="card-head">
                     <h2>👁️ 自动识图引擎（VLM 优先 + 本地 OCR 回退）</h2>
                     <div class="head-tools">
                       <span class="status-msg" id="ltxs-inspector-msg"></span>
@@ -742,7 +768,7 @@
                       <input type="password" id="ltxs-vlm-key" autocomplete="off" placeholder="本地 Ollama 可留空">
                     </label>
                   </div>
-                  <div class="ltx-submit-hint">全自动模式下优先调用 VLM 识别四角 <code>98Tang.com</code> 水印与底部中文字幕；未配置或失败时自动回退容器内置 RapidOCR。若检出 98T 水印将自动跳过，识图不确定时安全降级为待人工审核。</div>
+                  <div class="ltx-submit-hint">全自动模式下优先调用 VLM 识别四角 <code>98Tang.com</code> 水印与底部中文字幕；未配置或失败时自动回退容器内置 RapidOCR。检出 98T 水印将自动搜色花堂匹配同大小帖子投稿，未找到或识图不确定时安全降级为待人工审核。</div>
                 </div>
               </div>
             </div>

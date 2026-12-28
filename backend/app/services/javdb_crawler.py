@@ -570,6 +570,9 @@ def crawl_single_url(
     }
 
 
+MAX_SAFE_PAGES_PER_ENTRY = 200
+
+
 class JavDBCrawlSession:
     """有状态单步 JavDB 巡检游标：每次 ``fetch_one()`` 最多获取并入队 1 条 ED2K。"""
 
@@ -578,14 +581,14 @@ class JavDBCrawlSession:
         cfg: dict | None = None,
         *,
         force: bool = False,
-        max_pages: int | None = None,
+        max_links: int | None = None,
         session=None,
     ) -> None:
         base_cfg = dict(cfg or ltx_submit_store.current_submit_config())
         self.cfg = base_cfg
         self.force = bool(force)
-        pages = int(max_pages or base_cfg.get("JAVDB_MAX_PAGES") or 3)
-        self.pages = max(1, min(20, pages))
+        links = int(max_links if max_links is not None else (base_cfg.get("JAVDB_MAX_LINKS") or 20))
+        self.max_links = max(1, min(500, links))
         self.entries = list(base_cfg.get("JAVDB_ENTRY_URLS") or [])
         self.javdb_base = base_cfg.get("JAVDB_BASE") or "https://javdb.com"
         self.excludes = list(base_cfg.get("EXCLUDE_KEYWORDS") or [])
@@ -680,7 +683,10 @@ class JavDBCrawlSession:
         last_item_id = str(pending.get("last_item_id") or "")
         if last_item_id:
             last_item = ltx_submit_store.get_item(last_item_id)
-            if last_item and last_item.get("status") in ("submitted", "skipped_dup"):
+            if last_item and last_item.get("status") == "skipped_dup":
+                rem = len(pending.get("ed2ks") or [])
+                fh = pending.get("fanhao") or last_item_id[:8]
+                logger.info(f"📮 [投稿] {fh} 机器人回复已收录，跳过同影片其余 {rem} 条 LTX 链接。")
                 if pending.get("javdb_id"):
                     ltx_submit_store.mark_javdb_seen(pending["javdb_id"])
                 self._pending_detail = None
@@ -718,10 +724,14 @@ class JavDBCrawlSession:
             if created:
                 self.added += 1
                 pending["last_item_id"] = item["id"]
-                if not ed2ks:
+                reached = self.added >= self.max_links
+                if reached or not ed2ks:
                     if pending.get("javdb_id"):
                         ltx_submit_store.mark_javdb_seen(pending["javdb_id"])
                     self._pending_detail = None
+                if reached:
+                    self.done = True
+                    self._log_finish()
                 fh = item.get("fanhao") or item["id"][:8]
                 logger.info(f"📮 [投稿] 已从同详情页缓冲获取 1 条待投链接 {fh}（{ed['filename']}），暂停获取后续链接。")
                 return self._step_result(step_added=1, item_id=item["id"], item_fanhao=item.get("fanhao") or "")
@@ -736,31 +746,35 @@ class JavDBCrawlSession:
             self.done = True
             return self._step_result()
 
+        if self.added >= self.max_links:
+            self.done = True
+            self._log_finish()
+            return self._step_result()
+
         if isinstance(cfg, dict):
             self.excludes = list(cfg.get("EXCLUDE_KEYWORDS") or [])
             self.min_size_gb = float(cfg.get("MIN_SIZE_GB") or 0.0)
 
         if not self._started_logged:
             self._started_logged = True
-            logger.info(f"📮 [投稿] 开始 JavDB 巡检：入口 {len(self.entries)} 个，最多翻页 {self.pages} 页。")
+            logger.info(f"📮 [投稿] 开始 JavDB 巡检：入口 {len(self.entries)} 个，从第 1 页开始，最大获取链接数 {self.max_links} 条。")
 
         # 1) 优先消费同一详情页尚未尝试的剩余 LTX ED2K
         pending_res = self._consume_pending_detail()
         if pending_res is not None:
             return pending_res
 
-        # 2) 按入口 -> 页码 -> 列表行单步推进
+        # 2) 按入口 -> 页码 -> 列表行单步推进（始终从第 1 页开始）
         while not self._cancelled and self._entry_idx < len(self.entries):
-            if self._page_offset >= self.pages:
+            if self._page_offset >= MAX_SAFE_PAGES_PER_ENTRY:
                 self._advance_to_next_entry()
                 continue
 
             entry_url = self.entries[self._entry_idx]
             base_entry = _rewrite_base(entry_url, self.javdb_base)
-            start_page = _extract_start_page(base_entry)
 
             if not self._page_loaded:
-                p = start_page + self._page_offset
+                p = 1 + self._page_offset
                 page_url = _with_page_param(base_entry, p)
                 html_text, err = _fetch_html(self.session, page_url)
                 if err:
@@ -889,8 +903,9 @@ class JavDBCrawlSession:
                     if not created:
                         continue
                     self.added += 1
+                    reached = self.added >= self.max_links
                     rest = valid_ed2ks[idx + 1 :]
-                    if rest:
+                    if rest and not reached:
                         self._pending_detail = {
                             "javdb_id": detail.get("javdb_id") or "",
                             "javdb_url": raw_url,
@@ -902,6 +917,10 @@ class JavDBCrawlSession:
                         }
                     elif detail.get("javdb_id"):
                         ltx_submit_store.mark_javdb_seen(detail["javdb_id"])
+                    if reached:
+                        self._pending_detail = None
+                        self.done = True
+                        self._log_finish()
                     fh = item.get("fanhao") or item["id"][:8]
                     logger.info(
                         f"📮 [投稿] 已获取 1 条待投链接 {fh}（{first['filename']}），暂停获取后续链接，等待本条处理完成。"
@@ -914,7 +933,7 @@ class JavDBCrawlSession:
             if self._cancelled:
                 break
 
-            if self._page_offset + 1 < self.pages and not self._external_session:
+            if self._page_offset + 1 < MAX_SAFE_PAGES_PER_ENTRY and not self._external_session:
                 if self._visited_on_page == 0:
                     time.sleep(random.uniform(1.0, 2.0))
                 else:
@@ -935,15 +954,13 @@ def crawl_entries(
     cfg: dict | None = None,
     *,
     force: bool = False,
-    max_pages: int | None = None,
+    max_links: int | None = None,
     session=None,
     max_items: int | None = None,
 ) -> dict:
     """按配置的 JavDB 入口页增量巡检采集 LTX ED2K 资源（内部复用 ``JavDBCrawlSession``）。"""
-    cursor = JavDBCrawlSession(cfg, force=force, max_pages=max_pages, session=session)
-    limit = int(max_items) if max_items is not None else 0
+    effective_links = max_links if max_links is not None else max_items
+    cursor = JavDBCrawlSession(cfg, force=force, max_links=effective_links, session=session)
     while not cursor.done:
-        res = cursor.fetch_one(cfg)
-        if limit > 0 and int(res.get("added") or 0) >= limit:
-            break
+        cursor.fetch_one(cfg)
     return cursor.summary()

@@ -432,11 +432,15 @@ def inspect_item_frames(
                 "watermark_text": "",
                 "has_other_watermark": False,
                 "has_chinese_subtitle": has_soft_sub,
+                "has_hard_subtitle": False,
+                "has_soft_subtitle": has_soft_sub,
                 "confidence": "low",
                 "reason": reason[:180],
                 "summary": f"识图不可用（{reason[:100]}）",
             }
 
+    result["has_hard_subtitle"] = bool(result.get("has_chinese_subtitle", False))
+    result["has_soft_subtitle"] = bool(has_soft_sub)
     if has_soft_sub and not result.get("has_chinese_subtitle"):
         result["has_chinese_subtitle"] = True
         result["summary"] = (str(result.get("summary") or "") + " + 软字幕流").strip()

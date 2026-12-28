@@ -4,7 +4,7 @@
 
 ## 1. 现状速览
 
-- 当前版本：`9.39.1`（定义于 `backend/app/__init__.py` 的 `BASE_VERSION`）
+- 当前版本：`9.40.0`（定义于 `backend/app/__init__.py` 的 `BASE_VERSION`）
 - 技术栈：Python 3.12 + Flask 3 + gunicorn（单 worker 多线程）+ Telethon/PySocks/segno（频道投稿 Userbot）+ ffmpeg/ffprobe（抽帧探测）+ RapidOCR（本地离线识图回退）；前端原生 HTML/CSS/JS，零 CDN、无构建步骤
 - 镜像：`ghcr.io/peace2323/9kgwash:latest` / `sha-<commit7>` / `<version>`
 - CI：`.github/workflows/build.yml`（先跑全部 39 套回归测试，全绿才构建推送多架构镜像）
@@ -33,7 +33,8 @@ backend/app/
     cd2_client.py      CloudDrive2 纯 Python gRPC-Web 客户端（离线提交/轮询/删除）
     frame_probe.py     本地挂载视频定位、ffprobe 4K/60帧/软字幕探测、ffmpeg 抽 4 帧与四角放大
     frame_inspector.py 频道投稿双引擎识图（OpenAI 兼容 VLM 优先 + 本地 RapidOCR 回退）
-    javdb_crawler.py   JavDB 巡检、详情页 LTX ED2K 提取与 ED2K 自动优化（含 CF data-cfemail 还原）
+    javdb_crawler.py   JavDB 巡检（从第 1 页起、按最大获取链接数停止）、详情页 LTX ED2K 提取与 ED2K 自动优化（含 CF data-cfemail 还原）
+    sehuatang_client.py 色花堂（98堂 / sehuatang.net）搜索客户端：自动过 `_safe` 年龄门、提取 formhash、按番号搜索并匹配标题文件大小一致的最新帖子
     deliver.py / deliver_store.py   文件投递规则组与监控线程
     washer.py / webhooks.py / library.py / meta_backup.py / fanhao.py / naming.py / cms.py / progress.py
   templates/index.html 唯一单页模板（8 个视图）

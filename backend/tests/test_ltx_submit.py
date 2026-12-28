@@ -40,6 +40,7 @@ from app.services import (  # noqa: E402
     javdb_crawler,
     ltx_submit_pipeline,
     ltx_submit_store,
+    sehuatang_client,
     tg_submitter,
 )
 
@@ -746,10 +747,10 @@ check(
 check("DEFAULT_BOT_REPLY_TIMEOUT 默认为 90.0s", tg_submitter.DEFAULT_BOT_REPLY_TIMEOUT == 90.0, tg_submitter.DEFAULT_BOT_REPLY_TIMEOUT)
 check("_resolve_bot_timeout 默认值与显式传参优先", tg_submitter._resolve_bot_timeout({}) == 90.0 and tg_submitter._resolve_bot_timeout({"BOT_REPLY_TIMEOUT": 120}, timeout=2.0) == 2.0)  # noqa: SLF001
 check(
-    "_resolve_bot_timeout 读取 BOT_REPLY_TIMEOUT 并 clamp 到 [10, 300]",
+    "_resolve_bot_timeout 读取 BOT_REPLY_TIMEOUT 并 clamp 到 [10, 600]",
     tg_submitter._resolve_bot_timeout({"BOT_REPLY_TIMEOUT": 45}) == 45.0  # noqa: SLF001
     and tg_submitter._resolve_bot_timeout({"BOT_REPLY_TIMEOUT": 3}) == 10.0  # noqa: SLF001
-    and tg_submitter._resolve_bot_timeout({"BOT_REPLY_TIMEOUT": 999}) == 300.0  # noqa: SLF001
+    and tg_submitter._resolve_bot_timeout({"BOT_REPLY_TIMEOUT": 999}) == 600.0  # noqa: SLF001
     and tg_submitter._resolve_bot_timeout({"BOT_REPLY_TIMEOUT": "bad"}) == 90.0,  # noqa: SLF001
 )
 
@@ -808,6 +809,7 @@ ltx_submit_store.save_submit_config({
     "CD2_BASE": "http://127.0.0.1:19798",
     "CD2_OFFLINE_DIR": "/115open/tmp",
     "CD2_TOKEN": "tok",
+    "SUBMIT_GAP_SEC": 0,
 })
 config.mount_base_path = lambda: MOUNT_DIR
 called_order = []
@@ -843,15 +845,82 @@ try:
     ltx_submit_store.upsert_item("3" * 32, fanhao="S-1", status="queued_submit")
 
     frame_inspector.inspect_item_frames = lambda *a, **kw: {"ok": True, "engine": "ocr", "has_98t_watermark": True, "has_other_watermark": False, "has_chinese_subtitle": False, "confidence": "high", "summary": "含98T"}
+    _orig_sht_find = sehuatang_client.find_matching_thread
+    _sht_mock_mode = ["matched"]
 
-    ltx_submit_pipeline._worker_tick()
-    check("严格串行 tick1 优先消化 queued_submit", called_order == [("submit", "S-1")], called_order)
+    def _mock_sht_find(fh, sz, cfg, **kw):
+        if _sht_mock_mode[0] == "matched":
+            return {
+                "ok": True,
+                "matched": True,
+                "url": "https://www.sehuatang.net/forum.php?mod=viewthread&tid=4006863",
+                "title": f"{fh} 【1V/5.97G/119分/1K】",
+                "tid": 4006863,
+                "post_time": "2026-12-28 10:00",
+                "matched_size": "5.97G",
+                "candidates": [],
+                "error": "",
+            }
+        return {
+            "ok": True,
+            "matched": False,
+            "url": "",
+            "title": "",
+            "tid": 0,
+            "post_time": "",
+            "matched_size": "",
+            "candidates": [],
+            "error": "未匹配到同文件大小帖子",
+        }
 
-    ltx_submit_pipeline._worker_tick()
-    check("严格串行 tick2 消化 need_preview 并自动跳过 98T", ltx_submit_store.get_item("2" * 32)["status"] == "skipped_98t" and len(called_order) == 1, (called_order, ltx_submit_store.get_item("2" * 32)))
+    sehuatang_client.find_matching_thread = _mock_sht_find
+    try:
+        ltx_submit_pipeline._worker_tick()
+        check("严格串行 tick1 优先消化 queued_submit", called_order == [("submit", "S-1")], called_order)
 
-    ltx_submit_pipeline._worker_tick()
-    check("严格串行 tick3 清空下游后才查重 collected", called_order == [("submit", "S-1"), ("check", "C-1")], called_order)
+        ltx_submit_pipeline._worker_tick()
+        p1_item = ltx_submit_store.get_item("2" * 32)
+        check(
+            "严格串行 tick2 检出 98T 且匹配色花堂后自动入队 queued_submit",
+            p1_item["status"] == "queued_submit"
+            and p1_item["decision"]["source"] == "sehuatang"
+            and p1_item["sehuatang_url"].endswith("tid=4006863")
+            and len(called_order) == 1,
+            (called_order, p1_item),
+        )
+        # 消化 P-1 的投稿，再验证 tick3 查重 C-1
+        ltx_submit_pipeline._worker_tick()
+        ltx_submit_pipeline._worker_tick()
+        check(
+            "严格串行 tick3 消化色花堂投稿后查重 collected",
+            called_order == [("submit", "S-1"), ("submit", "P-1"), ("check", "C-1")],
+            called_order,
+        )
+
+        # 未匹配到色花堂帖子时降级为 ready_review 并保留 fanhao/ed2k/size
+        _sht_mock_mode[0] = "miss"
+        ltx_submit_store.upsert_item(
+            "9" * 32,
+            fanhao="P-MISS",
+            size=6413744448,
+            status="need_preview",
+            ed2k="ed2k://|file|P-MISS.mp4|6413744448|" + "9" * 32 + "|/",
+        )
+        # C-1 刚查重完也进入 need_preview 且 created_at 更早，直接定向验证 P-MISS 降级行为
+        ltx_submit_pipeline._process_preview(ltx_submit_store.get_item("9" * 32), ltx_submit_store.current_submit_config())
+        pm_item = ltx_submit_store.get_item("9" * 32)
+        check(
+            "全自动 98T 未匹配到色花堂帖子时降级 ready_review 并保留番号/ed2k/大小",
+            pm_item["status"] == "ready_review"
+            and pm_item["fanhao"] == "P-MISS"
+            and pm_item["size"] == 6413744448
+            and pm_item["ed2k"].startswith("ed2k://|file|P-MISS.mp4|6413744448|")
+            and "未匹配到同文件大小" in pm_item.get("error", ""),
+            pm_item,
+        )
+        ltx_submit_store.delete_item("9" * 32, clear_fanhao=True)
+    finally:
+        sehuatang_client.find_matching_thread = _orig_sht_find
 
     # 2) 全自动无 98T 自动入队 queued_submit + 识图不确定降级 ready_review
     frame_inspector.inspect_item_frames = lambda *a, **kw: {"ok": True, "engine": "vlm", "has_98t_watermark": False, "has_other_watermark": False, "has_chinese_subtitle": True, "confidence": "high", "summary": "无水印有中字"}
@@ -877,6 +946,7 @@ try:
     )
 
     # 4) 验证全自动达到每日上限后自动停止全部阶段（含 queued_submit / need_preview / collected）
+    ltx_submit_store.clear_state()
     ltx_submit_store.save_submit_config({
         "ENABLED": True,
         "JAVDB_CRON": "* * * * *",
@@ -997,7 +1067,7 @@ class _MockSerialSess:
 ltx_submit_store.clear_state()
 _cur_sess = _MockSerialSess(_s_details, _s_list_3)
 _cursor = javdb_crawler.JavDBCrawlSession(
-    {"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_PAGES": 1},
+    {"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_LINKS": 20},
     session=_cur_sess,
 )
 _r1 = _cursor.fetch_one()
@@ -1020,7 +1090,7 @@ check(
     (_r2, _cur_sess.visited),
 )
 
-# 2) 单详情页含 2 条 LTX ED2K：submitted 跳过第 2 条；skipped_98t 不重抓页面直接出第 2 条
+# 2) 单详情页含 2 条 LTX ED2K：skipped_dup 跳过第 2 条；submitted 继续获取第 2 条
 ltx_submit_store.clear_state()
 _multi_list = '<div class="grid-item column"><a href="/v/MultiEd1" class="box"><div class="video-title"><strong>MUL-001</strong> 多链1</div></a></div>'
 _h_m1a = "B" * 31 + "1"
@@ -1034,43 +1104,54 @@ _multi_detail = {
         '</div></body></html>'
     ),
 }
-_ms_sub = _MockSerialSess(_multi_detail, _multi_list)
-_mc_sub = javdb_crawler.JavDBCrawlSession(
-    {"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_PAGES": 1},
-    session=_ms_sub,
+_ms_dup = _MockSerialSess(_multi_detail, _multi_list)
+_mc_dup = javdb_crawler.JavDBCrawlSession(
+    {"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_LINKS": 20},
+    session=_ms_dup,
 )
-_mr1 = _mc_sub.fetch_one()
+_mr1 = _mc_dup.fetch_one()
 check(
     "同详情页多 ED2K 先仅入队第 1 条",
     _mr1.get("step_added") == 1 and _mr1.get("item_id") == _h_m1a and ltx_submit_store.get_item(_h_m1b) is None,
     _mr1,
 )
-ltx_submit_store.update_item(_h_m1a, status="submitted")
-_mr2 = _mc_sub.fetch_one()
+ltx_submit_store.update_item(_h_m1a, status="skipped_dup")
+_mr2 = _mc_dup.fetch_one()
 check(
-    "同详情页第 1 条 submitted 后自动跳过第 2 条并标记 seen",
+    "同详情页第 1 条 skipped_dup（已收录）后直接跳过第 2 条并标记 seen",
     _mr2.get("step_added") == 0 and _mr2.get("done") is True and ltx_submit_store.get_item(_h_m1b) is None and ltx_submit_store.is_javdb_seen("MultiEd1"),
     _mr2,
 )
 
 ltx_submit_store.clear_state()
-_ms_98t = _MockSerialSess(_multi_detail, _multi_list)
-_mc_98t = javdb_crawler.JavDBCrawlSession(
-    {"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_PAGES": 1},
-    session=_ms_98t,
+_ms_sub_cont = _MockSerialSess(_multi_detail, _multi_list)
+_mc_sub_cont = javdb_crawler.JavDBCrawlSession(
+    {"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_LINKS": 20},
+    session=_ms_sub_cont,
 )
-_mc_98t.fetch_one()
-ltx_submit_store.update_item(_h_m1a, status="skipped_98t")
-_detail_visits_before = sum(1 for u in _ms_98t.visited if "/v/MultiEd1" in u)
-_mr98 = _mc_98t.fetch_one()
-_detail_visits_after = sum(1 for u in _ms_98t.visited if "/v/MultiEd1" in u)
+_mc_sub_cont.fetch_one()
+ltx_submit_store.update_item(_h_m1a, status="submitted")
+_detail_visits_before = sum(1 for u in _ms_sub_cont.visited if "/v/MultiEd1" in u)
+_mr_sub2 = _mc_sub_cont.fetch_one()
+_detail_visits_after = sum(1 for u in _ms_sub_cont.visited if "/v/MultiEd1" in u)
 check(
-    "同详情页第 1 条 skipped_98t 后不重抓详情页直接吐出第 2 条",
-    _mr98.get("step_added") == 1
-    and _mr98.get("item_id") == _h_m1b
+    "同详情页第 1 条 submitted 后仍继续吐出第 2 条 LTX 链接",
+    _mr_sub2.get("step_added") == 1
+    and _mr_sub2.get("item_id") == _h_m1b
     and _detail_visits_before == 1
     and _detail_visits_after == 1,
-    (_mr98, _detail_visits_before, _detail_visits_after),
+    (_mr_sub2, _detail_visits_before, _detail_visits_after),
+)
+
+# 同影片手动补录多条待查重链接：首条 skipped_dup 时联动跳过同 javdb_id 其余 collected
+ltx_submit_store.clear_state()
+ltx_submit_store.upsert_item("E" * 31 + "1", fanhao="SIB-001", javdb_id="SibJ1", status="collected")
+ltx_submit_store.upsert_item("E" * 31 + "2", fanhao="SIB-001", javdb_id="SibJ1", status="collected")
+_sib_cnt = ltx_submit_store.skip_sibling_collected_by_javdb("SibJ1", exclude_id="E" * 31 + "1")
+check(
+    "skip_sibling_collected_by_javdb 联动跳过同影片其余待查重链接",
+    _sib_cnt == 1 and ltx_submit_store.get_item("E" * 31 + "2")["status"] == "skipped_dup",
+    (_sib_cnt, ltx_submit_store.get_item("E" * 31 + "2")),
 )
 
 # 3) 全自动模式严格闭环 + 识图不确定降级 ready_review 不阻塞继续抓取下一条
@@ -1087,7 +1168,7 @@ ltx_submit_store.save_submit_config({
     "CD2_TOKEN": "tok",
     "JAVDB_BASE": "https://javdb.com",
     "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"],
-    "JAVDB_MAX_PAGES": 1,
+    "JAVDB_MAX_LINKS": 20,
     "SUBMIT_GAP_SEC": 0,
     "DAILY_LIMIT": 10,
 })
@@ -1427,7 +1508,7 @@ class _MockSkipSess:
         return _R()
 
 _skip_sess = _MockSkipSess()
-_cr_res = javdb_crawler.crawl_entries({"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_PAGES": 1}, session=_skip_sess)
+_cr_res = javdb_crawler.crawl_entries({"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_LINKS": 20}, session=_skip_sess)
 check(
     "JavDB 巡检列表页按已获取番号直接跳过且不访问详情页",
     _cr_res.get("skipped_fanhao") == 1
@@ -1452,7 +1533,7 @@ class _MockSkipDetailSess:
             text = _detail_html_skip if "/v/" in url else _list_html_nofh
         return _R()
 
-_cr_det = javdb_crawler.crawl_entries({"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_PAGES": 1}, session=_MockSkipDetailSess())
+_cr_det = javdb_crawler.crawl_entries({"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_LINKS": 20}, session=_MockSkipDetailSess())
 check(
     "JavDB 详情页兜底按番号跳过且不重复入队",
     _cr_det.get("skipped_fanhao") == 1 and _cr_det.get("added") == 0,
@@ -1503,7 +1584,7 @@ class _MockPageWalkSess:
 
 _walk_sess = _MockPageWalkSess()
 _cr_walk = javdb_crawler.crawl_entries(
-    {"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_PAGES": 3},
+    {"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_LINKS": 1},
     session=_walk_sess,
 )
 check(
@@ -1541,7 +1622,7 @@ ltx_submit_store.mark_javdb_seen("Page1SeenA")
 ltx_submit_store.mark_javdb_seen("Page1SeenB")
 _dup_sess = _MockDupPageSess()
 _cr_dup = javdb_crawler.crawl_entries(
-    {"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_PAGES": 5},
+    {"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"], "JAVDB_MAX_LINKS": 20},
     session=_dup_sess,
 )
 check(
@@ -1550,7 +1631,7 @@ check(
     (_cr_dup, _dup_sess.visited),
 )
 
-# 入口链接自带 page=5 时，从 page=5 起翻到 page=6
+# 入口链接带 page=5 时也强制从第 1 页开始巡检
 class _MockStartPageSess:
     def __init__(self):
         self.visited = []
@@ -1560,7 +1641,7 @@ class _MockStartPageSess:
 
         class _R:
             status_code = 200
-            text = _list_p1 if "page=5" in url else _list_p2
+            text = _list_p2 if "page=2" in url else ("<html><body><div class='empty-message'>end</div></body></html>" if "page=3" in url else _list_p1)
 
         return _R()
 
@@ -1568,17 +1649,24 @@ class _MockStartPageSess:
 ltx_submit_store.mark_javdb_seen("Page2NewC")
 _start_sess = _MockStartPageSess()
 _cr_start = javdb_crawler.crawl_entries(
-    {"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX&page=5"], "JAVDB_MAX_PAGES": 2},
+    {"JAVDB_BASE": "https://javdb.com", "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX&page=5"], "JAVDB_MAX_LINKS": 5},
     session=_start_sess,
 )
 check(
-    "入口链接带 page=5 时依次请求 page=5 和 page=6",
-    _cr_start.get("scanned_pages") == 2
-    and len(_start_sess.visited) == 2
-    and "page=5" in _start_sess.visited[0]
-    and "page=6" in _start_sess.visited[1],
+    "入口链接带 page=5 时仍强制从第 1 页开始巡检",
+    len(_start_sess.visited) >= 2
+    and "page=" not in _start_sess.visited[0]
+    and "page=2" in _start_sess.visited[1],
     (_cr_start, _start_sess.visited),
 )
+
+# restart=True 取消旧游标并从第 1 页重新开始
+_r_old_sess = _MockSerialSess(_s_details, _s_list_3)
+ltx_submit_pipeline.trigger_crawl_async(session=_r_old_sess)
+_r_new_sess = _MockSerialSess(_s_details, _s_list_3)
+ok_restart, err_restart = ltx_submit_pipeline.trigger_crawl_async(restart=True, session=_r_new_sess)
+check("trigger_crawl_async(restart=True) 可重置未完成旧游标", ok_restart is True, err_restart)
+ltx_submit_pipeline.stop_crawl("测试清理")
 with ltx_submit_store._lock:  # noqa: SLF001
     _st_clean = ltx_submit_store._ensure_state_loaded_locked()  # noqa: SLF001
     for _k_seen in ("Page1SeenA", "Page1SeenB", "Page2NewC"):
@@ -1726,7 +1814,7 @@ _cr_sz = javdb_crawler.crawl_entries(
     {
         "JAVDB_BASE": "https://javdb.com",
         "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"],
-        "JAVDB_MAX_PAGES": 1,
+        "JAVDB_MAX_LINKS": 20,
         "MIN_SIZE_GB": 2.0,
     },
     session=_MockSizeCrawlSess(),
@@ -1750,7 +1838,7 @@ _sz_sess_dyn = javdb_crawler.JavDBCrawlSession(
     {
         "JAVDB_BASE": "https://javdb.com",
         "JAVDB_ENTRY_URLS": ["https://javdb.com/search?q=LTX"],
-        "JAVDB_MAX_PAGES": 1,
+        "JAVDB_MAX_LINKS": 20,
         "MIN_SIZE_GB": 0.0,
     },
     session=_MockSizeCrawlSess(),
@@ -1919,13 +2007,195 @@ finally:
     client.post("/api/ltx/submit/config", json={"DAILY_OFFLINE_LIMIT": 0, "ENABLED": False, "JAVDB_CRON": ""})
 
 # ===========================================================================
+print("\n=== F3. 色花堂（98T）搜索客户端、Bot 色花堂投稿与 API ===")
+# 真实大小匹配：6413744448 字节 == 5.97326 GiB，匹配标题【1V/5.97G/119分/1K】
+check(
+    "色花堂标题大小精确匹配 6413744448 -> 5.97G",
+    sehuatang_client.match_title_size("对黏腻满身大汗的中年大叔 SSIS-559【1V/5.97G/119分/1K】", 6413744448) == (2, "5.97G"),
+)
+check(
+    "色花堂标题大小不匹配不同体积",
+    sehuatang_client.match_title_size("SSIS-559【1V/3.20G/119分/1K】", 6413744448)[0] == 0,
+)
+
+_sht_search_html = """
+<html><body>
+<ul>
+  <li class="pbw" id="4001001">
+    <h3 class="xs3"><a href="forum.php?mod=viewthread&amp;tid=4001001&amp;highlight=SSIS-559">SSIS-559 旧帖【1V/5.97G/119分/1K】</a></h3>
+    <p><span>2026-10-01 09:00</span></p>
+  </li>
+  <li class="pbw" id="4006863">
+    <h3 class="xs3"><a href="forum.php?mod=viewthread&amp;tid=4006863&amp;highlight=SSIS-559">SSIS-559 最新帖【1V/5.97G/119分/1K】</a></h3>
+    <p><span>2026-12-28 12:30</span></p>
+  </li>
+  <li class="pbw" id="4009999">
+    <h3 class="xs3"><a href="forum.php?mod=viewthread&amp;tid=4009999&amp;highlight=SSIS-559">SSIS-559 不一致大小【1V/8.50G/119分/4K】</a></h3>
+    <p><span>2026-12-29 00:10</span></p>
+  </li>
+</ul>
+</body></html>
+"""
+
+
+class _FakeCookieJar:
+    def __init__(self):
+        self.data = {}
+
+    def set(self, k, v):
+        self.data[k] = v
+
+
+class _MockShtSession:
+    def __init__(self):
+        self.cookies = _FakeCookieJar()
+        self.gets = 0
+
+    def get(self, url, headers=None, timeout=25.0):
+        self.gets += 1
+
+        class _R:
+            status_code = 200
+            encoding = "utf-8"
+
+        r = _R()
+        if "_safe" not in self.cookies.data:
+            r.text = "<script>var safeid='SAFE12345';document.cookie='_safe='+safeid;</script>"
+        else:
+            r.text = '<form><input type="hidden" name="formhash" value="abcd1234"></form>'
+        return r
+
+    def post(self, url, data=None, headers=None, timeout=25.0):
+        class _R:
+            status_code = 200
+            encoding = "utf-8"
+            text = _sht_search_html
+
+        return _R()
+
+
+_mock_sht_sess = _MockShtSession()
+_sht_match = sehuatang_client.find_matching_thread("SSIS-559", 6413744448, {}, session=_mock_sht_sess)
+check(
+    "色花堂自动过 _safe 年龄门、提取 formhash 并按最新+同大小选中 tid=4006863",
+    _sht_match.get("ok") is True
+    and _sht_match.get("matched") is True
+    and _sht_match.get("tid") == 4006863
+    and "tid=4006863" in _sht_match.get("url", "")
+    and _mock_sht_sess.cookies.data.get("_safe") == "SAFE12345",
+    _sht_match,
+)
+
+# Telegram Bot 色花堂完整交互流程（按用户 4 张截图）
+_sht_item = {
+    "id": "4F609A0B921C00354DECF5BE0A8C36D6",
+    "ed2k": "ed2k://|file|SSIS-559.mp4%20LTX|6413744448|4F609A0B921C00354DECF5BE0A8C36D6|/",
+    "fanhao": "SSIS-559",
+    "javdb_url": "https://javdb.com/v/Ssis559",
+    "sehuatang_url": "https://www.sehuatang.net/forum.php?mod=viewthread&tid=4006863&highlight=SSIS-559",
+    "decision": {
+        "source": "sehuatang",
+        "watermark": "98t",
+        "sub_type": "hard",
+        "sehuatang_url": "https://www.sehuatang.net/forum.php?mod=viewthread&tid=4006863&highlight=SSIS-559",
+        "is_4k": False,
+        "is_60fps": False,
+    },
+}
+_tr_sht = _MockTransport([
+    {
+        "text": "🔍 ED2K 查重\n未在已收录资源或有效投稿中找到相同文件。\n📋 SSIS-559 · 番号状态\n没查询到此稿\n收录状态：暂未收录\n进行中：暂无",
+        "buttons": ["📮 进行投稿", "🏠 返回面板"],
+    },
+    {"text": "📮 投稿\n请选择资源来源。", "buttons": ["色花堂", "自制", "搬运"]},
+    {"text": "📮 色花堂投稿\n请提交色花堂对应的帖子链接。", "buttons": ["🏠 返回面板"]},
+    {"text": "🔍 正在检查色花堂来源，请稍候......", "buttons": []},
+    {
+        "text": "📋 核对投稿番号\n来源：色花堂\n番号: SSIS-559\n影片: SSIS-559【1V/5.97G/119分/1K】\n字幕: 无字幕",
+        "buttons": ["确认", "修改", "✅ 无字幕", "硬字幕", "软字幕", "⬜ 4K", "⬜ 60帧", "⬜ 分集"],
+    },
+    {
+        "text": "📋 核对投稿番号\n来源：色花堂\n番号: SSIS-559\n字幕: 硬字幕",
+        "buttons": ["确认", "修改", "无字幕", "✅ 硬字幕", "软字幕", "⬜ 4K", "⬜ 60帧", "⬜ 分集"],
+    },
+    {"text": "✅ 已确认番号: SSIS-559\n请在 10 分钟内发送对应的完整 ED2K。", "buttons": ["打开认领来源"]},
+    {"text": "✅ 投稿成功\n番号: SSIS-559\nED2K 查重已通过，资源已进入发布队列。", "buttons": ["继续投稿"]},
+])
+_res_sht_sub = tg_submitter.submit_item_with_bot(_sht_item, live_cfg, transport=_tr_sht)
+_opt_ssis = "ed2k://|file|SSIS-559.mp4|6413744448|4F609A0B921C00354DECF5BE0A8C36D6|/"
+check(
+    "Bot 色花堂完整流程成功（跳过中间检查消息、选硬字幕、发优化 ED2K）",
+    _res_sht_sub["ok"] is True
+    and _res_sht_sub["status"] == "submitted"
+    and _tr_sht.clicked == ["📮 进行投稿", "色花堂", "硬字幕", "确认"]
+    and _tr_sht.sent == [_opt_ssis, _sht_item["sehuatang_url"], _opt_ssis],
+    (_res_sht_sub, _tr_sht.clicked, _tr_sht.sent),
+)
+
+# API：配置读写 BOT_REPLY_TIMEOUT / JAVDB_MAX_LINKS / SEHUATANG_* + sehuatang/test + search_sehuatang + decide(submit_98t)
+_r_new_cfg = client.post("/api/ltx/submit/config", json={
+    "BOT_REPLY_TIMEOUT": 150,
+    "JAVDB_MAX_LINKS": 15,
+    "SEHUATANG_BASE": "https://www.sehuatang.net",
+    "SEHUATANG_COOKIE": "_safe=testcookie9999",
+})
+_new_cfg_j = (_r_new_cfg.get_json() or {}).get("config") or {}
+check(
+    "API 保存并脱敏回显 BOT_REPLY_TIMEOUT / JAVDB_MAX_LINKS / SEHUATANG_COOKIE",
+    _r_new_cfg.status_code == 200
+    and _new_cfg_j.get("BOT_REPLY_TIMEOUT") == 150
+    and _new_cfg_j.get("JAVDB_MAX_LINKS") == 15
+    and "JAVDB_MAX_PAGES" not in _new_cfg_j
+    and str(_new_cfg_j.get("SEHUATANG_COOKIE") or "").startswith("****"),
+    _new_cfg_j,
+)
+
+_orig_sht_test = sehuatang_client.test_sehuatang
+_orig_sht_find_api = sehuatang_client.find_matching_thread
+try:
+    sehuatang_client.test_sehuatang = lambda cfg, keyword="SSIS-559": {"ok": True, "keyword": keyword, "count": 2, "error": ""}
+    _r_sht_test = client.post("/api/ltx/submit/sehuatang/test", json={"keyword": "SSIS-559"})
+    check("POST /api/ltx/submit/sehuatang/test 200", _r_sht_test.status_code == 200 and (_r_sht_test.get_json() or {}).get("ok") is True)
+
+    _sht_api_id = "4F609A0B921C00354DECF5BE0A8C36D6"
+    ltx_submit_store.upsert_item(_sht_api_id, fanhao="SSIS-559", size=6413744448, ed2k=_opt_ssis, status="ready_review")
+    sehuatang_client.find_matching_thread = lambda fh, sz, cfg: {
+        "ok": True, "matched": True, "url": _sht_item["sehuatang_url"], "title": "SSIS-559 5.97G", "matched_size": "5.97G", "error": "",
+    }
+    _r_sht_s = client.post(f"/api/ltx/submit/items/{_sht_api_id}/search_sehuatang", json={})
+    check(
+        "POST /api/ltx/submit/items/<id>/search_sehuatang 匹配并写回",
+        _r_sht_s.status_code == 200 and (_r_sht_s.get_json() or {}).get("item", {}).get("sehuatang_url") == _sht_item["sehuatang_url"],
+        _r_sht_s.get_json(),
+    )
+    _r_dec_98t = client.post(
+        f"/api/ltx/submit/items/{_sht_api_id}/decide",
+        json={"action": "submit_98t", "sub_type": "soft", "sehuatang_url": _sht_item["sehuatang_url"]},
+    )
+    _dec_98t_it = (_r_dec_98t.get_json() or {}).get("item") or {}
+    check(
+        "POST decide submit_98t 入队色花堂投稿",
+        _r_dec_98t.status_code == 200
+        and _dec_98t_it.get("status") == "queued_submit"
+        and (_dec_98t_it.get("decision") or {}).get("source") == "sehuatang"
+        and (_dec_98t_it.get("decision") or {}).get("sub_type") == "soft",
+        _dec_98t_it,
+    )
+    ltx_submit_store.delete_item(_sht_api_id, clear_fanhao=True)
+finally:
+    sehuatang_client.test_sehuatang = _orig_sht_test
+    sehuatang_client.find_matching_thread = _orig_sht_find_api
+
+# ===========================================================================
 print("\n=== G. HTML / JS / CSS 与红线校验 ===")
 html = open(os.path.join(BASE, "app", "templates", "index.html"), "r", encoding="utf-8").read()
 js_main = open(os.path.join(BASE, "app", "static", "js", "app.js"), "r", encoding="utf-8").read()
 js_sub = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), "r", encoding="utf-8").read()
 css = open(os.path.join(BASE, "app", "static", "css", "app.css"), "r", encoding="utf-8").read()
 
-check("版本号已升至 9.39.1", BASE_VERSION == "9.39.1", BASE_VERSION)
+check("版本号已升至 9.40.0", BASE_VERSION == "9.40.0", BASE_VERSION)
+check("HTML 含 Bot 超时、最大获取链接数与色花堂配置", 'id="ltxs-bot-timeout"' in html and 'id="ltxs-javdb-max-links"' in html and 'id="ltxs-sht-base"' in html and 'id="ltxs-sht-cookie"' in html and 'id="ltxs-sht-test-btn"' in html and 'id="ltxs-javdb-pages"' not in html)
+check("ltx_submit.js 含新配置与色花堂审图控件", "BOT_REPLY_TIMEOUT" in js_sub and "JAVDB_MAX_LINKS" in js_sub and "SEHUATANG_COOKIE" in js_sub and "submit_98t" in js_sub and "js-copy-ed2k" in js_sub and "js-sub-type" in js_sub and "js-sht-url" in js_sub)
 check("HTML 含每日离线上限输入框与徽章", 'id="ltxs-daily-offline-limit"' in html and 'id="ltxs-offline-daily-badge"' in html)
 check("ltx_submit.js 含 DAILY_OFFLINE_LIMIT 读写", "DAILY_OFFLINE_LIMIT" in js_sub and "ltxs-daily-offline-limit" in js_sub)
 check("HTML 含最小文件大小输入框", 'id="ltxs-min-size-gb"' in html)

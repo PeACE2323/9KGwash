@@ -9,7 +9,15 @@ from flask import Blueprint, Response, jsonify, request
 
 from .. import config as app_config
 from ..logging_setup import categorized
-from ..services import cd2_client, frame_inspector, javdb_crawler, ltx_submit_pipeline, ltx_submit_store, tg_submitter
+from ..services import (
+    cd2_client,
+    frame_inspector,
+    javdb_crawler,
+    ltx_submit_pipeline,
+    ltx_submit_store,
+    sehuatang_client,
+    tg_submitter,
+)
 
 bp = Blueprint("ltx_submit_api", __name__, url_prefix="/api/ltx/submit")
 logger = categorized("submit")
@@ -34,6 +42,8 @@ def _merged_creds_from_request(data: dict) -> dict:
         "CD2_OFFLINE_DIR",
         "JAVDB_BASE",
         "JAVDB_COOKIE",
+        "SEHUATANG_BASE",
+        "SEHUATANG_COOKIE",
         "VLM_API_BASE",
         "VLM_API_KEY",
         "VLM_MODEL",
@@ -80,8 +90,9 @@ def save_config():
         "SUBMIT_MODE",
         "AUTO_CLEAN_OFFLINE",
         "OFFLINE_WAIT_SECONDS",
+        "BOT_REPLY_TIMEOUT",
         "JAVDB_ENTRY_URLS",
-        "JAVDB_MAX_PAGES",
+        "JAVDB_MAX_LINKS",
         "JAVDB_CRON",
         "EXCLUDE_KEYWORDS",
         "MIN_SIZE_GB",
@@ -104,6 +115,8 @@ def save_config():
         f"📮 [投稿] 配置已保存：模式={'全自动' if res.get('SUBMIT_MODE') == 'auto' else '手动'}，"
         f"定时={'启用' if res.get('ENABLED') else '关闭'}，"
         f"演练={'是' if res.get('DRY_RUN') else '否'}，"
+        f"Bot超时={res.get('BOT_REPLY_TIMEOUT')}s，"
+        f"最大获取链接={res.get('JAVDB_MAX_LINKS')}，"
         f"最小体积={min_sz}，"
         f"每日离线上限={res.get('DAILY_OFFLINE_LIMIT') or '不限'}，"
         f"CD2离线目录={res.get('CD2_OFFLINE_DIR') or '未设置'}，"
@@ -243,6 +256,15 @@ def inspector_test():
     return jsonify({"ok": bool(res.get("ok")), "result": res, "error": res.get("error") or ""})
 
 
+@bp.route("/sehuatang/test", methods=["POST"])
+def sehuatang_test():
+    data = request.get_json(silent=True) or {}
+    cfg = _merged_creds_from_request(data)
+    kw = str(data.get("keyword") or "SSIS-559").strip() or "SSIS-559"
+    res = sehuatang_client.test_sehuatang(cfg, keyword=kw)
+    return jsonify({"ok": bool(res.get("ok")), "result": res, "error": res.get("error") or ""})
+
+
 # ---------------------------------------------------------------------------
 # JavDB 巡检 / 手动补录
 # ---------------------------------------------------------------------------
@@ -250,13 +272,14 @@ def inspector_test():
 def crawl():
     data = request.get_json(silent=True) or {}
     force = bool(data.get("force", False))
-    max_pages = data.get("max_pages")
-    if max_pages is not None:
+    restart = bool(data.get("restart", False))
+    max_links = data.get("max_links")
+    if max_links is not None:
         try:
-            max_pages = int(max_pages)
+            max_links = int(max_links)
         except (TypeError, ValueError):
-            max_pages = None
-    ok, err = ltx_submit_pipeline.trigger_crawl_async(force=force, max_pages=max_pages)
+            max_links = None
+    ok, err = ltx_submit_pipeline.trigger_crawl_async(force=force, max_links=max_links, restart=restart)
     if not ok:
         return jsonify({"ok": False, "error": err}), 409
     return jsonify({"ok": True, "worker": ltx_submit_pipeline.worker_status()})
@@ -323,6 +346,30 @@ def frame(item_id: str, filename: str):
     return Response(raw, status=200, mimetype="image/jpeg", headers={"Cache-Control": "private, max-age=3600"})
 
 
+@bp.route("/items/<item_id>/search_sehuatang", methods=["POST"])
+def search_sehuatang(item_id: str):
+    item = ltx_submit_store.get_item(item_id)
+    if not item:
+        return jsonify({"ok": False, "error": "条目不存在"}), 404
+    fh = str(item.get("fanhao") or "").strip()
+    if not fh:
+        return jsonify({"ok": False, "error": "当前条目缺少番号，无法搜索色花堂"}), 400
+    cfg = ltx_submit_store.current_submit_config()
+    res = sehuatang_client.find_matching_thread(fh, int(item.get("size") or 0), cfg)
+    if res.get("ok") and res.get("matched") and res.get("url"):
+        updated = ltx_submit_store.update_item(
+            item_id,
+            sehuatang_url=res["url"],
+            sehuatang_title=res.get("title") or "",
+            sehuatang_info=res,
+            decision={"source": "sehuatang", "watermark": "98t", "sehuatang_url": res["url"]},
+            error="",
+        )
+        return jsonify({"ok": True, "result": res, "item": updated})
+    updated = ltx_submit_store.update_item(item_id, sehuatang_info=res)
+    return jsonify({"ok": bool(res.get("ok")), "result": res, "item": updated, "error": res.get("error") or ""})
+
+
 @bp.route("/items/<item_id>/decide", methods=["POST"])
 def decide(item_id: str):
     item = ltx_submit_store.get_item(item_id)
@@ -330,19 +377,30 @@ def decide(item_id: str):
         return jsonify({"ok": False, "error": "条目不存在"}), 404
     data = request.get_json(silent=True) or {}
     action = str(data.get("action") or "").strip().lower()
-    is_4k = bool(data.get("is_4k", (item.get("decision") or {}).get("is_4k", False)))
-    is_60fps = bool(data.get("is_60fps", (item.get("decision") or {}).get("is_60fps", False)))
-    is_cn_sub = bool(data.get("is_cn_sub", (item.get("decision") or {}).get("is_cn_sub", False)))
+    prev_dec = item.get("decision") or {}
+    is_4k = bool(data.get("is_4k", prev_dec.get("is_4k", False)))
+    is_60fps = bool(data.get("is_60fps", prev_dec.get("is_60fps", False)))
+    sub_type = str(data.get("sub_type") or prev_dec.get("sub_type") or "").strip().lower()
+    if sub_type not in ("none", "hard", "soft"):
+        if bool(data.get("is_cn_sub", prev_dec.get("is_cn_sub", False))):
+            sub_type = "soft" if (item.get("probe") or {}).get("has_cn_sub_stream") else "hard"
+        else:
+            sub_type = "none"
+    is_cn_sub = sub_type in ("hard", "soft") or bool(data.get("is_cn_sub", False))
     remark = str(data.get("remark") or "").strip()[:120]
     custom_wm = str(data.get("custom_watermark") or "").strip()[:60]
+    sht_url = str(data.get("sehuatang_url") or prev_dec.get("sehuatang_url") or item.get("sehuatang_url") or "").strip()
 
     if action == "submit_none":
         updated = ltx_submit_store.update_item(
             item_id,
             status="queued_submit",
             decision={
+                "source": "repost",
                 "watermark": "none",
                 "custom_watermark": "",
+                "sehuatang_url": "",
+                "sub_type": sub_type,
                 "is_4k": is_4k,
                 "is_60fps": is_60fps,
                 "is_cn_sub": is_cn_sub,
@@ -361,8 +419,49 @@ def decide(item_id: str):
             item_id,
             status="queued_submit",
             decision={
+                "source": "repost",
                 "watermark": "custom",
                 "custom_watermark": custom_wm,
+                "sehuatang_url": "",
+                "sub_type": sub_type,
+                "is_4k": is_4k,
+                "is_60fps": is_60fps,
+                "is_cn_sub": is_cn_sub,
+                "remark": remark,
+            },
+            frames=[],
+            corners=[],
+            error="",
+        )
+        ltx_submit_store.remove_frames_dir(item_id)
+        ltx_submit_pipeline.wake_worker()
+    elif action == "submit_98t":
+        sht_title = str(item.get("sehuatang_title") or "")
+        sht_info = item.get("sehuatang_info") or {}
+        if not sht_url:
+            fh = str(item.get("fanhao") or "").strip()
+            if fh:
+                cfg = ltx_submit_store.current_submit_config()
+                sht_res = sehuatang_client.find_matching_thread(fh, int(item.get("size") or 0), cfg)
+                sht_info = sht_res
+                if sht_res.get("ok") and sht_res.get("matched") and sht_res.get("url"):
+                    sht_url = str(sht_res["url"]).strip()
+                    sht_title = str(sht_res.get("title") or "").strip()
+        if not sht_url:
+            err_msg = str(sht_info.get("error") or "请先填入色花堂帖子链接或点击搜98堂")
+            return jsonify({"ok": False, "error": err_msg}), 400
+        updated = ltx_submit_store.update_item(
+            item_id,
+            status="queued_submit",
+            sehuatang_url=sht_url,
+            sehuatang_title=sht_title,
+            sehuatang_info=sht_info,
+            decision={
+                "source": "sehuatang",
+                "watermark": "98t",
+                "custom_watermark": "",
+                "sehuatang_url": sht_url,
+                "sub_type": sub_type,
                 "is_4k": is_4k,
                 "is_60fps": is_60fps,
                 "is_cn_sub": is_cn_sub,
@@ -378,10 +477,17 @@ def decide(item_id: str):
         updated = ltx_submit_store.update_item(
             item_id,
             status="skipped_98t",
-            decision={"watermark": "98t", "is_4k": is_4k, "is_60fps": is_60fps, "is_cn_sub": is_cn_sub, "remark": remark},
+            decision={
+                "watermark": "98t",
+                "sub_type": sub_type,
+                "is_4k": is_4k,
+                "is_60fps": is_60fps,
+                "is_cn_sub": is_cn_sub,
+                "remark": remark,
+            },
             frames=[],
             corners=[],
-            error="人工标记含 98T 水印，已跳过防违规",
+            error="人工标记含 98T 水印，已跳过",
         )
         ltx_submit_store.remove_frames_dir(item_id)
         ltx_submit_pipeline.wake_worker()
@@ -417,7 +523,9 @@ def retry(item_id: str):
     target = str(data.get("stage") or "").strip().lower()
     if target not in ("collected", "need_preview", "ready_review", "queued_submit"):
         dec = item.get("decision") or {}
-        if dec.get("watermark") in ("none", "custom"):
+        if dec.get("watermark") in ("none", "custom") or (
+            dec.get("watermark") == "98t" and (dec.get("sehuatang_url") or item.get("sehuatang_url"))
+        ):
             target = "queued_submit"
         elif item.get("frames"):
             target = "ready_review"

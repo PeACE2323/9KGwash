@@ -55,7 +55,7 @@ VALID_STATUSES = (
     "failed",
 )
 
-SECRET_KEYS = ("TG_API_HASH", "CD2_PASS", "CD2_TOKEN", "JAVDB_COOKIE", "VLM_API_KEY")
+SECRET_KEYS = ("TG_API_HASH", "CD2_PASS", "CD2_TOKEN", "JAVDB_COOKIE", "VLM_API_KEY", "SEHUATANG_COOKIE")
 
 DEFAULT_SUBMIT_CONFIG = {
     # 定时自动巡检与自动流水线总开关（手动操作不受此开关限制，仅受 paused 熔断限制）
@@ -73,6 +73,7 @@ DEFAULT_SUBMIT_CONFIG = {
     "TG_API_HASH": "",
     "TG_BOT_USERNAME": "",
     "PROXY_URL": "",
+    "BOT_REPLY_TIMEOUT": 90,
     # CloudDrive2 配置
     "CD2_BASE": "",
     "CD2_USER": "",
@@ -84,11 +85,14 @@ DEFAULT_SUBMIT_CONFIG = {
     # JavDB 巡检配置
     "JAVDB_BASE": "https://javdb.com",
     "JAVDB_ENTRY_URLS": ["https://javdb.com/search?from_recent=1&q=LTX"],
-    "JAVDB_MAX_PAGES": 3,
+    "JAVDB_MAX_LINKS": 20,
     "JAVDB_COOKIE": "",
     "JAVDB_CRON": "",
     "EXCLUDE_KEYWORDS": [],
     "MIN_SIZE_GB": 0.0,
+    # 色花堂（98T）搜索配置
+    "SEHUATANG_BASE": "https://www.sehuatang.net",
+    "SEHUATANG_COOKIE": "",
     # 风控与限速
     "STEP_DELAY_MIN": 1.5,
     "STEP_DELAY_MAX": 3.0,
@@ -227,6 +231,7 @@ def normalize_submit_config(raw: dict) -> dict:
     out["TG_API_HASH"] = str(out.get("TG_API_HASH") or "").strip()
     out["TG_BOT_USERNAME"] = str(out.get("TG_BOT_USERNAME") or "").strip().lstrip("@")
     out["PROXY_URL"] = str(out.get("PROXY_URL") or "").strip()
+    out["BOT_REPLY_TIMEOUT"] = _clamp_int(out.get("BOT_REPLY_TIMEOUT"), 90, 10, 600)
 
     out["CD2_BASE"] = str(out.get("CD2_BASE") or "").strip().rstrip("/")
     out["CD2_USER"] = str(out.get("CD2_USER") or "").strip()
@@ -242,11 +247,17 @@ def normalize_submit_config(raw: dict) -> dict:
     out["JAVDB_BASE"] = (str(out.get("JAVDB_BASE") or "https://javdb.com").strip().rstrip("/")) or "https://javdb.com"
     entries = _norm_str_list(out.get("JAVDB_ENTRY_URLS"), split_newline_only=True)
     out["JAVDB_ENTRY_URLS"] = entries or list(DEFAULT_SUBMIT_CONFIG["JAVDB_ENTRY_URLS"])
-    out["JAVDB_MAX_PAGES"] = _clamp_int(out.get("JAVDB_MAX_PAGES"), 3, 1, 20)
+    out.pop("JAVDB_MAX_PAGES", None)
+    out["JAVDB_MAX_LINKS"] = _clamp_int(out.get("JAVDB_MAX_LINKS"), 20, 1, 500)
     out["JAVDB_COOKIE"] = str(out.get("JAVDB_COOKIE") or "").strip()
     out["JAVDB_CRON"] = str(out.get("JAVDB_CRON") or "").strip()
     out["EXCLUDE_KEYWORDS"] = _norm_str_list(out.get("EXCLUDE_KEYWORDS"), lower=True)
     out["MIN_SIZE_GB"] = round(_clamp_float(out.get("MIN_SIZE_GB"), 0.0, 0.0, 200.0), 2)
+
+    out["SEHUATANG_BASE"] = (
+        str(out.get("SEHUATANG_BASE") or "https://www.sehuatang.net").strip().rstrip("/")
+    ) or "https://www.sehuatang.net"
+    out["SEHUATANG_COOKIE"] = str(out.get("SEHUATANG_COOKIE") or "").strip()
 
     dmin = _clamp_float(out.get("STEP_DELAY_MIN"), 1.5, 0.0, 30.0)
     dmax = _clamp_float(out.get("STEP_DELAY_MAX"), 3.0, 0.0, 60.0)
@@ -299,6 +310,7 @@ def masked_config() -> dict:
     out["has_cd2_token"] = bool(cfg.get("CD2_TOKEN"))
     out["has_javdb_cookie"] = bool(cfg.get("JAVDB_COOKIE"))
     out["has_vlm_api_key"] = bool(cfg.get("VLM_API_KEY"))
+    out["has_sehuatang_cookie"] = bool(cfg.get("SEHUATANG_COOKIE"))
     return out
 
 
@@ -514,6 +526,9 @@ def _default_item(item_id: str) -> dict:
         "javdb_id": "",
         "javdb_url": "",
         "cover_url": "",
+        "sehuatang_url": "",
+        "sehuatang_title": "",
+        "sehuatang_info": {},
         "status": "collected",
         "bot_check_text": "",
         "frames": [],
@@ -521,8 +536,11 @@ def _default_item(item_id: str) -> dict:
         "probe": {},
         "inspect": {},
         "decision": {
+            "source": "repost",
             "watermark": "",
             "custom_watermark": "",
+            "sub_type": "none",
+            "sehuatang_url": "",
             "is_4k": False,
             "is_60fps": False,
             "is_cn_sub": False,
@@ -961,6 +979,37 @@ def mark_javdb_seen(javdb_id: str) -> None:
         _save_state_locked()
 
 
+def skip_sibling_collected_by_javdb(javdb_id: str, exclude_id: str = "", reason: str = "") -> int:
+    """当某部影片的首个链接确认已收录时，将同 ``javdb_id`` 的其余 ``collected`` 条目标为 ``skipped_dup``。"""
+    jid = str(javdb_id or "").strip()
+    if not jid:
+        return 0
+    excl = _norm_id(exclude_id)
+    now = time.time()
+    skip_reason = str(reason or "同影片首个链接已收录，自动跳过").strip()
+    skipped = 0
+    with _lock:
+        st = _ensure_state_loaded_locked()
+        items = st.get("items") or {}
+        for k, entry in items.items():
+            if not isinstance(entry, dict):
+                continue
+            if _norm_id(k) == excl:
+                continue
+            if str(entry.get("javdb_id") or "").strip() != jid:
+                continue
+            if entry.get("status") != "collected":
+                continue
+            entry["status"] = "skipped_dup"
+            entry["error"] = skip_reason
+            entry["updated_at"] = now
+            _sync_fanhao_record_locked(st, entry)
+            skipped += 1
+        if skipped:
+            _save_state_locked()
+    return skipped
+
+
 def daily_submitted_count() -> int:
     with _lock:
         st = _ensure_state_loaded_locked()
@@ -1084,7 +1133,7 @@ def _sched_tick() -> None:
     try:
         from . import ltx_submit_pipeline  # 惰性导入
 
-        ltx_submit_pipeline.trigger_crawl_async(force=False)
+        ltx_submit_pipeline.trigger_crawl_async(force=False, restart=True)
     except Exception as e:  # noqa: BLE001
         logger.error(f"📮 [投稿] 定时巡检触发失败: {e}")
 

@@ -57,13 +57,13 @@ DEFAULT_BOT_REPLY_TIMEOUT = 90.0
 
 
 def _resolve_bot_timeout(cfg: dict | None, timeout: float | None = None) -> float:
-    """解析 Bot 等待超时：显式传参优先，否则读取配置 BOT_REPLY_TIMEOUT（10~300s），默认 90s。"""
+    """解析 Bot 等待超时：显式传参优先，否则读取配置 BOT_REPLY_TIMEOUT（10~600s），默认 90s。"""
     if timeout is not None:
         return max(0.1, float(timeout))
     raw = (cfg or {}).get("BOT_REPLY_TIMEOUT")
     if raw is not None and str(raw).strip() != "":
         try:
-            return max(10.0, min(300.0, float(raw)))
+            return max(10.0, min(600.0, float(raw)))
         except (TypeError, ValueError):
             pass
     return DEFAULT_BOT_REPLY_TIMEOUT
@@ -184,7 +184,7 @@ def find_button_text(buttons, keyword: str) -> str:
     flat = _flatten_buttons(buttons)
     # 优先精确匹配（去除 emoji 与空白后比较）
     for btn in flat:
-        cleaned = re.sub(r"[\s✅☑️📌🏠🌸🏷️]+", "", btn).lower()
+        cleaned = re.sub(r"[\s✅☑️📌🏠🌸🏷️⬜☐]+", "", btn).lower()
         if cleaned == kw:
             return btn
     for btn in flat:
@@ -367,16 +367,34 @@ def parse_check_reply(
     }
 
 
+_FATAL_VERIFY_KEYWORDS = (
+    "链接无效",
+    "帖子不存在",
+    "未找到帖子",
+    "解析失败",
+)
+
+
 def parse_verify_reply(text: str, buttons=None, expected_fanhao: str = "") -> dict:
     """解析图 4 风格的「核对投稿番号」回复。"""
     body = str(text or "")
     flat_btns = _flatten_buttons(buttons)
     risk = detect_risk_or_ban(body)
     if risk:
-        return {"matched": True, "fanhao": "", "fanhao_ok": False, "buttons": flat_btns, "risk": risk}
+        return {"matched": True, "fanhao": "", "fanhao_ok": False, "fatal_error": "", "buttons": flat_btns, "risk": risk}
+
+    if "❌" in body or any(kw in body for kw in _FATAL_VERIFY_KEYWORDS):
+        return {
+            "matched": True,
+            "fanhao": "",
+            "fanhao_ok": False,
+            "fatal_error": body.strip()[:160],
+            "buttons": flat_btns,
+            "risk": "",
+        }
 
     if "核对投稿番号" not in body:
-        return {"matched": False, "fanhao": "", "fanhao_ok": False, "buttons": flat_btns, "risk": ""}
+        return {"matched": False, "fanhao": "", "fanhao_ok": False, "fatal_error": "", "buttons": flat_btns, "risk": ""}
 
     m = re.search(r"番号[:：]\s*([A-Za-z0-9._-]+)", body)
     got = _norm_fanhao(m.group(1)) if m else ""
@@ -385,7 +403,7 @@ def parse_verify_reply(text: str, buttons=None, expected_fanhao: str = "") -> di
         ok = bool(got and got == exp)
     else:
         ok = bool(got)
-    return {"matched": True, "fanhao": got, "fanhao_ok": ok, "buttons": flat_btns, "risk": ""}
+    return {"matched": True, "fanhao": got, "fanhao_ok": ok, "fatal_error": "", "buttons": flat_btns, "risk": ""}
 
 
 def parse_success_reply(text: str) -> dict:
@@ -1066,7 +1084,7 @@ def submit_item_with_bot(
     transport=None,
     timeout: float | None = None,
 ) -> dict:
-    """执行完整事务化投稿流程（图 1 → 可选补发番号图 2 → 搬运 → 核对 → 水印/标签 → 确认 → 投稿成功）。
+    """执行完整事务化投稿流程（支持「搬运」与「色花堂」双来源）。
 
     返回 ``{"ok": bool, "status": "submitted"|"skipped_dup"|"failed", "reason": str, "bot_reply": str, "dry_run": bool}``。
     """
@@ -1077,21 +1095,47 @@ def submit_item_with_bot(
     fanhao = _resolve_item_fanhao(item)
     decision = item.get("decision") or {}
     watermark = str(decision.get("watermark") or "none").strip().lower()
+    source = str(decision.get("source") or "").strip().lower()
+    if not source:
+        source = "sehuatang" if watermark == "98t" else "repost"
+    sehuatang_url = str(decision.get("sehuatang_url") or item.get("sehuatang_url") or "").strip()
     custom_wm = str(decision.get("custom_watermark") or "").strip()
     is_4k = bool(decision.get("is_4k", False))
     is_60fps = bool(decision.get("is_60fps", False))
     is_cn_sub = bool(decision.get("is_cn_sub", False))
+    sub_type = str(decision.get("sub_type") or "").strip().lower()
+    if sub_type not in ("none", "hard", "soft"):
+        if (item.get("probe") or {}).get("has_cn_sub_stream"):
+            sub_type = "soft"
+        elif is_cn_sub:
+            sub_type = "hard"
+        else:
+            sub_type = "none"
     remark = str(decision.get("remark") or "").strip()
 
-    if not ed2k or not javdb_url:
-        return {"ok": False, "status": "failed", "reason": "缺少 ED2K 或 JavDB 详情页链接", "bot_reply": "", "dry_run": False}
-    if watermark not in ("none", "custom"):
-        return {"ok": False, "status": "failed", "reason": f"不支持的水印决策: {watermark}", "bot_reply": "", "dry_run": False}
+    if source == "sehuatang" or watermark == "98t":
+        source = "sehuatang"
+        if not ed2k or not sehuatang_url:
+            return {
+                "ok": False,
+                "status": "failed",
+                "reason": "缺少 ED2K 或色花堂帖子链接",
+                "bot_reply": "",
+                "dry_run": False,
+            }
+    else:
+        source = "repost"
+        if not ed2k or not javdb_url:
+            return {"ok": False, "status": "failed", "reason": "缺少 ED2K 或 JavDB 详情页链接", "bot_reply": "", "dry_run": False}
+        if watermark not in ("none", "custom"):
+            return {"ok": False, "status": "failed", "reason": f"不支持的水印决策: {watermark}", "bot_reply": "", "dry_run": False}
 
     if cfg.get("DRY_RUN", True):
+        src_label = "色花堂" if source == "sehuatang" else "搬运"
+        extra = f", 帖子={sehuatang_url}" if source == "sehuatang" else f", 水印={watermark}"
         logger.info(
             f"📮 [投稿] [Dry Run] 模拟投稿 {fanhao or item.get('id')}"
-            f"（水印={watermark}, 4K={is_4k}, 60帧={is_60fps}, 中字={is_cn_sub}）。"
+            f"（来源={src_label}{extra}, 字幕={sub_type}, 4K={is_4k}, 60帧={is_60fps}）。"
         )
         return {
             "ok": True,
@@ -1133,8 +1177,9 @@ def submit_item_with_bot(
             # 2) 点「进行投稿」→ 等待选择资源来源
             _sleep_step(cfg)
             tr.click_button(r1, btn_start)
+            src_btn_kw = "色花堂" if source == "sehuatang" else "搬运"
             r2 = tr.wait_for(
-                lambda t, b: bool(detect_risk_or_ban(t)) or ("资源来源" in t) or bool(find_button_text(b, "搬运")),
+                lambda t, b: bool(detect_risk_or_ban(t)) or ("资源来源" in t) or bool(find_button_text(b, src_btn_kw)),
                 timeout=wait_timeout,
             )
             if not r2:
@@ -1143,27 +1188,33 @@ def submit_item_with_bot(
             if risk:
                 _trip_circuit(risk)
                 return {"ok": False, "status": "failed", "reason": risk, "bot_reply": r2["text"], "dry_run": False}
-            btn_repost = find_button_text(r2["buttons"], "搬运")
-            if not btn_repost:
-                return {"ok": False, "status": "failed", "reason": "步骤2缺少「搬运」按钮", "bot_reply": r2["text"], "dry_run": False}
+            btn_source = find_button_text(r2["buttons"], src_btn_kw)
+            if not btn_source:
+                return {"ok": False, "status": "failed", "reason": f"步骤2缺少「{src_btn_kw}」按钮", "bot_reply": r2["text"], "dry_run": False}
 
-            # 3) 点「搬运」→ 等待提交网站链接提示
+            # 3) 点「色花堂」/「搬运」→ 等待提交链接提示
             _sleep_step(cfg)
-            tr.click_button(r2, btn_repost)
-            r3 = tr.wait_for(
-                lambda t, b: bool(detect_risk_or_ban(t)) or ("搬运投稿" in t) or ("网站链接" in t),
-                timeout=wait_timeout,
-            )
+            tr.click_button(r2, btn_source)
+            if source == "sehuatang":
+                r3 = tr.wait_for(
+                    lambda t, b: bool(detect_risk_or_ban(t)) or ("色花堂投稿" in t) or ("帖子链接" in t),
+                    timeout=wait_timeout,
+                )
+            else:
+                r3 = tr.wait_for(
+                    lambda t, b: bool(detect_risk_or_ban(t)) or ("搬运投稿" in t) or ("网站链接" in t),
+                    timeout=wait_timeout,
+                )
             if not r3:
-                return {"ok": False, "status": "failed", "reason": "步骤3超时：未收到搬运投稿提示", "bot_reply": "", "dry_run": False}
+                return {"ok": False, "status": "failed", "reason": f"步骤3超时：未收到{src_btn_kw}投稿提示", "bot_reply": "", "dry_run": False}
             risk = detect_risk_or_ban(r3["text"])
             if risk:
                 _trip_circuit(risk)
                 return {"ok": False, "status": "failed", "reason": risk, "bot_reply": r3["text"], "dry_run": False}
 
-            # 4) 发送 JavDB 详情页 URL → 等待核对投稿番号
+            # 4) 发送来源 URL → 等待核对投稿番号（自动跳过「正在检查色花堂来源，请稍候...」）
             _sleep_step(cfg)
-            tr.send_text(javdb_url)
+            tr.send_text(sehuatang_url if source == "sehuatang" else javdb_url)
             r4 = tr.wait_for(lambda t, b: parse_verify_reply(t, b, expected_fanhao=fanhao)["matched"], timeout=wait_timeout)
             if not r4:
                 return {"ok": False, "status": "failed", "reason": "步骤4超时：未收到核对投稿番号面板", "bot_reply": "", "dry_run": False}
@@ -1171,6 +1222,8 @@ def submit_item_with_bot(
             if p4.get("risk"):
                 _trip_circuit(p4["risk"])
                 return {"ok": False, "status": "failed", "reason": p4["risk"], "bot_reply": r4["text"], "dry_run": False}
+            if p4.get("fatal_error"):
+                return {"ok": False, "status": "failed", "reason": p4["fatal_error"], "bot_reply": r4["text"], "dry_run": False}
             if not p4["fanhao_ok"]:
                 return {
                     "ok": False,
@@ -1182,35 +1235,36 @@ def submit_item_with_bot(
 
             cur = r4
 
-            # 5) 选择水印
-            _sleep_step(cfg)
-            if watermark == "none":
-                btn_wm = find_button_text(cur["buttons"], "无水印")
-                if not btn_wm:
-                    return {"ok": False, "status": "failed", "reason": "步骤5缺少「无水印」按钮", "bot_reply": cur["text"], "dry_run": False}
-                if "✅" not in btn_wm and "☑" not in btn_wm:
+            # 5) 搬运来源选择水印；色花堂来源跳过水印步骤
+            if source != "sehuatang":
+                _sleep_step(cfg)
+                if watermark == "none":
+                    btn_wm = find_button_text(cur["buttons"], "无水印")
+                    if not btn_wm:
+                        return {"ok": False, "status": "failed", "reason": "步骤5缺少「无水印」按钮", "bot_reply": cur["text"], "dry_run": False}
+                    if "✅" not in btn_wm and "☑" not in btn_wm:
+                        tr.click_button(cur, btn_wm)
+                        r_wm = tr.wait_for(lambda t, b: ("核对投稿番号" in t and "无水印" in t) or bool(detect_risk_or_ban(t)), timeout=wait_timeout)
+                        if r_wm:
+                            risk = detect_risk_or_ban(r_wm["text"])
+                            if risk:
+                                _trip_circuit(risk)
+                                return {"ok": False, "status": "failed", "reason": risk, "bot_reply": r_wm["text"], "dry_run": False}
+                            cur = r_wm
+                else:
+                    btn_wm = find_button_text(cur["buttons"], "自定义水印")
+                    if not btn_wm:
+                        return {"ok": False, "status": "failed", "reason": "步骤5缺少「自定义水印」按钮", "bot_reply": cur["text"], "dry_run": False}
                     tr.click_button(cur, btn_wm)
-                    r_wm = tr.wait_for(lambda t, b: ("核对投稿番号" in t and "无水印" in t) or bool(detect_risk_or_ban(t)), timeout=wait_timeout)
-                    if r_wm:
-                        risk = detect_risk_or_ban(r_wm["text"])
-                        if risk:
-                            _trip_circuit(risk)
-                            return {"ok": False, "status": "failed", "reason": risk, "bot_reply": r_wm["text"], "dry_run": False}
+                    r_wm = tr.wait_for(lambda t, b: ("水印" in t) or bool(detect_risk_or_ban(t)), timeout=wait_timeout)
+                    if r_wm and custom_wm and ("请输入" in r_wm["text"] or "发送" in r_wm["text"]):
+                        _sleep_step(cfg)
+                        tr.send_text(custom_wm)
+                        r_wm2 = tr.wait_for(lambda t, b: ("核对投稿番号" in t) or bool(detect_risk_or_ban(t)), timeout=wait_timeout)
+                        if r_wm2:
+                            cur = r_wm2
+                    elif r_wm:
                         cur = r_wm
-            else:
-                btn_wm = find_button_text(cur["buttons"], "自定义水印")
-                if not btn_wm:
-                    return {"ok": False, "status": "failed", "reason": "步骤5缺少「自定义水印」按钮", "bot_reply": cur["text"], "dry_run": False}
-                tr.click_button(cur, btn_wm)
-                r_wm = tr.wait_for(lambda t, b: ("水印" in t) or bool(detect_risk_or_ban(t)), timeout=wait_timeout)
-                if r_wm and custom_wm and ("请输入" in r_wm["text"] or "发送" in r_wm["text"]):
-                    _sleep_step(cfg)
-                    tr.send_text(custom_wm)
-                    r_wm2 = tr.wait_for(lambda t, b: ("核对投稿番号" in t) or bool(detect_risk_or_ban(t)), timeout=wait_timeout)
-                    if r_wm2:
-                        cur = r_wm2
-                elif r_wm:
-                    cur = r_wm
 
             # 可选勾选 4K / 60帧
             for flag, label in ((is_4k, "4K"), (is_60fps, "60帧")):
@@ -1224,22 +1278,32 @@ def submit_item_with_bot(
                     if r_f:
                         cur = r_f
 
-            # 可选勾选「中字/中文字幕」按钮，找不到按钮则自动写入备注
-            if is_cn_sub:
-                btn_cn = ""
-                for kw in ("中文字幕", "中字", "中文", "字幕"):
-                    btn_cn = find_button_text(cur["buttons"], kw)
-                    if btn_cn:
-                        break
-                if btn_cn:
-                    if "✅" not in btn_cn and "☑" not in btn_cn:
+            # 字幕按钮：优先硬字幕 / 软字幕，搬运旧面板回退「中文字幕」或备注
+            if sub_type in ("hard", "soft"):
+                target_sub_kw = "硬字幕" if sub_type == "hard" else "软字幕"
+                btn_sub = find_button_text(cur["buttons"], target_sub_kw)
+                if btn_sub:
+                    if "✅" not in btn_sub and "☑" not in btn_sub:
                         _sleep_step(cfg)
-                        tr.click_button(cur, btn_cn)
+                        tr.click_button(cur, btn_sub)
                         r_cn = tr.wait_for(lambda t, b: "核对投稿番号" in t, timeout=wait_timeout)
                         if r_cn:
                             cur = r_cn
-                elif "中字" not in remark:
-                    remark = f"{remark} 中文字幕".strip() if remark else "中文字幕"
+                elif source != "sehuatang":
+                    btn_cn = ""
+                    for kw in ("中文字幕", "中字", "中文", "字幕"):
+                        btn_cn = find_button_text(cur["buttons"], kw)
+                        if btn_cn:
+                            break
+                    if btn_cn:
+                        if "✅" not in btn_cn and "☑" not in btn_cn:
+                            _sleep_step(cfg)
+                            tr.click_button(cur, btn_cn)
+                            r_cn = tr.wait_for(lambda t, b: "核对投稿番号" in t, timeout=wait_timeout)
+                            if r_cn:
+                                cur = r_cn
+                    elif "中字" not in remark:
+                        remark = f"{remark} 中文字幕".strip() if remark else "中文字幕"
 
             if remark:
                 btn_rm = find_button_text(cur["buttons"], "备注")

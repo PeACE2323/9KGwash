@@ -23,7 +23,15 @@ import time
 
 from .. import config as app_config
 from ..logging_setup import categorized
-from . import cd2_client, frame_inspector, frame_probe, javdb_crawler, ltx_submit_store, tg_submitter
+from . import (
+    cd2_client,
+    frame_inspector,
+    frame_probe,
+    javdb_crawler,
+    ltx_submit_store,
+    sehuatang_client,
+    tg_submitter,
+)
 
 logger = categorized("submit")
 
@@ -195,13 +203,23 @@ def _process_check(item: dict, cfg: dict) -> bool:
         )
         logger.info(f"📮 [投稿] {fh} 查重通过，加入 CD2 离线抽帧队列。")
     else:
+        reason = res.get("reason") or "查重未通过"
         ltx_submit_store.update_item(
             iid,
             status="skipped_dup",
             bot_check_text=res.get("bot_reply") or "",
-            error=res.get("reason") or "查重未通过",
+            error=reason,
         )
-        logger.info(f"📮 [投稿] {fh} 查重跳过：{res.get('reason')}")
+        jid = str(item.get("javdb_id") or "").strip()
+        if jid:
+            sib_skipped = ltx_submit_store.skip_sibling_collected_by_javdb(
+                jid,
+                exclude_id=iid,
+                reason=f"同影片首个链接已收录，自动跳过（{reason}）",
+            )
+            if sib_skipped:
+                logger.info(f"📮 [投稿] {fh} 已收录，联动跳过同影片其余 {sib_skipped} 条待查重链接。")
+        logger.info(f"📮 [投稿] {fh} 查重跳过：{reason}")
     return True
 
 
@@ -290,32 +308,104 @@ def _process_preview(item: dict, cfg: dict) -> bool:
         )
         is_4k = bool(probe.get("is_4k", False))
         is_60fps = bool(probe.get("is_60fps", False))
-        is_cn_sub = bool(inspect_res.get("has_chinese_subtitle", False) or probe.get("has_cn_sub_stream", False))
+        has_soft_sub = bool(inspect_res.get("has_soft_subtitle", probe.get("has_cn_sub_stream", False)))
+        has_hard_sub = bool(inspect_res.get("has_hard_subtitle", inspect_res.get("has_chinese_subtitle", False)))
+        is_cn_sub = bool(has_soft_sub or has_hard_sub or inspect_res.get("has_chinese_subtitle", False))
+        sub_type = "soft" if has_soft_sub else ("hard" if has_hard_sub else "none")
         submit_mode = str(cfg.get("SUBMIT_MODE") or "manual").strip().lower()
         summary = str(inspect_res.get("summary") or "")
 
-        if submit_mode == "auto":
-            if inspect_res.get("ok") and inspect_res.get("has_98t_watermark"):
+        if inspect_res.get("ok") and inspect_res.get("has_98t_watermark"):
+            item_size = int(item.get("size") or 0)
+            sht = sehuatang_client.find_matching_thread(fh, item_size, cfg)
+            sht_url = str(sht.get("url") or "").strip() if sht.get("ok") and sht.get("matched") else ""
+            sht_title = str(sht.get("title") or "").strip() if sht_url else ""
+            if submit_mode == "auto":
+                if sht_url:
+                    ltx_submit_store.update_item(
+                        iid,
+                        status="queued_submit",
+                        frames=[],
+                        corners=[],
+                        probe=probe,
+                        inspect=inspect_res,
+                        sehuatang_url=sht_url,
+                        sehuatang_title=sht_title,
+                        sehuatang_info=sht,
+                        decision={
+                            "source": "sehuatang",
+                            "watermark": "98t",
+                            "custom_watermark": "",
+                            "sehuatang_url": sht_url,
+                            "sub_type": sub_type,
+                            "is_4k": is_4k,
+                            "is_60fps": is_60fps,
+                            "is_cn_sub": is_cn_sub,
+                            "remark": "",
+                        },
+                        error="",
+                    )
+                    ltx_submit_store.remove_frames_dir(iid)
+                    logger.info(
+                        f"📮 [投稿] {fh} 检出 98T 水印，已匹配色花堂帖子（{sht.get('matched_size') or '-'}）：{sht_url}，自动入队投稿。"
+                    )
+                    return True
+
+                sht_reason = str(sht.get("error") or "未找到同文件大小的色花堂帖子")
                 ltx_submit_store.update_item(
                     iid,
-                    status="skipped_98t",
-                    frames=[],
-                    corners=[],
+                    status="ready_review",
+                    frames=frames,
+                    corners=corners,
                     probe=probe,
                     inspect=inspect_res,
+                    sehuatang_url="",
+                    sehuatang_title="",
+                    sehuatang_info=sht,
                     decision={
+                        "source": "sehuatang",
                         "watermark": "98t",
                         "custom_watermark": "",
+                        "sehuatang_url": "",
+                        "sub_type": sub_type,
                         "is_4k": is_4k,
                         "is_60fps": is_60fps,
                         "is_cn_sub": is_cn_sub,
                     },
-                    error=f"全自动识图检出 98Tang.com 水印，已跳过（{summary}）",
+                    error=f"检出 98T 水印，但色花堂匹配失败已转待审核：{sht_reason}",
                 )
-                ltx_submit_store.remove_frames_dir(iid)
-                logger.info(f"📮 [投稿] {fh} 全自动识图检出 98Tang.com 水印，已跳过防违规。")
+                logger.warning(f"📮 [投稿] {fh} 检出 98T 水印，色花堂未匹配（{sht_reason}），已降级为待审核。")
                 return True
 
+            # 手动模式检出 98T 水印：预搜色花堂后转待审核
+            manual_err = "" if sht_url else f"检出 98T 水印：{sht.get('error') or '未匹配到同文件大小帖子'}"
+            ltx_submit_store.update_item(
+                iid,
+                status="ready_review",
+                frames=frames,
+                corners=corners,
+                probe=probe,
+                inspect=inspect_res,
+                sehuatang_url=sht_url,
+                sehuatang_title=sht_title,
+                sehuatang_info=sht,
+                decision={
+                    "source": "sehuatang",
+                    "watermark": "98t",
+                    "sehuatang_url": sht_url,
+                    "sub_type": sub_type,
+                    "is_4k": is_4k,
+                    "is_60fps": is_60fps,
+                    "is_cn_sub": is_cn_sub,
+                },
+                error=manual_err,
+            )
+            logger.info(
+                f"📮 [投稿] {fh} 抽帧检出 98T 水印（色花堂匹配={'成功' if sht_url else '未匹配'}），等待人工审核。"
+            )
+            return True
+
+        if submit_mode == "auto":
             conf = str(inspect_res.get("confidence") or "low").lower()
             if (
                 inspect_res.get("ok")
@@ -330,8 +420,11 @@ def _process_preview(item: dict, cfg: dict) -> bool:
                     probe=probe,
                     inspect=inspect_res,
                     decision={
+                        "source": "repost",
                         "watermark": "none",
                         "custom_watermark": "",
+                        "sehuatang_url": "",
+                        "sub_type": sub_type,
                         "is_4k": is_4k,
                         "is_60fps": is_60fps,
                         "is_cn_sub": is_cn_sub,
@@ -341,7 +434,7 @@ def _process_preview(item: dict, cfg: dict) -> bool:
                 )
                 ltx_submit_store.remove_frames_dir(iid)
                 logger.info(
-                    f"📮 [投稿] {fh} 全自动识图确认无 98T 水印（中字={is_cn_sub}, 4K={is_4k}, 60帧={is_60fps}），"
+                    f"📮 [投稿] {fh} 全自动识图确认无 98T 水印（字幕={sub_type}, 4K={is_4k}, 60帧={is_60fps}），"
                     f"已加入投稿队列等待 Bot 完成。"
                 )
                 return True
@@ -355,7 +448,9 @@ def _process_preview(item: dict, cfg: dict) -> bool:
                 probe=probe,
                 inspect=inspect_res,
                 decision={
+                    "source": "repost",
                     "watermark": "",
+                    "sub_type": sub_type,
                     "is_4k": is_4k,
                     "is_60fps": is_60fps,
                     "is_cn_sub": is_cn_sub,
@@ -373,6 +468,8 @@ def _process_preview(item: dict, cfg: dict) -> bool:
             probe=probe,
             inspect=inspect_res,
             decision={
+                "source": "repost",
+                "sub_type": sub_type,
                 "is_4k": is_4k,
                 "is_60fps": is_60fps,
                 "is_cn_sub": is_cn_sub,
@@ -380,7 +477,7 @@ def _process_preview(item: dict, cfg: dict) -> bool:
             error="",
         )
         logger.info(
-            f"📮 [投稿] {fh} 抽帧完成（{len(frames)} 帧，4K={is_4k}, 60帧={is_60fps}, 中字={is_cn_sub}），"
+            f"📮 [投稿] {fh} 抽帧完成（{len(frames)} 帧，4K={is_4k}, 60帧={is_60fps}, 字幕={sub_type}），"
             f"等待人工审核。{summary}"
         )
     except Exception as e:  # noqa: BLE001
@@ -542,8 +639,9 @@ def stop_worker() -> None:
 
 def trigger_crawl_async(
     force: bool = False,
-    max_pages: int | None = None,
+    max_links: int | None = None,
     *,
+    restart: bool = False,
     session=None,
 ) -> tuple[bool, str]:
     """挂起单步 JavDB 巡检游标并唤醒单 Worker 严格串行推进（抓 1 条 → 处理完 → 再抓下 1 条）。"""
@@ -557,11 +655,14 @@ def trigger_crawl_async(
         return False, f"已达今日离线上限（{offlined_cnt}/{offline_limit}），请次日再巡检或调高上限"
     with _crawl_lock:
         if _crawl_session is not None and not _crawl_session.done:
-            return False, "已有巡检任务正在运行（单条串行处理中）"
+            if not restart:
+                return False, "已有巡检任务正在运行（单条串行处理中）"
+            _crawl_session.cancel()
+            logger.info("📮 [投稿] 取消未完成的旧巡检游标，从入口第 1 页重新开始巡检。")
         _crawl_session = javdb_crawler.JavDBCrawlSession(
             cfg,
             force=force,
-            max_pages=max_pages,
+            max_links=max_links,
             session=session,
         )
     wake_worker()
