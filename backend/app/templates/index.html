@@ -211,16 +211,16 @@
         <section class="view" id="view-hound">
           <div class="card card-fill">
             <div class="card-head">
-              <h2>🧽 空间猎犬</h2>
+              <div class="head-title">
+                <h2>⚙️ 扫描配置</h2>
+                <span class="help-dot" tabindex="0" role="note" aria-label="空间猎犬说明"
+                      data-tip="排查本地「没有有效内容」的残留空壳目录，并检查其对应的网盘目录是否也为空。扫描进度会实时输出到活动日志。">?</span>
+              </div>
               <div class="head-tools">
                 <span class="hint-inline" id="hound-count"></span>
                 <button class="btn btn-primary btn-sm" id="hound-scan-btn">🔍 开始扫描</button>
               </div>
             </div>
-            <p class="view-tip">
-              排查本地「没有有效内容」的残留空壳目录，并检查其<strong>对应的网盘目录是否也为空</strong>。
-              扫描进度会实时输出到活动日志。
-            </p>
 
             <div class="hound-config-grid">
               <div class="scan-path-panel">
@@ -234,7 +234,10 @@
 
               <div class="scan-path-panel">
                 <div class="scan-path-head">
-                  <span class="scan-path-title">内容后缀（含这些后缀的文件视为「有内容」）</span>
+                  <span class="scan-path-title">内容后缀
+                    <span class="help-dot" tabindex="0" role="note" aria-label="内容后缀说明"
+                          data-tip="含这些后缀的文件视为「有内容」，不会被判定为空壳目录。回车或逗号添加，点恢复默认还原。">?</span>
+                  </span>
                   <span class="scan-path-head-actions">
                     <button type="button" class="btn btn-ghost btn-xs" id="hound-exts-reset">恢复默认</button>
                   </span>
@@ -244,6 +247,14 @@
               </div>
             </div>
 
+            <div class="result-bar">
+              <span class="result-bar-title">📋 扫描结果</span>
+              <div class="panel-actions" id="hound-actions" hidden>
+                <button class="btn btn-danger btn-sm" id="hound-del-btn">🗑️ 删除本地</button>
+                <button class="btn btn-danger btn-sm" id="hound-del-both-btn">🧹 两边都删</button>
+                <button class="btn btn-ghost btn-sm" id="hound-cancel-btn">取消</button>
+              </div>
+            </div>
             <div class="progress" data-progress="hound" hidden>
               <div class="progress-head">
                 <span class="progress-phase">准备中…</span>
@@ -258,11 +269,6 @@
             <div class="result-box" id="hound-results">
               <div class="empty-hint">暂无空壳扫描数据<br><small>点击右上角「开始扫描」</small></div>
             </div>
-            <div class="panel-actions" id="hound-actions" hidden>
-              <button class="btn btn-danger" id="hound-del-btn">🗑️ 删除本地</button>
-              <button class="btn btn-danger" id="hound-del-both-btn">🧹 两边都删</button>
-              <button class="btn btn-ghost" id="hound-cancel-btn">取消</button>
-            </div>
           </div>
         </section>
 
@@ -270,13 +276,16 @@
         <section class="view" id="view-dedup">
           <div class="card card-fill">
             <div class="card-head">
-              <h2>🔍 影片查重</h2>
+              <div class="head-title">
+                <h2>⚙️ 扫描配置</h2>
+                <span class="help-dot" tabindex="0" role="note" aria-label="影片查重说明"
+                      data-tip="支持标准纯番号严格比对，以及前置数字双向归一化互查。👑 为保留的王者版本。">?</span>
+              </div>
               <div class="head-tools">
                 <span class="hint-inline" id="dedup-count"></span>
                 <button class="btn btn-primary btn-sm" id="dedup-scan-btn">🔍 开始查重</button>
               </div>
             </div>
-            <p class="view-tip">支持标准纯番号严格比对，以及前置数字双向归一化互查。👑 为保留的王者版本。</p>
 
             <div class="scan-path-panel">
               <div class="scan-path-head">
@@ -287,6 +296,13 @@
               <small class="field-hint" id="dedup-paths-hint"></small>
             </div>
 
+            <div class="result-bar">
+              <span class="result-bar-title">📋 查重结果</span>
+              <div class="panel-actions" id="dedup-actions" hidden>
+                <button class="btn btn-danger btn-sm" id="dedup-wash-btn">⚡ 一键洗板清理</button>
+                <button class="btn btn-ghost btn-sm" id="dedup-cancel-btn">取消</button>
+              </div>
+            </div>
             <div class="progress" data-progress="dedup" hidden>
               <div class="progress-head">
                 <span class="progress-phase">准备中…</span>
@@ -301,10 +317,6 @@
             <div class="result-box" id="dedup-results">
               <div class="empty-hint">暂无查重数据<br><small>点击右上角「开始查重」</small></div>
             </div>
-            <div class="panel-actions" id="dedup-actions" hidden>
-              <button class="btn btn-danger" id="dedup-wash-btn">⚡ 一键洗板清理</button>
-              <button class="btn btn-ghost" id="dedup-cancel-btn">取消</button>
-            </div>
           </div>
         </section>
 
@@ -313,59 +325,65 @@
           <!-- 基础设置 -->
           <div class="card">
             <div class="card-head">
-              <h2>📦 投递基础设置</h2>
+              <div class="head-title">
+                <h2>📦 投递基础设置</h2>
+                <span class="help-dot" tabindex="0" role="note" aria-label="投递基础设置说明"
+                      data-tip="扫描监控目录 → 低于最小体积的文件直接删除 → 命中关键字的媒体文件按规则改名并投递到目标目录 → 清理空文件夹。所有关键字不分大小写。">?</span>
+              </div>
               <div class="head-tools">
                 <span class="status-msg" id="deliver-msg"></span>
                 <button class="btn btn-primary btn-sm" id="deliver-save-btn">💾 保存设置</button>
               </div>
             </div>
-            <p class="view-tip">
-              扫描监控目录 → 低于最小体积的文件直接删除 → 命中关键字的媒体文件按规则改名并投递到目标目录 → 清理空文件夹。
-              所有关键字<strong>不分大小写</strong>。
-            </p>
 
             <div class="form-grid">
-              <label class="field">
+              <label class="field span-2">
                 <span>监控目录（容器内完整路径）</span>
                 <div class="input-with-btn">
-                  <input type="text" id="deliver-scan-dir" placeholder="/media/115open/9KG/重命名">
+                  <input type="text" class="ctl mono" id="deliver-scan-dir" placeholder="/media/115open/9KG/重命名">
                   <button type="button" class="btn btn-ghost btn-sm" data-browse="deliver-scan-dir">浏览</button>
                 </div>
                 <small class="field-hint" id="deliver-scan-dir-hint"></small>
               </label>
               <label class="field">
-                <span>最小体积 (MB) — 低于此值直接删除</span>
-                <input type="text" id="deliver-min-size" placeholder="100">
+                <span>最小体积 (MB)
+                  <span class="help-dot" tabindex="0" role="note" aria-label="最小体积说明"
+                        data-tip="低于此值的文件（含非媒体文件）将直接删除。">?</span>
+                </span>
+                <input type="text" class="ctl" id="deliver-min-size" placeholder="100">
               </label>
               <label class="field">
                 <span>监控轮询间隔（秒）</span>
-                <input type="text" id="deliver-interval" placeholder="60">
+                <input type="text" class="ctl" id="deliver-interval" placeholder="60">
               </label>
               <label class="field">
-                <span>落盘稳定期（秒）— 文件修改后需静置多久才处理</span>
-                <input type="text" id="deliver-settle" placeholder="10">
+                <span>落盘稳定期（秒）
+                  <span class="help-dot" tabindex="0" role="note" aria-label="落盘稳定期说明"
+                        data-tip="文件修改后需静置多久才处理，避免复制/下载到一半就被移动。">?</span>
+                </span>
+                <input type="text" class="ctl" id="deliver-settle" placeholder="10">
               </label>
             </div>
 
             <div class="switch-row">
               <label class="switch-item">
-                <input type="checkbox" id="deliver-enabled">
+                <input type="checkbox" class="switch" id="deliver-enabled">
                 <span>启用后台自动监控</span>
               </label>
               <label class="switch-item">
-                <input type="checkbox" id="deliver-recursive">
+                <input type="checkbox" class="switch" id="deliver-recursive">
                 <span>递归扫描子目录</span>
               </label>
               <label class="switch-item">
-                <input type="checkbox" id="deliver-remove-empty">
+                <input type="checkbox" class="switch" id="deliver-remove-empty">
                 <span>处理后清理空目录</span>
               </label>
               <label class="switch-item">
-                <input type="checkbox" id="deliver-overwrite">
+                <input type="checkbox" class="switch" id="deliver-overwrite">
                 <span>目标同名文件覆盖</span>
               </label>
               <label class="switch-item">
-                <input type="checkbox" id="deliver-western-date">
+                <input type="checkbox" class="switch" id="deliver-western-date">
                 <span>欧美番号日期补全</span>
                 <span class="help-dot" id="deliver-western-date-help" tabindex="0" role="note"
                       aria-label="欧美番号日期补全说明"
@@ -375,8 +393,8 @@
 
             <div class="deliver-action-bar">
               <div class="action-row">
-                <button class="btn btn-ghost" id="deliver-preview-btn">👁️ 预览（Dry Run）</button>
-                <button class="btn btn-danger" id="deliver-run-btn">🚀 立即执行投递</button>
+                <button class="btn btn-ghost btn-sm" id="deliver-preview-btn">👁️ 预览（Dry Run）</button>
+                <button class="btn btn-danger btn-sm" id="deliver-run-btn">🚀 立即执行投递</button>
                 <span class="hint-inline" id="deliver-status-text"></span>
               </div>
               <p class="view-tip deliver-log-tip">
@@ -389,17 +407,16 @@
           <!-- 规则分组列表 -->
           <div class="card">
             <div class="card-head">
-              <h2>🗂️ 投递规则组</h2>
+              <div class="head-title">
+                <h2>🗂️ 投递规则组</h2>
+                <span class="help-dot" tabindex="0" role="note" aria-label="投递规则组说明"
+                      data-tip="同一组内：只按第一个命中的子规则改名一次。不同组都命中时：逐组链式改名（后一组在前一组结果上继续改），最终只投递最后命中的那一组。拖动组头 ⠿ 调整组的先后，组内子规则用 ▲▼ 调整。">?</span>
+              </div>
               <div class="head-tools">
                 <button class="btn btn-ghost btn-sm" id="deliver-add-fallback">🎯 添加兜底组</button>
                 <button class="btn btn-primary btn-sm" id="deliver-add-group">➕ 添加规则组</button>
               </div>
             </div>
-            <p class="view-tip">
-              <strong>同一组内：只按第一个命中的子规则改名一次。</strong>
-              <strong>不同组都命中时：逐组链式改名（后一组在前一组结果上继续改），最终只投递最后命中的那一组。</strong>
-              拖动组头 ⠿ 调整组的先后，组内子规则用 ▲▼ 调整。
-            </p>
             <div id="group-list" class="group-list">
               <div class="empty-hint">还没有规则组，点击右上角「添加规则组」</div>
             </div>
@@ -423,19 +440,19 @@
               </select>
               <div class="ltx-search-wrap">
                 <span class="ltx-search-ico" aria-hidden="true">🔍</span>
-                <input type="text" id="ltx-search" class="ltx-search" placeholder="搜索番号 / 片名...">
+                <input type="text" id="ltx-search" class="ltx-search ctl-sm" placeholder="搜索番号 / 片名...">
               </div>
-              <select id="ltx-lib-filter" class="ltx-lib-filter" aria-label="筛选媒体库">
+              <select id="ltx-lib-filter" class="ltx-lib-filter ctl-sm" aria-label="筛选媒体库">
                 <option value="">全部媒体库</option>
               </select>
               <div class="ltx-counts ltx-pill-bar" id="ltx-counts" role="tablist" aria-label="候选状态筛选"></div>
               <span class="ltx-toolbar-spacer"></span>
               <div class="ltx-actions">
                 <button class="btn btn-ghost btn-sm" id="ltx-refresh-btn">🔄 刷新</button>
-                <button class="btn btn-primary btn-sm" id="ltx-scan-full-btn">🔍 全量扫描</button>
+                <button class="btn btn-ghost btn-sm" id="ltx-scan-full-btn">🔍 全量扫描</button>
                 <button class="btn btn-ghost btn-sm" id="ltx-scan-incr-btn">⚡ 增量扫描</button>
                 <button type="button" class="btn btn-ghost btn-sm" id="ltx-select-page-btn">☑️ 全选本页</button>
-                <button class="btn btn-ghost btn-sm" id="ltx-batch-btn">⬇️ 批量下载</button>
+                <button class="btn btn-primary btn-sm" id="ltx-batch-btn">⬇️ 批量下载</button>
               </div>
             </div>
           </div>
@@ -449,19 +466,17 @@
           <!-- 媒体库策略 -->
           <div class="card">
             <div class="card-head">
-              <h2>📚 媒体库策略</h2>
+              <div class="head-title">
+                <h2>📚 媒体库策略</h2>
+                <span class="help-dot" tabindex="0" role="note" aria-label="媒体库策略说明"
+                      data-tip="每个媒体库一套独立策略：用哪几级判据、去哪些资源站找、什么时候定时补全。所有手动扫描都只扫描、不自动下载（手动下载请点卡片「下载」或顶栏「批量下载」）。全量/增量补全使用标准 cron 表达式（5 段：分 时 日 月 周），填写则按计划自动扫描并提交下载，留空 = 关闭。">?</span>
+              </div>
               <div class="head-tools">
                 <span class="status-msg" id="ltx-lib-msg"></span>
                 <button class="btn btn-ghost btn-sm" id="ltx-fetch-libs-btn">🔄 从 Emby 读取媒体库</button>
                 <button class="btn btn-primary btn-sm" id="ltx-save-libs-btn">💾 保存策略</button>
               </div>
             </div>
-            <p class="view-tip">
-              每个媒体库一套独立策略：用哪几级判据、去哪些资源站找、什么时候定时补全。
-              所有手动扫描都<strong>只扫描、不自动下载</strong>（手动下载请点卡片「下载」或顶栏「批量下载」）。
-              <strong>全量补全 / 增量补全</strong>使用标准 <strong>cron</strong> 表达式（5 段：分 时 日 月 周）：
-              填写则按计划自动扫描并提交下载，留空 = 关闭。
-            </p>
             <div id="ltx-lib-list" class="ltx-lib-list">
               <div class="empty-hint">还没有媒体库。点右上角「从 Emby 读取媒体库」。</div>
             </div>
@@ -526,16 +541,15 @@
                 <div class="ltx-submit-filter-row">
                   <div class="ltx-search-wrap">
                     <span class="ltx-search-ico" aria-hidden="true">🔍</span>
-                    <input type="text" id="ltxs-search" class="ltx-search" placeholder="搜索番号 / 文件名...">
+                    <input type="text" id="ltxs-search" class="ltx-search ctl-sm" placeholder="搜索番号 / 文件名...">
                   </div>
                   <div class="ltx-counts ltx-pill-bar" id="ltxs-pills" role="tablist" aria-label="投稿状态筛选"></div>
                   <span class="ltx-toolbar-spacer"></span>
+                  <span class="help-dot" id="ltxs-shortcuts-tip" tabindex="0" role="note" aria-label="审图快捷键说明"
+                        data-tip="待审核视图且未在输入框时：1 无水印投稿 · 2 98T水印跳过 · 3 忽略（默认作用于当前列表第一张待审卡片）">?</span>
                   <button type="button" class="btn btn-ghost btn-sm" id="ltxs-fanhao-manage-btn">📋 番号记录</button>
                   <button type="button" class="btn btn-ghost btn-sm" id="ltxs-clear-btn">🗑️ 清空记录</button>
                   <button type="button" class="btn btn-ghost btn-sm" id="ltxs-refresh-btn">🔄 刷新</button>
-                </div>
-                <div class="ltx-submit-shortcuts-tip" id="ltxs-shortcuts-tip">
-                  快捷键（待审核视图且未在输入框时）：<code>1</code> 无水印投稿 · <code>2</code> 98T水印跳过 · <code>3</code> 忽略（默认作用于当前列表第一张待审卡片）
                 </div>
                 <div id="ltxs-items-box" class="ltx-submit-grid">
                   <div class="empty-hint">暂无投稿队列条目。先完成配置后点击「立即巡检」或「补录链接」。</div>
@@ -573,24 +587,27 @@
                     </label>
                     <label class="field">
                       <span>代理地址（TG 与 JavDB 共用）</span>
-                      <input type="text" id="ltxs-proxy-url" placeholder="如 socks5://192.168.6.2:7890 或 http://...">
+                      <input type="text" class="ctl mono" id="ltxs-proxy-url" placeholder="如 socks5://192.168.6.2:7890 或 http://...">
                     </label>
                     <label class="field">
-                      <span>Bot 回复等待超时（秒，0 表示不限）</span>
-                      <input type="number" id="ltxs-bot-timeout" min="0" max="600" value="90" placeholder="0 表示不限，默认 90">
+                      <span>Bot 回复超时（秒）
+                        <span class="help-dot" tabindex="0" role="note" aria-label="Bot 回复超时说明"
+                              data-tip="0 表示不限，默认 90 秒。">?</span>
+                      </span>
+                      <input type="number" class="ctl" id="ltxs-bot-timeout" min="0" max="600" value="90" placeholder="0 表示不限，默认 90">
                     </label>
                   </div>
                   <div class="ltx-submit-login-row">
                     <button type="button" class="btn btn-primary btn-sm" id="ltxs-tg-qr-btn">📷 扫码登录 TG</button>
-                    <input type="text" id="ltxs-tg-phone" class="ltx-submit-inline-input" placeholder="手机号（可选，如 +86138...）">
+                    <input type="text" id="ltxs-tg-phone" class="ltx-submit-inline-input ctl-sm" placeholder="手机号（可选，如 +86138...）">
                     <button type="button" class="btn btn-ghost btn-sm" id="ltxs-tg-phone-btn">发验证码</button>
                   </div>
                   <div class="ltx-submit-login-row" id="ltxs-tg-code-row" hidden>
-                    <input type="text" id="ltxs-tg-code" class="ltx-submit-inline-input" placeholder="输入 Telegram 验证码">
+                    <input type="text" id="ltxs-tg-code" class="ltx-submit-inline-input ctl-sm" placeholder="输入 Telegram 验证码">
                     <button type="button" class="btn btn-primary btn-sm" id="ltxs-tg-code-btn">提交验证码</button>
                   </div>
                   <div class="ltx-submit-login-row" id="ltxs-tg-2fa-row" hidden>
-                    <input type="password" id="ltxs-tg-2fa" class="ltx-submit-inline-input" placeholder="输入两步验证（2FA）密码">
+                    <input type="password" id="ltxs-tg-2fa" class="ltx-submit-inline-input ctl-sm" placeholder="输入两步验证（2FA）密码">
                     <button type="button" class="btn btn-primary btn-sm" id="ltxs-tg-2fa-btn">提交 2FA</button>
                   </div>
                   <div id="ltxs-tg-qr-box" class="ltx-submit-qr-box" hidden>
@@ -607,30 +624,33 @@
                       <button type="button" class="btn btn-ghost btn-sm" id="ltxs-cd2-test-btn">🧪 测试 CD2 与目录</button>
                     </div>
                   </div>
-                  <div class="field-grid">
+                  <div class="field-grid form-grid">
                     <label class="field">
                       <span>CD2 地址</span>
-                      <input type="text" id="ltxs-cd2-base" placeholder="如 http://192.168.6.2:19798">
+                      <input type="text" class="ctl mono" id="ltxs-cd2-base" placeholder="如 http://192.168.6.2:19798">
                     </label>
                     <label class="field">
-                      <span>CD2 离线目标目录（网盘逻辑路径）</span>
-                      <input type="text" id="ltxs-cd2-dir" placeholder="如 /115open/LTX投稿临时">
+                      <span>CD2 离线目标目录</span>
+                      <input type="text" class="ctl mono" id="ltxs-cd2-dir" placeholder="如 /115open/LTX投稿临时">
                     </label>
                     <label class="field">
                       <span>CD2 账号</span>
-                      <input type="text" id="ltxs-cd2-user" placeholder="留空表示使用 API Token">
+                      <input type="text" class="ctl" id="ltxs-cd2-user" placeholder="留空表示使用 API Token">
                     </label>
                     <label class="field">
                       <span>CD2 密码</span>
-                      <input type="password" id="ltxs-cd2-pass" autocomplete="off" placeholder="留空或保持打码表示沿用旧值">
+                      <input type="password" class="ctl" id="ltxs-cd2-pass" autocomplete="off" placeholder="留空或保持打码表示沿用旧值">
                     </label>
                     <label class="field">
-                      <span>CD2 API Token（可选，优先于账号密码）</span>
-                      <input type="password" id="ltxs-cd2-token" autocomplete="off" placeholder="留空或保持打码表示沿用旧值">
+                      <span>CD2 API Token（可选）</span>
+                      <input type="password" class="ctl" id="ltxs-cd2-token" autocomplete="off" placeholder="优先于账号密码；留空沿用旧值">
                     </label>
                     <label class="field">
-                      <span>离线等待超时（秒，0 表示不限）</span>
-                      <input type="number" id="ltxs-offline-wait" min="0" max="1800" value="180" placeholder="0 表示不限，默认 180">
+                      <span>离线等待超时（秒）
+                        <span class="help-dot" tabindex="0" role="note" aria-label="离线等待超时说明"
+                              data-tip="0 表示不限，默认 180 秒。">?</span>
+                      </span>
+                      <input type="number" class="ctl" id="ltxs-offline-wait" min="0" max="1800" value="180" placeholder="0 表示不限，默认 180">
                     </label>
                   </div>
                   <div class="ltx-submit-hint" id="ltxs-mount-preview">本地挂载抽帧目录：尚未配置</div>
@@ -643,37 +663,44 @@
                 <div class="card">
                   <div class="card-head">
                     <h2>🔎 JavDB 巡检采集</h2>
+                    <span class="help-dot" tabindex="0" role="note" aria-label="JavDB 巡检说明"
+                          data-tip="每次手动或 Cron 巡检均从各入口网址第 1 页开始；已记录番号自动跳过不计入获取链接数。">?</span>
                   </div>
-                  <div class="field-grid">
+                  <div class="field-grid form-grid">
                     <label class="field">
-                      <span>JavDB 域名（支持镜像）</span>
-                      <input type="text" id="ltxs-javdb-base" placeholder="https://javdb.com">
+                      <span>JavDB 域名</span>
+                      <input type="text" class="ctl mono" id="ltxs-javdb-base" placeholder="https://javdb.com">
                     </label>
                     <label class="field">
-                      <span>巡检 Cron（5 段，留空关闭定时）</span>
-                      <input type="text" id="ltxs-javdb-cron" placeholder="如 0 */4 * * *">
+                      <span>巡检 Cron
+                        <span class="help-dot" tabindex="0" role="note" aria-label="巡检 Cron 说明"
+                              data-tip="5 段标准 cron 表达式（分 时 日 月 周），留空关闭定时。">?</span>
+                      </span>
+                      <input type="text" class="ctl mono" id="ltxs-javdb-cron" placeholder="如 0 */4 * * *">
                     </label>
                     <label class="field">
-                      <span>每次最大获取链接数（0 表示不限）</span>
-                      <input type="number" id="ltxs-javdb-max-links" min="0" max="500" value="20" placeholder="0 表示不限，默认 20">
+                      <span>每次最大获取链接数
+                        <span class="help-dot" tabindex="0" role="note" aria-label="最大获取链接数说明"
+                              data-tip="0 表示不限，默认 20；已记录番号自动跳过不计入此上限。">?</span>
+                      </span>
+                      <input type="number" class="ctl" id="ltxs-javdb-max-links" min="0" max="500" value="20" placeholder="0 表示不限，默认 20">
                     </label>
                     <label class="field">
-                      <span>排除文件名关键字（逗号分隔，可选）</span>
-                      <input type="text" id="ltxs-exclude-kw" placeholder="如 98t@">
+                      <span>排除文件名关键字</span>
+                      <input type="text" class="ctl" id="ltxs-exclude-kw" placeholder="逗号分隔，如 98t@">
                     </label>
                     <label class="field">
-                      <span>最小文件大小（GB，0 表示不限）</span>
-                      <input type="number" id="ltxs-min-size-gb" step="0.1" min="0" max="200" value="0" placeholder="0 表示不限，如 1.5">
+                      <span>最小文件大小 (GB)</span>
+                      <input type="number" class="ctl" id="ltxs-min-size-gb" step="0.1" min="0" max="200" value="0" placeholder="0 表示不限，如 1.5">
                     </label>
                   </div>
-                  <div class="ltx-submit-hint">每次手动或 Cron 巡检均从各入口网址第 1 页开始；已记录番号自动跳过不计入获取链接数。</div>
                   <label class="field ltx-submit-full-field">
                     <span>巡检入口网址（每行一条）</span>
-                    <textarea id="ltxs-javdb-entries" rows="2" placeholder="https://javdb.com/search?from_recent=1&amp;q=LTX"></textarea>
+                    <textarea id="ltxs-javdb-entries" class="ctl mono" rows="2" placeholder="https://javdb.com/search?from_recent=1&amp;q=LTX"></textarea>
                   </label>
                   <label class="field ltx-submit-full-field">
-                    <span>JavDB Cookie（可选，若未登录看不到 ED2K 请填写）</span>
-                    <input type="password" id="ltxs-javdb-cookie" autocomplete="off" placeholder="留空或保持打码表示沿用旧值">
+                    <span>JavDB Cookie（可选）</span>
+                    <input type="password" class="ctl" id="ltxs-javdb-cookie" autocomplete="off" placeholder="留空或保持打码表示沿用旧值">
                   </label>
                 </div>
 
@@ -728,48 +755,54 @@
 
                 <div class="card">
                   <div class="card-head">
-                    <h2>🌸 色花堂（98T）搜索</h2>
+                    <div class="head-title">
+                      <h2>🌸 色花堂（98T）搜索</h2>
+                      <span class="help-dot" tabindex="0" role="note" aria-label="色花堂搜索说明"
+                            data-tip="抽帧检出 98T/色花堂水印后，自动按番号搜索色花堂并匹配标题文件大小一致的最新帖子投稿；未找到或搜索被拦时降级到「待审核」列表。">?</span>
+                    </div>
                     <div class="head-tools">
                       <span class="status-msg" id="ltxs-sht-msg"></span>
                       <button type="button" class="btn btn-ghost btn-sm" id="ltxs-sht-test-btn">🧪 测试搜索</button>
                     </div>
                   </div>
-                  <div class="field-grid">
+                  <div class="field-grid form-grid">
                     <label class="field">
                       <span>色花堂域名</span>
-                      <input type="text" id="ltxs-sht-base" placeholder="https://www.sehuatang.net">
+                      <input type="text" class="ctl mono" id="ltxs-sht-base" placeholder="https://www.sehuatang.net">
                     </label>
                     <label class="field">
-                      <span>色花堂 Cookie（可选，需要登录或过盾时填写）</span>
-                      <input type="password" id="ltxs-sht-cookie" autocomplete="off" placeholder="留空或保持打码表示沿用旧值">
+                      <span>色花堂 Cookie（可选）</span>
+                      <input type="password" class="ctl" id="ltxs-sht-cookie" autocomplete="off" placeholder="留空或保持打码表示沿用旧值">
                     </label>
                   </div>
-                  <div class="ltx-submit-hint">抽帧检出 98T/色花堂水印后，自动按番号搜索色花堂并匹配标题文件大小一致的最新帖子投稿；未找到或搜索被拦时降级到「待审核」列表。</div>
                 </div>
 
                 <div class="card">
                   <div class="card-head">
-                    <h2>👁️ 自动识图引擎（VLM 优先 + 本地 OCR 回退）</h2>
+                    <div class="head-title">
+                      <h2>👁️ 自动识图引擎</h2>
+                      <span class="help-dot" tabindex="0" role="note" aria-label="自动识图引擎说明"
+                            data-tip="VLM 优先 + 本地 RapidOCR 回退。全自动模式下优先调用 VLM 识别四角 98Tang.com 水印与底部中文字幕；未配置或失败时自动回退容器内置 RapidOCR。检出 98T 水印将自动搜色花堂匹配同大小帖子投稿，未找到或识图不确定时安全降级为待人工审核。">?</span>
+                    </div>
                     <div class="head-tools">
                       <span class="status-msg" id="ltxs-inspector-msg"></span>
                       <button type="button" class="btn btn-ghost btn-sm" id="ltxs-inspector-test-btn">🧪 测试识图引擎</button>
                     </div>
                   </div>
-                  <div class="field-grid">
+                  <div class="field-grid form-grid">
                     <label class="field">
-                      <span>VLM API 地址（OpenAI 兼容，留空仅用本地 OCR）</span>
-                      <input type="text" id="ltxs-vlm-base" placeholder="如 https://api.openai.com/v1 或 http://192.168.6.2:11434/v1">
+                      <span>VLM API 地址</span>
+                      <input type="text" class="ctl mono" id="ltxs-vlm-base" placeholder="如 https://api.openai.com/v1">
                     </label>
                     <label class="field">
                       <span>VLM 模型名</span>
-                      <input type="text" id="ltxs-vlm-model" placeholder="如 gpt-4o-mini / qwen2.5-vl-7b-instruct / gemini-2.5-flash">
+                      <input type="text" class="ctl" id="ltxs-vlm-model" placeholder="如 gpt-4o-mini / qwen2.5-vl-7b-instruct">
                     </label>
-                    <label class="field ltx-submit-full-field">
-                      <span>VLM API Key（可选，留空或保持打码表示沿用旧值）</span>
-                      <input type="password" id="ltxs-vlm-key" autocomplete="off" placeholder="本地 Ollama 可留空">
+                    <label class="field ltx-submit-full-field span-2">
+                      <span>VLM API Key（可选）</span>
+                      <input type="password" class="ctl" id="ltxs-vlm-key" autocomplete="off" placeholder="本地 Ollama 可留空；保持打码沿用旧值">
                     </label>
                   </div>
-                  <div class="ltx-submit-hint">全自动模式下优先调用 VLM 识别四角 <code>98Tang.com</code> 水印与底部中文字幕；未配置或失败时自动回退容器内置 RapidOCR。检出 98T 水印将自动搜色花堂匹配同大小帖子投稿，未找到或识图不确定时安全降级为待人工审核。</div>
                 </div>
               </div>
             </div>
@@ -780,19 +813,17 @@
         <section class="view" id="view-washcfg">
           <div class="card">
             <div class="card-head">
-              <h2>⚖️ 自由组合权重</h2>
+              <div class="head-title">
+                <h2>⚖️ 自由组合权重</h2>
+                <span class="help-dot" tabindex="0" role="note" aria-label="权重组合说明"
+                      data-tip="先勾选版本标签组成条件，再拖到想要的优先级位置；排在上面的组合权重更高，洗板时高权重保留、低者清理。组合内部为同时满足（AND）；「普通」为兜底标签恒为真。">?</span>
+              </div>
               <div class="head-tools">
                 <span class="status-msg" id="weight-msg"></span>
                 <button class="btn btn-ghost btn-sm" id="weight-reset">恢复默认</button>
+                <button class="btn btn-primary btn-sm" id="weight-save">💾 保存组合优先级</button>
               </div>
             </div>
-            <p class="view-tip">
-              先勾选下面的<strong>版本标签</strong>组成一个条件，再把组合拖到想要的优先级位置。
-              <strong>排在上面的组合权重更高</strong>，洗板时高权重保留、低者被清理。
-              <br>
-              组合内部是<strong>同时满足</strong>关系（如「字幕 + 4K」要求既有字幕又是 4K）。
-              <strong>普通</strong>是兜底标签、恒为真，单独一条「普通」表示其他都没命中时的默认档。
-            </p>
 
             <div class="combo-builder">
               <div class="combo-builder-head">
@@ -806,10 +837,6 @@
                 <button class="btn btn-primary btn-sm" id="combo-add">➕ 添加组合</button>
                 <span class="combo-preview" id="combo-preview">未选择标签</span>
               </div>
-              <small class="field-hint">
-                可任意勾选标签生成组合；列表只显示已添加的组合，可移除或调整顺序。
-                鼠标悬停标签可查看它匹配的关键字。
-              </small>
             </div>
 
             <div class="combo-list-head">
@@ -819,101 +846,103 @@
             <div id="weight-list" class="weight-list">
               <div class="empty-hint">正在读取权重配置...</div>
             </div>
-
-            <button class="btn btn-primary btn-block" id="weight-save" style="margin-top:12px">
-              💾 保存组合优先级
-            </button>
           </div>
         </section>
 
         <!-- ---------- 视图：运行配置 ---------- -->
         <section class="view" id="view-config">
-          <div class="card">
+          <nav class="cfg-subnav" aria-label="运行配置快速跳转">
+            <button type="button" class="btn btn-ghost btn-sm" data-cfg-jump="cfg-sec-runtime">⚙️ 动态配置</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-cfg-jump="cfg-sec-conn">🔌 连接设置</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-cfg-jump="cfg-sec-paths">💾 存储路径</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-cfg-jump="cfg-sec-backup">🗂️ 元数据备份</button>
+          </nav>
+
+          <div class="card" id="cfg-sec-runtime">
             <div class="card-head">
               <h2>⚙️ 运行时动态配置</h2>
-              <span id="status-msg" class="status-msg"></span>
+              <div class="head-tools">
+                <span id="status-msg" class="status-msg"></span>
+                <button type="submit" form="config-form" class="btn btn-primary btn-sm">💾 保存修改</button>
+              </div>
             </div>
             <form id="config-form" class="form config-form-wide" autocomplete="off">
               <div class="form-grid config-grid">
                 <label class="field">
                   <span>DB 目标 Webhook 地址 (POST)</span>
-                  <input type="text" id="db_webhook" value="{{ db_webhook }}" placeholder="http://192.168.x.x:port/webhook">
+                  <input type="text" class="ctl mono" id="db_webhook" value="{{ db_webhook }}" placeholder="http://192.168.x.x:port/webhook">
                 </label>
                 <label class="field">
                   <span>STRM 软件唤醒 Webhook (GET)</span>
-                  <input type="text" id="strm_webhook" value="{{ strm_webhook }}" placeholder="http://192.168.x.x:port/api/trigger">
-                </label>
-              </div>
-              <div class="form-grid config-grid config-grid-3">
-                <label class="field">
-                  <span>自动洗板总开关</span>
-                  <select id="wash_enabled">
-                    <option value="true" {% if wash_enabled %}selected{% endif %}>✅ 开启 (CD2 推送新文件后自动触发洗板对决)</option>
-                    <option value="false" {% if not wash_enabled %}selected{% endif %}>⏸️ 关闭 (只接收通知并记日志，不洗板、不删任何文件)</option>
-                  </select>
-                  <small class="field-hint">
-                    关闭后仅停用 <strong>CD2 自动触发</strong>的洗板；「影片查重」页的
-                    <strong>一键洗板清理</strong>仍可手动执行。
-                  </small>
+                  <input type="text" class="ctl mono" id="strm_webhook" value="{{ strm_webhook }}" placeholder="http://192.168.x.x:port/api/trigger">
                 </label>
                 <label class="field">
                   <span>运行模式 (DRY RUN / 实弹)</span>
-                  <select id="dry_run">
+                  <select id="dry_run" class="ctl">
                     <option value="true" {% if dry_run %}selected{% endif %}>🟡 DRY RUN (仅日志模拟，不真删文件)</option>
                     <option value="false" {% if not dry_run %}selected{% endif %}>🔴 实弹武装 (删除文件与元数据)</option>
                   </select>
                 </label>
-                <label class="field">
-                  <span>去除番号前置数字 (双向匹配通吃)</span>
-                  <select id="ignore_digits">
-                    <option value="false" {% if not ignore_digits %}selected{% endif %}>❌ 关闭 (精准匹配原名)</option>
-                    <option value="true" {% if ignore_digits %}selected{% endif %}>✅ 开启 (前置数字与标准番号双向互洗，且转发去除前缀)</option>
-                  </select>
-                </label>
               </div>
-              <div class="config-submit-row">
-                <button type="submit" class="btn btn-primary">💾 保存修改 (实时生效)</button>
+              <div class="cfg-switch-grid">
+                <label class="switch-item">
+                  <input type="checkbox" class="switch" id="wash_enabled" {% if wash_enabled %}checked{% endif %}>
+                  <span>自动洗板总开关</span>
+                  <span class="help-dot" tabindex="0" role="note" aria-label="自动洗板总开关说明"
+                        data-tip="开启时 CD2 推送新文件后自动触发洗板对决；关闭后仅停用 CD2 自动触发的洗板，只接收通知记日志，「影片查重」页的一键洗板清理仍可手动执行。">?</span>
+                </label>
+                <label class="switch-item">
+                  <input type="checkbox" class="switch" id="ignore_digits" {% if ignore_digits %}checked{% endif %}>
+                  <span>去除番号前置数字</span>
+                  <span class="help-dot" tabindex="0" role="note" aria-label="去除番号前置数字说明"
+                        data-tip="开启后前置数字与标准番号双向互洗，且转发 Emby 通知时去除前缀；关闭则精准匹配原名。">?</span>
+                </label>
               </div>
             </form>
           </div>
 
           <!-- LTX 洗版连接设置（从 LTX 洗版迁来，含 Emby 定时刷新计划） -->
-          <div class="card">
+          <div class="card" id="cfg-sec-conn">
             <div class="card-head">
-              <h2>🔌 连接设置</h2>
+              <div class="head-title">
+                <h2>🔌 连接设置</h2>
+                <span class="help-dot" tabindex="0" role="note" aria-label="连接设置说明"
+                      data-tip="连接 Emby 读取媒体库 → 判断哪些影片还不是 LTX 破解版 → 到 avdb 找 LTX 资源 → 让 avdb 用它已配好的 CloudDrive2 下载器拉取。凭据只保存在容器内的 /config/ltx.json，不会回传到浏览器。">?</span>
+              </div>
               <div class="head-tools">
                 <span class="status-msg" id="ltx-msg"></span>
                 <button class="btn btn-ghost btn-sm" id="ltx-test-btn">🧪 连接自检</button>
                 <button class="btn btn-primary btn-sm" id="ltx-save-btn">💾 保存</button>
               </div>
             </div>
-            <p class="view-tip">
-              连接 Emby 读取媒体库 → 判断哪些影片还不是 LTX 破解版 → 到 avdb 找 LTX 资源 → 让 avdb 用它已配好的 CloudDrive2 下载器拉取。
-              凭据只保存在容器内的 <code>/config/ltx.json</code>，不会回传到浏览器。
-            </p>
 
             <div class="form-subhead">Emby 连接与定时刷新计划</div>
             <div class="form-grid">
               <label class="field">
                 <span>Emby 地址</span>
-                <input type="text" id="ltx-emby-base" placeholder="http://192.168.6.2:9096">
+                <input type="text" class="ctl mono" id="ltx-emby-base" placeholder="http://192.168.6.2:9096">
               </label>
               <label class="field">
                 <span>Emby API Key</span>
-                <input type="password" id="ltx-emby-key" placeholder="Emby 控制台 → 高级 → API 密钥">
+                <input type="password" class="ctl" id="ltx-emby-key" placeholder="Emby 控制台 → 高级 → API 密钥">
               </label>
               <label class="field">
-                <span>Emby 定时刷新计划（cron）</span>
-                <input type="text" id="ltx-emby-refresh-cron" placeholder="留空 = 关闭；例 0 4 * * * 每天 04:00">
-                <small class="field-hint">按 cron 5 段表达式定时同步 Emby 全部媒体库影片与海报缓存（不涉及 LTX 洗版、不查 avdb），留空则关闭。</small>
+                <span>Emby 定时刷新（cron）
+                  <span class="help-dot" tabindex="0" role="note" aria-label="Emby 定时刷新说明"
+                        data-tip="按 cron 5 段表达式定时同步 Emby 全部媒体库影片与海报缓存（不涉及 LTX 洗版、不查 avdb），留空则关闭。">?</span>
+                </span>
+                <input type="text" class="ctl mono" id="ltx-emby-refresh-cron" placeholder="例 0 4 * * *">
+                <small class="field-hint ltx-cron-human" id="ltx-emby-cron-human"></small>
               </label>
               <div class="field">
-                <span>手动刷新媒体库与海报缓存</span>
+                <span>手动刷新缓存
+                  <span class="help-dot" tabindex="0" role="note" aria-label="手动刷新缓存说明"
+                        data-tip="仅同步 Emby 影片目录与海报缓存到容器 /config/emby_covers/，不读取网盘挂载目录、不触发 LTX 扫描。">?</span>
+                </span>
                 <div class="ltx-refresh-row">
                   <button type="button" class="btn btn-ghost btn-sm" id="ltx-refresh-emby-btn">🔄 立即刷新 Emby</button>
                   <span class="status-msg" id="ltx-refresh-msg"></span>
                 </div>
-                <small class="field-hint">仅同步 Emby 影片目录与海报缓存到容器 <code>/config/emby_covers/</code>，不读取网盘挂载目录、不触发 LTX 扫描。</small>
               </div>
             </div>
 
@@ -921,49 +950,53 @@
             <div class="form-grid">
               <label class="field">
                 <span>avdb 地址</span>
-                <input type="text" id="ltx-avdb-base" placeholder="http://192.168.6.2:8081">
+                <input type="text" class="ctl mono" id="ltx-avdb-base" placeholder="http://192.168.6.2:8081">
               </label>
               <label class="field">
                 <span>avdb 访问令牌 / JWT</span>
-                <input type="password" id="ltx-avdb-token" placeholder="有限权限；搜库需要 JWT">
+                <input type="password" class="ctl" id="ltx-avdb-token" placeholder="有限权限；搜库需要 JWT">
               </label>
               <label class="field">
                 <span>avdb 账号（推荐）</span>
-                <input type="text" id="ltx-avdb-user" placeholder="填账号密码才能搜库下载">
+                <input type="text" class="ctl" id="ltx-avdb-user" placeholder="填账号密码才能搜库下载">
               </label>
               <label class="field">
                 <span>avdb 密码</span>
-                <input type="password" id="ltx-avdb-pass" placeholder="留空则只能用令牌">
+                <input type="password" class="ctl" id="ltx-avdb-pass" placeholder="留空则只能用令牌">
               </label>
             </div>
 
             <div class="form-subhead">判据与资源板块策略</div>
             <div class="form-grid ltx-policy-grid">
               <label class="field">
-                <span>「已是 LTX」关键字（逗号分隔）</span>
-                <input type="text" id="ltx-mark-keywords" placeholder="ltx">
-                <small class="field-hint">出现在文件名、Emby 标签或 avdb 来源里就认为已经是 LTX 版，不分大小写。</small>
+                <span>「已是 LTX」关键字
+                  <span class="help-dot" tabindex="0" role="note" aria-label="LTX 关键字说明"
+                        data-tip="逗号分隔；出现在文件名、Emby 标签或 avdb 来源里就认为已经是 LTX 版，不分大小写。">?</span>
+                </span>
+                <input type="text" class="ctl" id="ltx-mark-keywords" placeholder="ltx">
               </label>
               <label class="field">
                 <span>单次最多提交下载数</span>
-                <input type="text" id="ltx-max-per-run" placeholder="30">
+                <input type="text" class="ctl" id="ltx-max-per-run" placeholder="30">
               </label>
-              <div class="field">
+              <div class="field span-2">
                 <div class="ltx-field-head">
-                  <span>avdb 资源板块与优先级</span>
+                  <span>avdb 资源板块与优先级
+                    <span class="help-dot" tabindex="0" role="note" aria-label="资源板块优先级说明"
+                          data-tip="从 avdb 的 articles/categories 接口读取全部板块。多选后的标签顺序即为资源下载优先级（靠前优先），可拖动标签调整顺序；留空表示不限板块。同板块内按体积从大到小排序；提交失败自动依次回退至同板块较小资源及下一优先级板块。">?</span>
+                  </span>
                   <span class="ltx-field-tools">
                     <span class="status-msg" id="ltx-sections-msg"></span>
                     <button type="button" class="btn btn-ghost btn-xs ms-head-btn" id="ltx-sections-refresh-btn">↻ 读取板块</button>
                   </span>
                 </div>
                 <div id="ltx-sections-picker"></div>
-                <small class="field-hint">从 avdb 的 <code>articles/categories</code> 接口读取全部板块。多选后的标签顺序即为资源下载优先级（靠前优先），可拖动标签调整顺序；留空表示不限板块。同板块内按体积从大到小排序；提交失败自动依次回退至同板块较小资源及下一优先级板块，全部失败才算失败。</small>
               </div>
             </div>
 
             <div class="switch-row">
               <label class="switch-item">
-                <input type="checkbox" id="ltx-dry-run">
+                <input type="checkbox" class="switch" id="ltx-dry-run">
                 <span>模拟运行</span>
                 <span class="help-dot" tabindex="0" role="note" aria-label="模拟运行说明"
                       data-tip="勾选后，定时补全与下载只会做匹配和写日志，不会向 avdb 或 CD2 提交任何下载指令。确认判据和资源站都对了再关掉。">?</span>
@@ -973,7 +1006,7 @@
             <div class="form-subhead">LTXLib 兜底来源（仅在 avdb 无资源时启用）</div>
             <div class="switch-row ltx-ltxlib-switch-row">
               <label class="switch-item">
-                <input type="checkbox" id="ltx-ltxlib-enabled">
+                <input type="checkbox" class="switch" id="ltx-ltxlib-enabled">
                 <span>启用 LTXLib 兜底</span>
                 <span class="help-dot" tabindex="0" role="note" aria-label="LTXLib 兜底说明"
                       data-tip="开启后，仅当 avdb 正常返回无资源且对应媒体库也开启兜底时，才查询 LTXLib 中已确认的资源（自动跳过待确认）。扫描阶段仅查元数据不耗配额；实际下载时使用 Cookie 直连加密领链并推送到下方 CD2 离线目录。">?</span>
@@ -984,21 +1017,25 @@
             <div class="form-grid">
               <label class="field">
                 <span>LTXLib 地址</span>
-                <input type="text" id="ltx-ltxlib-base" placeholder="https://ltxlib.dpdns.org">
+                <input type="text" class="ctl mono" id="ltx-ltxlib-base" placeholder="https://ltxlib.dpdns.org">
               </label>
               <label class="field">
-                <span>LTXLib 请求间隔（秒）</span>
-                <input type="text" id="ltx-ltxlib-gap" placeholder="1">
+                <span>请求间隔（秒）</span>
+                <input type="text" class="ctl" id="ltx-ltxlib-gap" placeholder="1">
               </label>
               <label class="field">
-                <span>LTXLib Cookie</span>
-                <input type="password" id="ltx-ltxlib-cookie" autocomplete="off" placeholder="粘贴含 ltx_c / ltx_pass / ltx_u 的 Cookie，留空沿用旧值">
-                <small class="field-hint">自动提取 <code>ltx_c</code> / <code>ltx_pass</code> / <code>ltx_u</code> 并解析剩余有效期；遇过期、配额上限或人机验证自动熔断提醒。</small>
+                <span>LTXLib Cookie
+                  <span class="help-dot" tabindex="0" role="note" aria-label="LTXLib Cookie 说明"
+                        data-tip="自动提取 ltx_c / ltx_pass / ltx_u 并解析剩余有效期；遇过期、配额上限或人机验证自动熔断提醒。">?</span>
+                </span>
+                <input type="password" class="ctl" id="ltx-ltxlib-cookie" autocomplete="off" placeholder="留空沿用旧值">
               </label>
               <label class="field">
-                <span>CD2 离线保存目录</span>
-                <input type="text" id="ltx-ltxlib-cd2-dir" placeholder="如 /115open/9KG/洗版">
-                <small class="field-hint">请填写含 CD2 根目录云盘名的完整逻辑路径，兜底获取的磁力/ED2K 会直接推送到此目录。</small>
+                <span>CD2 离线保存目录
+                  <span class="help-dot" tabindex="0" role="note" aria-label="CD2 离线保存目录说明"
+                        data-tip="请填写含 CD2 根目录云盘名的完整逻辑路径，兜底获取的磁力/ED2K 会直接推送到此目录。">?</span>
+                </span>
+                <input type="text" class="ctl mono" id="ltx-ltxlib-cd2-dir" placeholder="如 /115open/9KG/洗版">
               </label>
             </div>
             <details class="ltx-cd2-override">
@@ -1006,19 +1043,19 @@
               <div class="form-grid">
                 <label class="field">
                   <span>CD2 地址</span>
-                  <input type="text" id="ltx-ltxlib-cd2-base" placeholder="留空复用频道投稿 CD2">
+                  <input type="text" class="ctl mono" id="ltx-ltxlib-cd2-base" placeholder="留空复用频道投稿 CD2">
                 </label>
                 <label class="field">
                   <span>CD2 用户名</span>
-                  <input type="text" id="ltx-ltxlib-cd2-user" placeholder="留空复用频道投稿 CD2">
+                  <input type="text" class="ctl" id="ltx-ltxlib-cd2-user" placeholder="留空复用频道投稿 CD2">
                 </label>
                 <label class="field">
                   <span>CD2 密码</span>
-                  <input type="password" id="ltx-ltxlib-cd2-pass" autocomplete="off" placeholder="留空沿用旧值或复用频道投稿">
+                  <input type="password" class="ctl" id="ltx-ltxlib-cd2-pass" autocomplete="off" placeholder="留空沿用旧值或复用频道投稿">
                 </label>
                 <label class="field">
                   <span>CD2 API Token（可选）</span>
-                  <input type="password" id="ltx-ltxlib-cd2-token" autocomplete="off" placeholder="留空沿用旧值或复用频道投稿">
+                  <input type="password" class="ctl" id="ltx-ltxlib-cd2-token" autocomplete="off" placeholder="留空沿用旧值或复用频道投稿">
                 </label>
               </div>
             </details>
@@ -1028,26 +1065,26 @@
             </div>
           </div>
 
-          <div class="card">
+          <div class="card" id="cfg-sec-paths">
             <div class="card-head">
-              <h2>💾 存储路径</h2>
+              <div class="head-title">
+                <h2>💾 存储路径</h2>
+                <span class="help-dot" tabindex="0" role="note" aria-label="存储路径说明"
+                      data-tip="这两个是容器内的挂载目录，由 Docker 的 -v 映射决定，不是宿主机路径。网盘根目录存放真实视频；元数据根目录存放 nfo / poster / strm。改完立即生效。">?</span>
+              </div>
               <div class="head-tools">
                 <span class="status-msg" id="path-msg"></span>
                 <button class="btn btn-ghost btn-sm" id="path-reset">恢复当前值</button>
+                <button class="btn btn-primary btn-sm" id="path-save">💾 保存存储路径</button>
               </div>
             </div>
-            <p class="view-tip">
-              这两个是<strong>容器内的挂载目录</strong>，由 Docker 的 <code>-v</code> 映射决定，不是宿主机路径。
-              <strong>网盘根目录</strong>存放真实视频（洗板对决在此进行）；<strong>元数据根目录</strong>存放 nfo / poster / strm（查重与空目录清理在此进行）。
-              <strong>没有特殊需求不用改</strong>，改完立即生效。
-            </p>
 
             <div class="path-form">
               <div class="form-grid path-grid">
                 <label class="field">
                   <span>网盘根目录</span>
                   <div class="path-input-row">
-                    <input type="text" id="cfg-mount" class="path-input"
+                    <input type="text" id="cfg-mount" class="path-input ctl mono"
                            placeholder="/media/115open" autocomplete="off">
                     <button type="button" class="btn btn-ghost btn-sm path-browse" data-target="cfg-mount">浏览</button>
                   </div>
@@ -1057,58 +1094,51 @@
                 <label class="field">
                   <span>元数据根目录</span>
                   <div class="path-input-row">
-                    <input type="text" id="cfg-meta" class="path-input"
+                    <input type="text" id="cfg-meta" class="path-input ctl mono"
                            placeholder="/metadata" autocomplete="off">
                     <button type="button" class="btn btn-ghost btn-sm path-browse" data-target="cfg-meta">浏览</button>
                   </div>
                   <small class="field-hint" id="cfg-meta-hint"></small>
                 </label>
+
+                <label class="field span-2">
+                  <span>元数据子路径（网盘侧与元数据侧层级不一致时填）</span>
+                  <div class="path-input-row">
+                    <input type="text" id="cfg-meta-sub" class="path-input ctl mono"
+                           placeholder="留空自动推导；例如 /STRM" autocomplete="off">
+                  </div>
+                  <small class="field-hint" id="cfg-meta-sub-hint"></small>
+                </label>
               </div>
-
-              <label class="field">
-                <span>元数据子路径（网盘侧与元数据侧层级不一致时填）</span>
-                <div class="path-input-row">
-                  <input type="text" id="cfg-meta-sub" class="path-input"
-                         placeholder="留空自动推导；例如 /STRM" autocomplete="off">
-                </div>
-                <small class="field-hint" id="cfg-meta-sub-hint"></small>
-              </label>
-            </div>
-
-            <div class="config-submit-row" style="margin-top:14px">
-              <button class="btn btn-primary" id="path-save">💾 保存存储路径</button>
             </div>
           </div>
 
-          <div class="card">
+          <div class="card" id="cfg-sec-backup">
             <div class="card-head">
-              <h2>🗂️ 元数据备份</h2>
+              <div class="head-title">
+                <h2>🗂️ 元数据备份</h2>
+                <span class="help-dot" tabindex="0" role="note" aria-label="元数据备份说明"
+                      data-tip="刮削是先刮后洗，低权新版可能先覆盖 poster.jpg 再被洗掉。保存一份元数据快照后，洗板判定旧版胜出时会自动还原海报/nfo/字幕。备份范围：图片 + nfo + json + 字幕（不含 .strm）。备份目录可放在元数据根目录之外，也可放在其内部（空间猎犬与「立即同步」会自动跳过它）。">?</span>
+              </div>
               <div class="head-tools">
                 <span class="status-msg" id="bk-msg"></span>
                 <button class="btn btn-ghost btn-sm" id="bk-refresh">刷新状态</button>
+                <button class="btn btn-ghost btn-sm" id="bk-sync" disabled>🔄 立即同步</button>
+                <button class="btn btn-ghost btn-sm" id="bk-prune" disabled>🧹 清理孤儿备份</button>
+                <button class="btn btn-primary btn-sm" id="bk-save">💾 保存备份目录</button>
               </div>
             </div>
-            <p class="view-tip">
-              刮削是<strong>先刮后洗</strong>，低权新版可能先覆盖 <code>poster.jpg</code> 再被洗掉。保存一份元数据快照后，洗板判定旧版胜出时会自动还原海报/nfo/字幕。
-              备份范围：<strong>图片 + nfo + json + 字幕</strong>（<strong>不含 .strm</strong>，strm 由 CMS 按网盘实际文件生成）。
-            </p>
 
             <div class="path-form">
               <label class="field">
                 <span>元数据备份目录</span>
                 <div class="path-input-row">
-                  <input type="text" id="cfg-backup" class="path-input"
+                  <input type="text" id="cfg-backup" class="path-input ctl mono"
                          placeholder="留空 = 不启用；例如 /backup/metadata 或 /media/.meta_backup" autocomplete="off">
                   <button type="button" class="btn btn-ghost btn-sm path-browse" data-target="cfg-backup">浏览</button>
                 </div>
                 <small class="field-hint" id="cfg-backup-hint"></small>
               </label>
-            </div>
-
-            <div class="bk-actions">
-              <button class="btn btn-primary" id="bk-save">💾 保存备份目录</button>
-              <button class="btn btn-ghost" id="bk-sync" disabled>🔄 立即同步</button>
-              <button class="btn btn-ghost" id="bk-prune" disabled>🧹 清理孤儿备份</button>
             </div>
 
             <div class="bk-status" id="bk-status">
@@ -1135,9 +1165,6 @@
                 <span class="bk-step-desc">Emby 手动删除后联动清理对应快照</span>
               </div>
             </div>
-            <p class="view-tip bk-tip">
-              停机期间发生的删除可点「清理孤儿备份」补齐。备份目录可放在元数据根目录之外，也可放在其<strong>内部</strong>（空间猎犬与「立即同步」会自动跳过它）。
-            </p>
           </div>
 
         </section>
@@ -1146,7 +1173,7 @@
         <section class="view" id="view-logs">
           <div class="card card-fill log-card">
             <div class="card-head">
-              <h2>📡 活动日志</h2>
+              <h2>📋 日志输出</h2>
               <div class="log-tools">
                 <span class="live-dot" id="log-indicator">实时监控中</span>
                 <button class="btn btn-ghost btn-xs is-on" id="follow-btn" title="新日志会自动滚动到底部（点击锁定）">⬇️ 自动跟随</button>
@@ -1158,7 +1185,7 @@
             <!-- 日志搜索 -->
             <div class="log-search">
               <span class="log-search-icon">🔍</span>
-              <input type="text" id="log-search" class="log-search-input"
+              <input type="text" id="log-search" class="log-search-input ctl-sm"
                      placeholder="搜索日志内容，如 番号 / 关键字 / 目录名" autocomplete="off">
               <button type="button" class="log-search-clear" id="log-search-clear" title="清除搜索">✕</button>
               <span class="log-search-info" id="log-search-info"></span>
@@ -1219,9 +1246,9 @@
       <span class="weight-tags"></span>
       <span class="weight-val"></span>
       <span class="weight-move">
-        <button type="button" class="btn btn-ghost btn-xs weight-up" title="提高优先级">▲</button>
-        <button type="button" class="btn btn-ghost btn-xs weight-down" title="降低优先级">▼</button>
-        <button type="button" class="btn btn-ghost btn-xs weight-del" title="删除该组合">✕</button>
+        <button type="button" class="btn btn-ghost btn-icon weight-up" title="提高优先级">▲</button>
+        <button type="button" class="btn btn-ghost btn-icon weight-down" title="降低优先级">▼</button>
+        <button type="button" class="btn btn-ghost btn-icon weight-del" title="删除该组合">✕</button>
       </span>
     </div>
   </template>
@@ -1255,16 +1282,20 @@
         <span class="group-grip" draggable="true" title="按住拖动可调整组的优先级">⠿</span>
         <span class="group-order"></span>
         <span class="rule-kind-badge"></span>
-        <input type="text" class="group-name" placeholder="规则组名称">
-        <span class="group-count"></span>
+        <input type="text" class="group-name ctl-sm" placeholder="规则组名称">
+        <div class="group-meta-cell">
+          <span class="group-count"></span>
+        </div>
         <span class="rule-spacer"></span>
-        <span class="rule-state"></span>
-        <span class="rule-move">
-          <button type="button" class="btn btn-ghost btn-xs group-up" title="上移此组">▲</button>
-          <button type="button" class="btn btn-ghost btn-xs group-down" title="下移此组">▼</button>
-        </span>
-        <button type="button" class="btn btn-ghost btn-xs group-del" title="删除此组">✕</button>
-        <button type="button" class="group-toggle" title="展开/收起">▾</button>
+        <button type="button" class="rule-state" role="switch" aria-checked="true" title="启用/停用此组"></button>
+        <div class="group-ops-cell">
+          <span class="rule-move">
+            <button type="button" class="btn btn-ghost btn-icon group-up" title="上移此组">▲</button>
+            <button type="button" class="btn btn-ghost btn-icon group-down" title="下移此组">▼</button>
+          </span>
+          <button type="button" class="btn btn-ghost btn-icon group-del" title="删除此组">✕</button>
+          <button type="button" class="group-toggle btn-icon" title="展开/收起">▾</button>
+        </div>
       </div>
 
       <!-- 组体：共享设置 + 子规则列表 -->

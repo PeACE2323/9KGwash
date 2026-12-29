@@ -428,10 +428,10 @@
 
     const shtSearchUrl = buildSehuatangSearchUrl(it.fanhao || "");
     const shtRowHtml = `<div class="ltx-submit-sht-row">
-        <input type="text" class="js-sht-url ltx-submit-mini-input" placeholder="色花堂帖子链接（手动输入即保存）" value="${esc(shtUrlVal)}" data-saved-val="${esc(shtUrlVal)}">
+        <input type="text" class="js-sht-url ltx-submit-mini-input ctl-sm mono" placeholder="色花堂帖子链接（手动输入即保存）" value="${esc(shtUrlVal)}" data-saved-val="${esc(shtUrlVal)}">
         <span class="ltx-submit-sht-saved js-sht-save-state"></span>
-        <a class="btn btn-ghost btn-xs js-search-sht" href="${esc(shtSearchUrl)}" target="_blank" rel="noopener" title="在新标签页打开 98 堂搜索该番号">🔍 搜98堂</a>
-        <a class="btn btn-ghost btn-xs js-sht-open" href="${esc(shtUrlVal || "#")}" target="_blank" rel="noopener" title="${esc(shtTitleVal || shtUrlVal)}"${shtUrlVal ? "" : " hidden"}>帖子 ↗</a>
+        <a class="btn btn-ghost btn-sm js-search-sht" href="${esc(shtSearchUrl)}" target="_blank" rel="noopener" title="在新标签页打开 98 堂搜索该番号">🔍 搜98堂</a>
+        <a class="btn btn-ghost btn-sm js-sht-open" href="${esc(shtUrlVal || "#")}" target="_blank" rel="noopener" title="${esc(shtTitleVal || shtUrlVal)}"${shtUrlVal ? "" : " hidden"}>帖子 ↗</a>
       </div>` +
       (shtTitleVal ? `<div class="ltx-submit-sht-title" title="${esc(shtTitleVal)}">🌸 ${esc(shtTitleVal)}</div>` : "");
 
@@ -441,26 +441,26 @@
          <div class="ltx-submit-flags">
            <label class="skill-check"><input type="checkbox" class="js-4k" ${dec.is_4k ? "checked" : ""}><span>4K</span></label>
            <label class="skill-check"><input type="checkbox" class="js-60" ${dec.is_60fps ? "checked" : ""}><span>60帧</span></label>
-           <select class="js-sub-type ltx-submit-sub-select" aria-label="字幕类型">
+           <select class="js-sub-type ltx-submit-sub-select ctl-sm" aria-label="字幕类型">
              <option value="none"${subTypeVal === "none" ? " selected" : ""}>无字幕</option>
              <option value="hard"${subTypeVal === "hard" ? " selected" : ""}>硬字幕</option>
              <option value="soft"${subTypeVal === "soft" ? " selected" : ""}>软字幕</option>
            </select>
-           <input type="text" class="js-wm ltx-submit-mini-input" placeholder="自定义水印(选填)" value="${esc(dec.custom_watermark || "")}">
-           <input type="text" class="js-rm ltx-submit-mini-input" placeholder="备注(选填)" value="${esc(dec.remark || "")}">
+           <input type="text" class="js-wm ltx-submit-mini-input ctl-sm" placeholder="自定义水印(选填)" value="${esc(dec.custom_watermark || "")}">
+           <input type="text" class="js-rm ltx-submit-mini-input ctl-sm" placeholder="备注(选填)" value="${esc(dec.remark || "")}">
          </div>
          <div class="ltx-submit-ops">
-           <button type="button" class="btn btn-primary btn-xs" data-act="submit_none">✅ 无水印投稿</button>
-           <button type="button" class="btn btn-ghost btn-xs" data-act="submit_98t">🌸 98T色花堂投稿</button>
-           <button type="button" class="btn btn-ghost btn-xs" data-act="submit_custom">🏷️ 自定义水印</button>
-           <button type="button" class="btn btn-ghost btn-xs" data-act="skip_98t">⏭️ 98T跳过</button>
-           <button type="button" class="btn btn-ghost btn-xs" data-act="ignore">🗑️ 忽略</button>
-           ${it.status === "failed" ? `<button type="button" class="btn btn-ghost btn-xs" data-retry="1">🔁 重试</button>` : ""}
-           <button type="button" class="btn btn-ghost btn-xs" data-del="1">删除</button>
+           <button type="button" class="btn btn-primary btn-sm" data-act="submit_none">✅ 无水印投稿</button>
+           <button type="button" class="btn btn-ghost btn-sm" data-act="submit_98t">🌸 98T色花堂投稿</button>
+           <button type="button" class="btn btn-ghost btn-sm" data-act="submit_custom">🏷️ 自定义水印</button>
+           <button type="button" class="btn btn-subtle btn-sm" data-act="skip_98t">⏭️ 98T跳过</button>
+           <button type="button" class="btn btn-subtle btn-sm" data-act="ignore">忽略</button>
+           ${it.status === "failed" ? `<button type="button" class="btn btn-subtle btn-sm" data-retry="1">🔁 重试</button>` : ""}
+           <button type="button" class="btn btn-subtle btn-sm" data-del="1">删除</button>
          </div>`
       : `<div class="ltx-submit-ops">
-           ${it.status === "failed" ? `<button type="button" class="btn btn-primary btn-xs" data-retry="1">🔁 重试</button>` : ""}
-           <button type="button" class="btn btn-ghost btn-xs" data-del="1">🗑️ 删除</button>
+           ${it.status === "failed" ? `<button type="button" class="btn btn-primary btn-sm" data-retry="1">🔁 重试</button>` : ""}
+           <button type="button" class="btn btn-subtle btn-sm" data-del="1">删除</button>
          </div>`;
 
     return `
@@ -508,11 +508,11 @@
 
     const ops = [];
     if (it.status === "failed") {
-      ops.push(`<button type="button" class="btn btn-primary btn-xs" data-retry="1">🔁 重试</button>`);
+      ops.push(`<button type="button" class="btn btn-primary btn-sm" data-retry="1">🔁 重试</button>`);
     } else if (it.status === "ready_review") {
-      ops.push(`<button type="button" class="btn btn-ghost btn-xs" data-goto-review="1">👁️ 去审核</button>`);
+      ops.push(`<button type="button" class="btn btn-ghost btn-sm" data-goto-review="1">👁️ 去审核</button>`);
     }
-    ops.push(`<button type="button" class="btn btn-ghost btn-xs" data-del="1">🗑️ 删除</button>`);
+    ops.push(`<button type="button" class="btn btn-subtle btn-sm" data-del="1">删除</button>`);
 
     const shtLink = (dec.sehuatang_url || it.sehuatang_url)
       ? `<a class="ltx-submit-row-link" href="${esc(dec.sehuatang_url || it.sehuatang_url)}" target="_blank" rel="noopener" title="打开色花堂帖子">🌸</a>`

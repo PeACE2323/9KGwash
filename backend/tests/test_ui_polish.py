@@ -221,7 +221,7 @@ check("/api/weight 200", r_weight.status_code == 200 and (r_weight.get_json() or
 
 # ===========================================================================
 print("\n=== F. 防缓存响应头与构建日期时区 ===")
-check("版本号已升至 9.42.0", BASE_VERSION == "9.42.0", BASE_VERSION)
+check("版本号已升至 9.43.0", BASE_VERSION == "9.43.0", BASE_VERSION)
 
 cc_home = r_home.headers.get("Cache-Control", "")
 check("首页响应含 no-store 与 no-cache", "no-store" in cc_home and "no-cache" in cc_home, cc_home)
@@ -403,6 +403,59 @@ check("CSS 定义海报墙网格与卡片样式",
       all(tok in CSS for tok in (".ltx-poster-grid", ".ltx-card", ".ltx-cover", ".ltx-pill")))
 check("JS 渲染封面代理与胶囊筛选",
       "/api/ltx/cover/" in JS and "ltx-poster-grid" in JS and "ltx-pill" in JS)
+
+# ===========================================================================
+print("\n=== I. 9.43.0 统一设计系统与控件规范 ===")
+for tok in (
+    "--ctl-h: 34px;",
+    "--ctl-h-sm: 28px;",
+    "--fs-xs: 11.5px;",
+    "--fs-sm: 12.5px;",
+    "--fs-md: 13.5px;",
+    "--fs-lg: 15px;",
+    "--fs-xl: 18px;",
+    "--fs-2xl: 22px;",
+    "--r-xs: 6px;",
+    "--r-sm: 8px;",
+    "--r-md: 12px;",
+    "--r-lg: 14px;",
+    "--r-pill: 999px;",
+    "--sp-1: 4px;",
+    "--sp-2: 8px;",
+    "--sp-3: 12px;",
+    "--sp-4: 16px;",
+    "--sp-5: 20px;",
+    "--sp-6: 24px;",
+):
+    check(f":root 含设计 token {tok}", tok in CSS)
+
+_root_s = CSS.find(":root {")
+_light_s = CSS.find('html[data-theme="light"] {')
+_light_end = CSS.find("}", _light_s)
+_light_blk = CSS[_light_s:_light_end]
+for v in ("--switch-track:", "--focus-ring:", "--chip-active-bg:", "--danger-border:", "--btn-primary-bg:"):
+    check(f"深浅双主题覆盖 {v}", v in CSS[_root_s:_light_s] and v in _light_blk)
+
+for rule in (".ctl", ".ctl-sm", ".switch", ".btn-sm", ".btn-icon", ".form-grid", ".cfg-subnav", ".ltx-cron-human"):
+    check(f"CSS 定义设计系统规则 {rule}", rule in CSS)
+
+check("HTML 去除了重复的猎犬/查重/日志卡片标题",
+      "<h2>🧽 空间猎犬</h2>" not in HTML
+      and "<h2>🔍 影片查重</h2>" not in HTML
+      and "<h2>📡 活动日志</h2>" not in HTML
+      and "<h2>📋 日志输出</h2>" in HTML)
+check("洗版权重保存按钮不再使用通栏 btn-block",
+      'id="weight-save"' in HTML and "btn-block" not in HTML)
+check("运行配置包含锚点导航 .cfg-subnav", "cfg-subnav" in HTML)
+check("运行配置布尔项改为 switch 胶囊开关",
+      'class="switch" id="wash_enabled"' in HTML
+      and 'class="switch" id="ignore_digits"' in HTML)
+
+if os.path.exists(node) or shutil.which(node):
+    r_sub = subprocess.run([node, "--check", os.path.join(BASE, "app", "static", "js", "ltx_submit.js")], capture_output=True)
+    check("ltx_submit.js 语法无错误", r_sub.returncode == 0, r_sub.stderr.decode(errors="ignore")[:200])
+else:
+    check("node 可用（跳过 ltx_submit.js 语法检查）", True)
 
 print("\n" + "=" * 50)
 print(f"结果: {PASS} 通过, {FAIL} 失败")

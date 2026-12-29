@@ -4,8 +4,8 @@
 
 ## 1. 现状速览
 
-- 当前版本：`9.42.0`（定义于 `backend/app/__init__.py` 的 `BASE_VERSION`）
-- 技术栈：Python 3.12 + Flask 3 + gunicorn（单 worker 多线程）+ Telethon/PySocks/segno（频道投稿 Userbot）+ ffmpeg/ffprobe（抽帧探测）+ RapidOCR（本地离线识图回退）；前端原生 HTML/CSS/JS，零 CDN、无构建步骤
+- 当前版本：`9.43.0`（定义于 `backend/app/__init__.py` 的 `BASE_VERSION`）
+- 技术栈：Python 3.12 + Flask 3 + gunicorn（单 worker 多线程）+ Telethon/PySocks/segno（频道投稿 Userbot）+ ffmpeg/ffprobe（抽帧探测）+ RapidOCR（本地离线识图回退）；前端原生 HTML/CSS/JS，零 CDN、无构建步骤（`app.css` 末尾统一设计系统 token：6 档字号、34/28px 两档控件高度、胶囊开关、4 变体×3 尺寸按钮、深浅双主题变量）
 - 镜像：`ghcr.io/peace2323/9kgwash:latest` / `sha-<commit7>` / `<version>`
 - CI：`.github/workflows/build.yml`（先跑全部 39 套回归测试，全绿才构建推送多架构镜像）
 - 线上宿主机：Unraid `192.168.6.2`，容器 `9KGwash`，端口 `5050 → 5000`，`/config` 挂载 `/mnt/system_cache/appdata/9KGwash/`

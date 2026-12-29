@@ -294,7 +294,7 @@
     const items = [...document.querySelectorAll("#weight-list .weight-item")];
     const total = items.length;
     items.forEach((node, idx) => {
-      node.querySelector(".weight-rank").textContent = idx + 1;
+      node.querySelector(".weight-rank").textContent = `#${idx + 1}`;
       node.querySelector(".weight-val").textContent = `权重 ${total - 1 - idx}`;
       node.classList.toggle("is-top", idx === 0);
       node.classList.toggle("is-bottom", idx === total - 1);
@@ -866,6 +866,8 @@
     const stateEl = node.querySelector(".rule-state");
     stateEl.textContent = enabled ? "启用" : "已停用";
     stateEl.className = "rule-state" + (enabled ? " on" : " off");
+    stateEl.setAttribute("aria-checked", enabled ? "true" : "false");
+    stateEl.title = enabled ? "已启用（点击停用）" : "已停用（点击启用）";
 
     node.classList.toggle("is-disabled", !enabled);
     node.classList.toggle("is-fallback", kind === "fallback");
@@ -885,10 +887,15 @@
     if (!host) {
       host = document.createElement("span");
       host.className = "group-kw-preview";
-      node.querySelector(".group-head").insertBefore(
-        host,
-        node.querySelector(".group-head .rule-spacer")
-      );
+      const metaCell = node.querySelector(".group-head .group-meta-cell");
+      if (metaCell) {
+        metaCell.appendChild(host);
+      } else {
+        node.querySelector(".group-head").insertBefore(
+          host,
+          node.querySelector(".group-head .rule-spacer")
+        );
+      }
     }
     host.replaceChildren();
 
@@ -1039,9 +1046,20 @@
       toggleExpand();
     });
     node.querySelector(".group-head").addEventListener("click", (e) => {
-      if (e.target.closest(".group-grip, .rule-move, .group-del, .group-toggle, .group-name")) return;
+      if (e.target.closest(".group-grip, .rule-move, .group-del, .group-toggle, .group-name, .rule-state")) return;
       toggleExpand();
     });
+
+    const stateBtn = node.querySelector(".rule-state");
+    if (stateBtn) {
+      stateBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const cb = node.querySelector(".group-enabled-cb");
+        if (!cb) return;
+        cb.checked = !cb.checked;
+        cb.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    }
 
     // 组头编辑联动
     const onHeadChange = () => {
@@ -2553,12 +2571,14 @@
     msg.textContent = "正在保存...";
     msg.className = "status-msg busy";
 
+    const washEl = $("wash_enabled");
+    const ignoreEl = $("ignore_digits");
     const payload = {
       DB_ONLINE_WEBHOOK: $("db_webhook").value.trim(),
       STRM_WEBHOOK: $("strm_webhook").value.trim(),
-      WASH_ENABLED: $("wash_enabled").value === "true",
+      WASH_ENABLED: washEl.type === "checkbox" ? washEl.checked : washEl.value === "true",
       DRY_RUN: $("dry_run").value === "true",
-      IGNORE_LEADING_DIGITS: $("ignore_digits").value === "true",
+      IGNORE_LEADING_DIGITS: ignoreEl.type === "checkbox" ? ignoreEl.checked : ignoreEl.value === "true",
     };
 
     try {
@@ -2591,6 +2611,15 @@
 
     document.querySelectorAll("[data-goto]").forEach((btn) => {
       btn.addEventListener("click", () => switchView(btn.dataset.goto));
+    });
+
+    document.querySelectorAll("[data-cfg-jump]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = $(btn.dataset.cfgJump);
+        if (target && target.scrollIntoView) {
+          target.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      });
     });
 
     $("menu-btn").addEventListener("click", openDrawer);
@@ -3387,6 +3416,7 @@
     set("ltx-emby-base", cfg.EMBY_BASE);
     set("ltx-emby-key", cfg.EMBY_KEY);
     set("ltx-emby-refresh-cron", cfg.EMBY_REFRESH_CRON);
+    updateCronHuman($("ltx-emby-refresh-cron"), $("ltx-emby-cron-human"));
     set("ltx-avdb-base", cfg.AVDB_BASE);
     set("ltx-avdb-token", cfg.AVDB_TOKEN);
     set("ltx-avdb-user", cfg.AVDB_USER);
@@ -3594,6 +3624,40 @@
     return "";
   }
 
+  /** 纯前端把 5 段 cron 表达式转成简短中文说明（不改变保存格式） */
+  function describeCron(expr) {
+    const raw = String(expr || "").trim();
+    if (!raw) return "未启用定时";
+    const parts = raw.split(/\s+/);
+    if (parts.length !== 5) return "需 5 段：分 时 日 月 周";
+    const [min, hour, dom, mon, dow] = parts;
+    const pad = (v) => String(v).padStart(2, "0");
+    const wkMap = { "0": "周日", "1": "周一", "2": "周二", "3": "周三", "4": "周四", "5": "周五", "6": "周六", "7": "周日" };
+    if (/^\*\/(\d+)$/.test(min) && hour === "*" && dom === "*" && mon === "*" && dow === "*") {
+      return `每 ${RegExp.$1} 分钟`;
+    }
+    if (/^\d+$/.test(min) && /^\*\/(\d+)$/.test(hour) && dom === "*" && mon === "*" && dow === "*") {
+      return `每 ${RegExp.$1} 小时（:${pad(min)}）`;
+    }
+    if (/^\d+$/.test(min) && /^\d+$/.test(hour) && dom === "*" && mon === "*" && dow === "*") {
+      return `每天 ${pad(hour)}:${pad(min)}`;
+    }
+    if (/^\d+$/.test(min) && /^\d+$/.test(hour) && dom === "*" && mon === "*" && wkMap[dow]) {
+      return `每${wkMap[dow]} ${pad(hour)}:${pad(min)}`;
+    }
+    if (/^\d+$/.test(min) && /^\d+$/.test(hour) && /^\d+$/.test(dom) && mon === "*" && dow === "*") {
+      return `每月 ${dom} 日 ${pad(hour)}:${pad(min)}`;
+    }
+    return `计划：${raw}`;
+  }
+
+  function updateCronHuman(input, el) {
+    if (!el || !input) return;
+    const txt = describeCron(input.value);
+    el.textContent = txt;
+    el.classList.toggle("is-active", !!String(input.value || "").trim() && txt !== "需 5 段：分 时 日 月 周");
+  }
+
   function renderLtxLibs() {
     const box = $("ltx-lib-list");
     if (!box) return;
@@ -3622,30 +3686,49 @@
       row.innerHTML = `
         <div class="ltx-lib-head">
           <label class="switch-item ltx-lib-on">
-            <input type="checkbox" class="l-enabled"${lib.enabled ? " checked" : ""}>
+            <input type="checkbox" class="l-enabled switch"${lib.enabled ? " checked" : ""}>
             <span>启用</span>
           </label>
           <strong class="ltx-lib-name">${escapeHtml(lib.name || lib.id)}</strong>
           <span class="ltx-dim ltx-lib-id">${escapeHtml(lib.id)}</span>
           <span class="ltx-lib-ops">
+            <label class="switch-item ltx-lib-fallback">
+              <input type="checkbox" class="l-ltxlib-fallback switch"${lib.ltxlib_fallback === false ? "" : " checked"}>
+              <span>LTXLib 兜底</span>
+            </label>
             <button type="button" class="btn btn-ghost btn-sm l-scan">🔍 扫描此库</button>
-            <button type="button" class="btn btn-ghost btn-sm l-del">移除</button>
+            <button type="button" class="btn btn-subtle btn-sm l-del">移除</button>
           </span>
         </div>
         <div class="ltx-lib-grid">
-          <label class="field"><span>判据</span><select class="l-judge">${opts}</select></label>
-          <label class="field"><span>单次上限</span><input type="text" class="l-max" value="${lib.max_per_run || ""}" placeholder="0 = 用全局值"></label>
-          <label class="field"><span>全量补全</span><input type="text" class="l-cron-full" value="${escapeHtml(lib.cron_full || "")}" placeholder="0 3 * * *"></label>
-          <label class="field"><span>增量补全</span><input type="text" class="l-cron-incr" value="${escapeHtml(lib.cron_incr || "")}" placeholder="*/30 * * * *"></label>
-          <div class="field field-span-2"><span>资源板块与优先级（留空 = 继承全局）</span><div class="l-sections-host"></div></div>
-        </div>
-        <div class="switch-row ltx-lib-switches">
-          <label class="switch-item ltx-lib-fallback">
-            <input type="checkbox" class="l-ltxlib-fallback"${lib.ltxlib_fallback === false ? "" : " checked"}>
-            <span>LTXLib 兜底</span>
+          <label class="field"><span>判据</span><select class="l-judge ctl">${opts}</select></label>
+          <label class="field"><span>单次上限</span><input type="text" class="l-max ctl" value="${lib.max_per_run || ""}" placeholder="0 = 用全局值"></label>
+          <label class="field">
+            <span>全量补全（cron）
+              <span class="help-dot" tabindex="0" role="note" aria-label="cron 表达式说明"
+                    data-tip="cron 5 段（分 时 日 月 周），留空 = 关闭。例：0 3 * * * 每天 03:00、0 4 * * 1 每周一 04:00。">?</span>
+            </span>
+            <input type="text" class="l-cron-full" value="${escapeHtml(lib.cron_full || "")}" placeholder="0 3 * * *">
+            <small class="field-hint ltx-cron-human ltx-cron-hint l-cron-full-human"></small>
           </label>
-          <span class="ltx-dim ltx-cron-hint">cron 5 段（分 时 日 月 周）：填写则按计划自动扫描并提交补全下载，留空 = 关闭；例 <code>0 3 * * *</code> 每天 03:00、<code>*/30 * * * *</code> 每 30 分钟、<code>0 4 * * 1</code> 每周一 04:00</span>
+          <label class="field">
+            <span>增量补全（cron）
+              <span class="help-dot" tabindex="0" role="note" aria-label="cron 表达式说明"
+                    data-tip="cron 5 段（分 时 日 月 周），留空 = 关闭。例：*/30 * * * * 每 30 分钟。">?</span>
+            </span>
+            <input type="text" class="l-cron-incr" value="${escapeHtml(lib.cron_incr || "")}" placeholder="*/30 * * * *">
+            <small class="field-hint ltx-cron-human ltx-cron-hint l-cron-incr-human"></small>
+          </label>
+          <div class="field span-2 field-span-2"><span>资源板块与优先级（留空 = 继承全局）</span><div class="l-sections-host"></div></div>
         </div>`;
+      const fullIn = row.querySelector(".l-cron-full");
+      const incrIn = row.querySelector(".l-cron-incr");
+      const fullHint = row.querySelector(".l-cron-full-human");
+      const incrHint = row.querySelector(".l-cron-incr-human");
+      updateCronHuman(fullIn, fullHint);
+      updateCronHuman(incrIn, incrHint);
+      fullIn.addEventListener("input", () => updateCronHuman(fullIn, fullHint));
+      incrIn.addEventListener("input", () => updateCronHuman(incrIn, incrHint));
       mountSectionPicker(row.querySelector(".l-sections-host"), {
         values: initSecs,
         placeholder: "留空 = 继承全局板块优先级",
@@ -3874,7 +3957,7 @@
     box.hidden = false;
 
     const jump = (target, label, disabled) =>
-      `<button type="button" class="btn btn-ghost btn-xs ltx-page" data-page="${target}"${disabled ? " disabled" : ""}>${label}</button>`;
+      `<button type="button" class="btn btn-ghost btn-sm ltx-page" data-page="${target}"${disabled ? " disabled" : ""}>${label}</button>`;
 
     const nums = new Set([1, pages]);
     for (let i = Math.max(1, page - 2); i <= Math.min(pages, page + 2); i++) nums.add(i);
@@ -3886,7 +3969,7 @@
       chain +=
         n === page
           ? `<span class="ltx-page-cur">${n}</span>`
-          : `<button type="button" class="btn btn-ghost btn-xs ltx-page" data-page="${n}">${n}</button>`;
+          : `<button type="button" class="btn btn-ghost btn-icon ltx-page" data-page="${n}">${n}</button>`;
       prev = n;
     });
 
@@ -3899,7 +3982,7 @@
       jump(page - 1, "‹ 上一页", page <= 1) +
       chain +
       jump(page + 1, "下一页 ›", page >= pages) +
-      `<span class="ltx-page-size">每页 <select class="ltx-size-sel" aria-label="每页条数">${sizes}</select> 条</span>`;
+      `<span class="ltx-page-size">每页 <select class="ltx-size-sel ctl-sm" aria-label="每页条数">${sizes}</select> 条</span>`;
 
     box.querySelectorAll(".ltx-page").forEach((b) => {
       b.addEventListener("click", () => refreshLtxItems(Number(b.dataset.page)));
@@ -4231,10 +4314,12 @@
                 <span class="ltx-cover-code">${fh}</span>
               </div>
               ${coverImg}
-              <span class="ltx-cover-tag">${escapeHtml(coverTag)}</span>
-              ${ltxStateBadge(it)}
             </div>
             <div class="ltx-card-body">
+              <div class="ltx-card-badges">
+                <span class="ltx-card-lib" title="${escapeHtml(coverTag)}">${escapeHtml(coverTag)}</span>
+                ${ltxStateBadge(it)}
+              </div>
               <div class="ltx-card-title" title="${escapeHtml(it.title || it.source_title || it.fanhao)}">
                 <span class="chip ltx-fanhao" data-copy="${fh}" title="点击复制 ${fh}">${fh}</span>
                 <span class="ltx-title-text">${escapeHtml(ltxDisplayTitle(it))}</span>
@@ -4379,6 +4464,12 @@
           refreshLtxItems(1);
         }, 300);
       });
+    }
+    if ($("ltx-emby-refresh-cron")) {
+      const embyCronIn = $("ltx-emby-refresh-cron");
+      const embyCronHint = $("ltx-emby-cron-human");
+      updateCronHuman(embyCronIn, embyCronHint);
+      embyCronIn.addEventListener("input", () => updateCronHuman(embyCronIn, embyCronHint));
     }
     if ($("ltx-select-page-btn")) $("ltx-select-page-btn").addEventListener("click", toggleLtxSelectPage);
     if ($("ltx-batch-btn")) $("ltx-batch-btn").addEventListener("click", startLtxBatch);
