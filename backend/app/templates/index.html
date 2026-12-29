@@ -504,7 +504,7 @@
                   <span class="ltx-badge" id="ltxs-submit-mode-badge">手动投稿</span>
                   <span class="ltx-badge" id="ltxs-daily-badge">今日 0/30</span>
                   <span class="ltx-badge" id="ltxs-offline-daily-badge">今日离线 0/不限</span>
-                  <span class="ltx-badge" id="ltxs-fanhao-badge" title="已持久记录的番号状态（删除列表时默认保留，用于 JavDB 自动跳过）">已记录番号 0</span>
+                  <button type="button" class="ltx-badge ltx-badge-btn" id="ltxs-fanhao-badge" title="点击查看、查找、手动增加或剔除已记录番号（仅记录投稿成功/已存在资源/手动标记）">已记录番号 0</button>
                   <span class="ltx-submit-action-text" id="ltxs-worker-action">空闲</span>
                 </div>
                 <div class="ltx-submit-bar-ops">
@@ -530,6 +530,7 @@
                   </div>
                   <div class="ltx-counts ltx-pill-bar" id="ltxs-pills" role="tablist" aria-label="投稿状态筛选"></div>
                   <span class="ltx-toolbar-spacer"></span>
+                  <button type="button" class="btn btn-ghost btn-sm" id="ltxs-fanhao-manage-btn">📋 番号记录</button>
                   <button type="button" class="btn btn-ghost btn-sm" id="ltxs-clear-btn">🗑️ 清空记录</button>
                   <button type="button" class="btn btn-ghost btn-sm" id="ltxs-refresh-btn">🔄 刷新</button>
                 </div>
@@ -575,8 +576,8 @@
                       <input type="text" id="ltxs-proxy-url" placeholder="如 socks5://192.168.6.2:7890 或 http://...">
                     </label>
                     <label class="field">
-                      <span>Bot 回复等待超时（秒）</span>
-                      <input type="number" id="ltxs-bot-timeout" min="10" max="600" value="90" placeholder="10~600，默认 90">
+                      <span>Bot 回复等待超时（秒，0 表示不限）</span>
+                      <input type="number" id="ltxs-bot-timeout" min="0" max="600" value="90" placeholder="0 表示不限，默认 90">
                     </label>
                   </div>
                   <div class="ltx-submit-login-row">
@@ -628,8 +629,8 @@
                       <input type="password" id="ltxs-cd2-token" autocomplete="off" placeholder="留空或保持打码表示沿用旧值">
                     </label>
                     <label class="field">
-                      <span>离线等待超时（秒）</span>
-                      <input type="number" id="ltxs-offline-wait" min="15" max="1800" value="180">
+                      <span>离线等待超时（秒，0 表示不限）</span>
+                      <input type="number" id="ltxs-offline-wait" min="0" max="1800" value="180" placeholder="0 表示不限，默认 180">
                     </label>
                   </div>
                   <div class="ltx-submit-hint" id="ltxs-mount-preview">本地挂载抽帧目录：尚未配置</div>
@@ -653,8 +654,8 @@
                       <input type="text" id="ltxs-javdb-cron" placeholder="如 0 */4 * * *">
                     </label>
                     <label class="field">
-                      <span>每次最大获取链接数</span>
-                      <input type="number" id="ltxs-javdb-max-links" min="1" max="500" value="20" placeholder="默认 20">
+                      <span>每次最大获取链接数（0 表示不限）</span>
+                      <input type="number" id="ltxs-javdb-max-links" min="0" max="500" value="20" placeholder="0 表示不限，默认 20">
                     </label>
                     <label class="field">
                       <span>排除文件名关键字（逗号分隔，可选）</span>
@@ -693,20 +694,20 @@
                       </select>
                     </label>
                     <label class="field">
-                      <span>步骤最小间隔（秒）</span>
+                      <span>步骤最小间隔（秒，0 表示不限）</span>
                       <input type="number" id="ltxs-delay-min" step="0.5" min="0" max="30" value="1.5">
                     </label>
                     <label class="field">
-                      <span>步骤最大间隔（秒）</span>
+                      <span>步骤最大间隔（秒，0 表示不限）</span>
                       <input type="number" id="ltxs-delay-max" step="0.5" min="0" max="60" value="3.0">
                     </label>
                     <label class="field">
-                      <span>相邻投稿间隔（秒）</span>
+                      <span>相邻投稿间隔（秒，0 表示不限）</span>
                       <input type="number" id="ltxs-submit-gap" min="0" max="600" value="20">
                     </label>
                     <label class="field">
-                      <span>每日投稿上限</span>
-                      <input type="number" id="ltxs-daily-limit" min="1" max="500" value="30">
+                      <span>每日投稿上限（0 表示不限）</span>
+                      <input type="number" id="ltxs-daily-limit" min="0" max="500" value="30" placeholder="0 表示不限">
                     </label>
                     <label class="field">
                       <span>每日离线上限（0 表示不限）</span>
@@ -1388,6 +1389,36 @@
       <div class="modal-foot">
         <button type="button" class="btn btn-ghost btn-sm" id="ltxs-clear-cancel">取消</button>
         <button type="button" class="btn btn-primary btn-sm" id="ltxs-clear-confirm">确认清空</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 频道投稿：已记录番号管理弹窗 -->
+  <div class="modal" id="ltxs-fanhao-modal" hidden>
+    <div class="modal-card ltx-fh-modal-card">
+      <div class="modal-head">
+        <h3>📋 已记录番号管理</h3>
+        <button type="button" class="btn btn-ghost btn-xs" id="ltxs-fh-close">✕</button>
+      </div>
+      <div class="modal-body ltx-fh-modal-body">
+        <p class="view-tip">仅记录<strong>投稿成功</strong>、<strong>已存在资源</strong>与<strong>手动标记</strong>的番号，巡检时自动跳过。可在此搜索、批量新增或手动剔除。</p>
+        <div class="ltx-fh-add-row">
+          <input type="text" id="ltxs-fh-add-input" placeholder="输入番号，多个用逗号/空格分隔，如 SSIS-001, ABP-123">
+          <input type="text" id="ltxs-fh-add-detail" placeholder="备注说明（选填，默认：用户手动标记）">
+          <button type="button" class="btn btn-primary btn-sm" id="ltxs-fh-add-btn">➕ 手动标记</button>
+        </div>
+        <div class="ltx-fh-filter-row">
+          <input type="text" id="ltxs-fh-search" placeholder="搜索番号 / 原因 / 备注...">
+          <div class="ltx-pill-bar" id="ltxs-fh-pills" role="tablist" aria-label="记录原因筛选"></div>
+          <span class="status-msg" id="ltxs-fh-msg"></span>
+        </div>
+        <div id="ltxs-fh-list" class="ltx-fh-list">
+          <div class="empty-hint">暂无已记录番号</div>
+        </div>
+        <div class="ltx-wall-foot">
+          <div class="ltx-sync-meta" id="ltxs-fh-meta"></div>
+          <div class="ltx-pager" id="ltxs-fh-pager" hidden></div>
+        </div>
       </div>
     </div>
   </div>

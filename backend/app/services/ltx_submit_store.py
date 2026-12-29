@@ -203,6 +203,17 @@ def _clamp_int(value, default: int, lo: int, hi: int) -> int:
     return max(lo, min(hi, v))
 
 
+def _clamp_int_zero_unlimited(value, default: int, min_pos: int, hi: int) -> int:
+    """整数校验：<= 0 统一视为 0（不限制），正数限制在 [min_pos, hi]。"""
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return default
+    if v <= 0:
+        return 0
+    return max(min_pos, min(hi, v))
+
+
 def _clamp_float(value, default: float, lo: float, hi: float) -> float:
     try:
         v = float(value)
@@ -231,7 +242,7 @@ def normalize_submit_config(raw: dict) -> dict:
     out["TG_API_HASH"] = str(out.get("TG_API_HASH") or "").strip()
     out["TG_BOT_USERNAME"] = str(out.get("TG_BOT_USERNAME") or "").strip().lstrip("@")
     out["PROXY_URL"] = str(out.get("PROXY_URL") or "").strip()
-    out["BOT_REPLY_TIMEOUT"] = _clamp_int(out.get("BOT_REPLY_TIMEOUT"), 90, 10, 600)
+    out["BOT_REPLY_TIMEOUT"] = _clamp_int_zero_unlimited(out.get("BOT_REPLY_TIMEOUT"), 90, 10, 600)
 
     out["CD2_BASE"] = str(out.get("CD2_BASE") or "").strip().rstrip("/")
     out["CD2_USER"] = str(out.get("CD2_USER") or "").strip()
@@ -242,13 +253,13 @@ def normalize_submit_config(raw: dict) -> dict:
         cd2_dir = "/" + cd2_dir
     out["CD2_OFFLINE_DIR"] = cd2_dir.rstrip("/") if cd2_dir != "/" else "/"
     out["AUTO_CLEAN_OFFLINE"] = bool(out.get("AUTO_CLEAN_OFFLINE", True))
-    out["OFFLINE_WAIT_SECONDS"] = _clamp_int(out.get("OFFLINE_WAIT_SECONDS"), 180, 15, 1800)
+    out["OFFLINE_WAIT_SECONDS"] = _clamp_int_zero_unlimited(out.get("OFFLINE_WAIT_SECONDS"), 180, 15, 1800)
 
     out["JAVDB_BASE"] = (str(out.get("JAVDB_BASE") or "https://javdb.com").strip().rstrip("/")) or "https://javdb.com"
     entries = _norm_str_list(out.get("JAVDB_ENTRY_URLS"), split_newline_only=True)
     out["JAVDB_ENTRY_URLS"] = entries or list(DEFAULT_SUBMIT_CONFIG["JAVDB_ENTRY_URLS"])
     out.pop("JAVDB_MAX_PAGES", None)
-    out["JAVDB_MAX_LINKS"] = _clamp_int(out.get("JAVDB_MAX_LINKS"), 20, 1, 500)
+    out["JAVDB_MAX_LINKS"] = _clamp_int(out.get("JAVDB_MAX_LINKS"), 20, 0, 500)
     out["JAVDB_COOKIE"] = str(out.get("JAVDB_COOKIE") or "").strip()
     out["JAVDB_CRON"] = str(out.get("JAVDB_CRON") or "").strip()
     out["EXCLUDE_KEYWORDS"] = _norm_str_list(out.get("EXCLUDE_KEYWORDS"), lower=True)
@@ -261,12 +272,12 @@ def normalize_submit_config(raw: dict) -> dict:
 
     dmin = _clamp_float(out.get("STEP_DELAY_MIN"), 1.5, 0.0, 30.0)
     dmax = _clamp_float(out.get("STEP_DELAY_MAX"), 3.0, 0.0, 60.0)
-    if dmax < dmin:
+    if dmax > 0 and dmax < dmin:
         dmax = dmin
     out["STEP_DELAY_MIN"] = dmin
     out["STEP_DELAY_MAX"] = dmax
     out["SUBMIT_GAP_SEC"] = _clamp_int(out.get("SUBMIT_GAP_SEC"), 20, 0, 600)
-    out["DAILY_LIMIT"] = _clamp_int(out.get("DAILY_LIMIT"), 30, 1, 500)
+    out["DAILY_LIMIT"] = _clamp_int(out.get("DAILY_LIMIT"), 30, 0, 500)
     out["DAILY_OFFLINE_LIMIT"] = _clamp_int(out.get("DAILY_OFFLINE_LIMIT"), 0, 0, 1000)
     return out
 
@@ -329,36 +340,67 @@ def _empty_state() -> dict:
     }
 
 
+FANHAO_REASON_LABELS = {
+    "submitted": "投稿成功",
+    "exists": "已存在资源",
+    "manual": "手动标记",
+}
+
+
 def norm_fanhao(code: str) -> str:
     """标准化番号（去空白并转大写），用于持久化索引与跳过比对。"""
     return re.sub(r"\s+", "", str(code or "")).upper()
 
 
+def _reason_from_status(status: str, error_text: str = "") -> tuple[str, str, str]:
+    s = str(status or "").strip().lower()
+    if s == "submitted":
+        return "submitted", FANHAO_REASON_LABELS["submitted"], "投稿成功"
+    if s in ("skipped_dup", "exists"):
+        detail = str(error_text or "").strip() or "发送资源链接查重返回已存在"
+        return "exists", FANHAO_REASON_LABELS["exists"], detail[:200]
+    if s == "manual":
+        detail = str(error_text or "").strip() or "用户手动标记"
+        return "manual", FANHAO_REASON_LABELS["manual"], detail[:200]
+    return "", "", ""
+
+
 def _sync_fanhao_record_locked(st: dict, entry: dict) -> bool:
-    """将队列条目同步到 ``fanhao_records`` 持久化索引；返回是否发生变更。"""
+    """仅将「投稿成功」与「已存在资源」同步到 ``fanhao_records``；返回是否发生变更。"""
     fh = norm_fanhao(entry.get("fanhao") or "")
     if not fh:
         return False
+    new_status = str(entry.get("status") or "")
+    if new_status not in ("submitted", "skipped_dup"):
+        return False
+
+    reason_type, reason_label, reason_detail = _reason_from_status(new_status, str(entry.get("error") or ""))
+    if not reason_type:
+        return False
+
     records = st.setdefault("fanhao_records", {})
     prev = records.get(fh) if isinstance(records.get(fh), dict) else None
-    new_status = str(entry.get("status") or "")
-    new_item_id = str(entry.get("id") or "")
-    # 优先级保护：若已有其他条目成功投稿，不被后续跳过/忽略/失败记录降级
-    if (
-        prev
-        and prev.get("item_id") != new_item_id
-        and prev.get("status") == "submitted"
-        and new_status in ("skipped_dup", "skipped_98t", "ignored", "failed")
-    ):
+    prev_reason = str(prev.get("reason_type") or "") if prev else ""
+    if not prev_reason and prev:
+        prev_reason, _, _ = _reason_from_status(str(prev.get("status") or ""))
+    # 优先级保护：已有「投稿成功」记录不被后续「已存在资源」降级
+    if prev_reason == "submitted" and reason_type == "exists":
         return False
+
+    now_ts = float(entry.get("submitted_at") or entry.get("updated_at") or time.time()) if reason_type == "submitted" else float(entry.get("updated_at") or time.time())
+    created_at = float(prev.get("created_at") or prev.get("updated_at") or now_ts) if prev else now_ts
     rec = {
         "fanhao": fh,
         "status": new_status,
+        "reason_type": reason_type,
+        "reason_label": reason_label,
+        "reason_detail": reason_detail,
         "has_resource": True,
-        "item_id": new_item_id,
+        "item_id": str(entry.get("id") or ""),
         "javdb_id": str(entry.get("javdb_id") or (prev.get("javdb_id") if prev else "") or ""),
         "javdb_url": str(entry.get("javdb_url") or (prev.get("javdb_url") if prev else "") or ""),
-        "updated_at": float(entry.get("updated_at") or time.time()),
+        "created_at": created_at,
+        "updated_at": now_ts,
     }
     if prev == rec:
         return False
@@ -367,16 +409,63 @@ def _sync_fanhao_record_locked(st: dict, entry: dict) -> bool:
 
 
 def _backfill_fanhao_records_locked(st: dict) -> bool:
-    """启动时从现有 ``items`` 回填 ``fanhao_records``。"""
+    """启动时迁移并清理旧 ``fanhao_records``（仅保留投稿成功/已存在资源/手动标记），并回填缺失记录。"""
     changed = False
     records = st.setdefault("fanhao_records", {})
+
+    # 1) 清理非法历史记录并补全 reason_* 字段
+    for key, rec in list(records.items()):
+        if not isinstance(rec, dict):
+            records.pop(key, None)
+            changed = True
+            continue
+        fh = norm_fanhao(rec.get("fanhao") or key)
+        rt = str(rec.get("reason_type") or "").strip().lower()
+        st_val = str(rec.get("status") or "").strip().lower()
+        if rt not in FANHAO_REASON_LABELS:
+            rt, rl, rd = _reason_from_status(st_val, str(rec.get("reason_detail") or rec.get("error") or ""))
+        else:
+            rl = FANHAO_REASON_LABELS[rt]
+            rd = str(rec.get("reason_detail") or "").strip() or (
+                "投稿成功" if rt == "submitted" else ("发送资源链接查重返回已存在" if rt == "exists" else "用户手动标记")
+            )
+        if not fh or rt not in FANHAO_REASON_LABELS:
+            records.pop(key, None)
+            changed = True
+            continue
+        mapped_status = "submitted" if rt == "submitted" else ("skipped_dup" if rt == "exists" else "manual")
+        ts = float(rec.get("updated_at") or time.time())
+        norm_rec = {
+            "fanhao": fh,
+            "status": mapped_status,
+            "reason_type": rt,
+            "reason_label": rl,
+            "reason_detail": rd[:200],
+            "has_resource": True,
+            "item_id": str(rec.get("item_id") or ""),
+            "javdb_id": str(rec.get("javdb_id") or ""),
+            "javdb_url": str(rec.get("javdb_url") or ""),
+            "created_at": float(rec.get("created_at") or ts),
+            "updated_at": ts,
+        }
+        if key != fh:
+            records.pop(key, None)
+            changed = True
+        if records.get(fh) != norm_rec:
+            records[fh] = norm_rec
+            changed = True
+
+    # 2) 从现有 items 回填仅「投稿成功」与「已存在资源」
     for it in (st.get("items") or {}).values():
         if not isinstance(it, dict):
+            continue
+        if it.get("status") not in ("submitted", "skipped_dup"):
             continue
         fh = norm_fanhao(it.get("fanhao") or "")
         if not fh:
             continue
-        if fh not in records:
+        prev = records.get(fh)
+        if prev is None or (it.get("status") == "submitted" and prev.get("reason_type") != "submitted"):
             if _sync_fanhao_record_locked(st, it):
                 changed = True
     return changed
@@ -550,6 +639,8 @@ def _default_item(item_id: str) -> dict:
         },
         "error": "",
         "bot_reply": "",
+        "priority": 0,
+        "queued_at": 0.0,
         "created_at": now,
         "updated_at": now,
         "submitted_at": 0.0,
@@ -723,29 +814,28 @@ def delete_item(item_id: str, *, clear_fanhao: bool = False) -> bool:
 def _fanhao_stats_from_records(records: dict) -> dict:
     total = 0
     submitted = 0
-    skipped = 0
-    failed = 0
-    active = 0
-    skipped_set = STATUS_GROUP_MAP["skipped"]
+    exists = 0
+    manual = 0
     for v in (records or {}).values():
         if not isinstance(v, dict):
             continue
-        total += 1
-        s = str(v.get("status") or "")
-        if s == "submitted":
+        rt = str(v.get("reason_type") or "").strip().lower()
+        if rt not in FANHAO_REASON_LABELS:
+            rt, _, _ = _reason_from_status(str(v.get("status") or ""))
+        if rt == "submitted":
             submitted += 1
-        elif s in skipped_set:
-            skipped += 1
-        elif s == "failed":
-            failed += 1
-        else:
-            active += 1
+            total += 1
+        elif rt == "exists":
+            exists += 1
+            total += 1
+        elif rt == "manual":
+            manual += 1
+            total += 1
     return {
         "total": total,
         "submitted": submitted,
-        "skipped": skipped,
-        "failed": failed,
-        "active": active,
+        "exists": exists,
+        "manual": manual,
     }
 
 
@@ -787,17 +877,18 @@ def clear_items(status: str = "", search: str = "", *, clear_fanhao: bool = Fals
                     if not isinstance(rec, dict):
                         continue
                     rec_status = str(rec.get("status") or "")
+                    rec_rt = str(rec.get("reason_type") or "")
                     rec_fh = str(rec.get("fanhao") or fh)
                     rec_jid = str(rec.get("javdb_id") or "").strip()
                     if status_q:
                         allowed = STATUS_GROUP_MAP.get(status_q)
                         if allowed is not None:
-                            if rec_status not in allowed:
+                            if rec_status not in allowed and not (status_q == "skipped" and rec_rt == "exists"):
                                 continue
-                        elif rec_status != status_q:
+                        elif rec_status != status_q and rec_rt != status_q:
                             continue
                     if search_q:
-                        hay = f"{rec_fh} {rec_jid} {rec.get('item_id') or ''}".lower()
+                        hay = f"{rec_fh} {rec_jid} {rec.get('item_id') or ''} {rec.get('reason_label') or ''} {rec.get('reason_detail') or ''}".lower()
                         if search_q not in hay:
                             continue
                     affected_fanhaos.add(norm_fanhao(rec_fh))
@@ -830,7 +921,11 @@ def clear_items(status: str = "", search: str = "", *, clear_fanhao: bool = Fals
 
 
 def pop_next_by_status(status: str) -> dict | None:
-    """按 created_at 升序取出指定状态的第一条记录（不改变状态）。"""
+    """取出指定状态的第一条记录（不改变状态）。
+
+    ``queued_submit`` 按 ``(-priority, queued_at, created_at)`` 排序：
+    人工待审核插队（``priority=1``）优先于自动入队（``priority=0``），同优先级先进先出。
+    """
     with _lock:
         st = _ensure_state_loaded_locked()
         matches = [
@@ -840,7 +935,16 @@ def pop_next_by_status(status: str) -> dict | None:
         ]
         if not matches:
             return None
-        matches.sort(key=lambda x: float(x.get("created_at") or 0))
+        if status == "queued_submit":
+            matches.sort(
+                key=lambda x: (
+                    -int(x.get("priority") or 0),
+                    float(x.get("queued_at") or x.get("created_at") or 0),
+                    float(x.get("created_at") or 0),
+                )
+            )
+        else:
+            matches.sort(key=lambda x: float(x.get("created_at") or 0))
         return json.loads(json.dumps(matches[0], ensure_ascii=False))
 
 
@@ -888,7 +992,17 @@ def list_items(
                 continue
             rows.append(v)
 
-        rows.sort(key=lambda x: float(x.get("updated_at") or x.get("created_at") or 0), reverse=True)
+        if status == "queued":
+            rows.sort(
+                key=lambda x: (
+                    0 if x.get("status") == "submitting" else 1,
+                    -int(x.get("priority") or 0),
+                    float(x.get("queued_at") or x.get("created_at") or 0),
+                    float(x.get("created_at") or 0),
+                )
+            )
+        else:
+            rows.sort(key=lambda x: float(x.get("updated_at") or x.get("created_at") or 0), reverse=True)
         total = len(rows)
         start = (page - 1) * page_size
         sliced = json.loads(json.dumps(rows[start : start + page_size], ensure_ascii=False))
@@ -930,6 +1044,149 @@ def fanhao_stats() -> dict:
         return _fanhao_stats_from_records(st.get("fanhao_records") or {})
 
 
+def list_fanhao_records(
+    search: str = "",
+    reason_type: str = "",
+    page: int = 1,
+    page_size: int = 50,
+) -> dict:
+    """分页查询已记录番号（支持按番号/原因/详情搜索与原因类型筛选）。"""
+    q = str(search or "").strip().lower()
+    rt_filter = str(reason_type or "").strip().lower()
+    page = max(1, int(page or 1))
+    page_size = max(1, min(200, int(page_size or 50)))
+
+    with _lock:
+        st = _ensure_state_loaded_locked()
+        records = st.get("fanhao_records") or {}
+        stats = _fanhao_stats_from_records(records)
+        rows = []
+        for k, v in records.items():
+            if not isinstance(v, dict):
+                continue
+            rt = str(v.get("reason_type") or "").strip().lower()
+            if rt not in FANHAO_REASON_LABELS:
+                rt, rl, rd = _reason_from_status(str(v.get("status") or ""))
+            else:
+                rl = str(v.get("reason_label") or FANHAO_REASON_LABELS[rt])
+                rd = str(v.get("reason_detail") or "")
+            if rt not in FANHAO_REASON_LABELS:
+                continue
+            if rt_filter and rt != rt_filter:
+                continue
+            fh = str(v.get("fanhao") or k)
+            if q:
+                hay = f"{fh} {rl} {rd} {v.get('javdb_id') or ''}".lower()
+                if q not in hay:
+                    continue
+            row = dict(v)
+            row["fanhao"] = fh
+            row["reason_type"] = rt
+            row["reason_label"] = rl
+            row["reason_detail"] = rd
+            rows.append(row)
+
+        rows.sort(key=lambda x: float(x.get("updated_at") or x.get("created_at") or 0), reverse=True)
+        total = len(rows)
+        start = (page - 1) * page_size
+        sliced = json.loads(json.dumps(rows[start : start + page_size], ensure_ascii=False))
+        return {
+            "records": sliced,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "stats": stats,
+        }
+
+
+def add_manual_fanhao_records(raw_codes, detail: str = "") -> dict:
+    """手动新增一个或多个番号（支持逗号/中文逗号/换行/空格分隔）。"""
+    if isinstance(raw_codes, str):
+        parts = re.split(r"[\s,，、;；]+", raw_codes)
+    elif isinstance(raw_codes, (list, tuple)):
+        parts = []
+        for item in raw_codes:
+            parts.extend(re.split(r"[\s,，、;；]+", str(item or "")))
+    else:
+        parts = []
+
+    codes: list[str] = []
+    seen: set[str] = set()
+    for p in parts:
+        fh = norm_fanhao(p)
+        if not fh or fh in seen:
+            continue
+        seen.add(fh)
+        codes.append(fh)
+
+    note = str(detail or "").strip()[:200] or "用户手动标记"
+    added: list[str] = []
+    updated: list[str] = []
+    now = time.time()
+
+    with _lock:
+        st = _ensure_state_loaded_locked()
+        records = st.setdefault("fanhao_records", {})
+        for fh in codes:
+            prev = records.get(fh) if isinstance(records.get(fh), dict) else None
+            rec = {
+                "fanhao": fh,
+                "status": "manual",
+                "reason_type": "manual",
+                "reason_label": FANHAO_REASON_LABELS["manual"],
+                "reason_detail": note,
+                "has_resource": True,
+                "item_id": str(prev.get("item_id") or "") if prev else "",
+                "javdb_id": str(prev.get("javdb_id") or "") if prev else "",
+                "javdb_url": str(prev.get("javdb_url") or "") if prev else "",
+                "created_at": float(prev.get("created_at") or now) if prev else now,
+                "updated_at": now,
+            }
+            records[fh] = rec
+            if prev is None:
+                added.append(fh)
+            else:
+                updated.append(fh)
+        if codes:
+            _save_state_locked()
+        stats = _fanhao_stats_from_records(records)
+
+    return {
+        "added": added,
+        "updated": updated,
+        "count": len(added) + len(updated),
+        "stats": stats,
+    }
+
+
+def delete_fanhao_record(fanhao: str) -> tuple[bool, dict]:
+    """手动剔除指定番号记录，并清理关联的 ``seen_javdb`` 以便巡检可重新抓取。"""
+    fh = norm_fanhao(fanhao)
+    if not fh:
+        return False, fanhao_stats()
+    with _lock:
+        st = _ensure_state_loaded_locked()
+        records = st.get("fanhao_records") or {}
+        removed = records.pop(fh, None)
+        if removed is None:
+            return False, _fanhao_stats_from_records(records)
+        seen = st.setdefault("seen_javdb", {})
+        jids: set[str] = set()
+        if isinstance(removed, dict) and removed.get("javdb_id"):
+            jids.add(str(removed.get("javdb_id") or "").strip())
+        for it in (st.get("items") or {}).values():
+            if not isinstance(it, dict):
+                continue
+            if norm_fanhao(it.get("fanhao") or "") == fh:
+                jid = str(it.get("javdb_id") or "").strip()
+                if jid:
+                    jids.add(jid)
+        for jid in jids:
+            seen.pop(jid, None)
+        _save_state_locked()
+        return True, _fanhao_stats_from_records(records)
+
+
 def _ensure_daily_today_locked(st: dict) -> tuple[dict, bool]:
     """确保 ``daily`` 计数器对应当天；跨天时同步清零 submitted 与 offlined。"""
     today = time.strftime("%Y-%m-%d")
@@ -947,11 +1204,11 @@ def _ensure_daily_today_locked(st: dict) -> tuple[dict, bool]:
 
 
 def is_daily_limit_reached(cfg: dict | None = None) -> tuple[bool, int, int]:
-    """返回 ``(reached, submitted_today, daily_limit)``，并保证跨天自动清零。"""
+    """返回 ``(reached, submitted_today, daily_limit)``；``daily_limit == 0`` 表示不限，跨天自动清零。"""
     conf = cfg if isinstance(cfg, dict) else current_submit_config()
-    limit = _clamp_int(conf.get("DAILY_LIMIT"), 30, 1, 500)
+    limit = _clamp_int(conf.get("DAILY_LIMIT"), 30, 0, 500)
     submitted = daily_submitted_count()
-    return (submitted >= limit, submitted, limit)
+    return ((limit > 0 and submitted >= limit), submitted, limit)
 
 
 def is_daily_offline_limit_reached(cfg: dict | None = None) -> tuple[bool, int, int]:

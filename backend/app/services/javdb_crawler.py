@@ -587,8 +587,9 @@ class JavDBCrawlSession:
         base_cfg = dict(cfg or ltx_submit_store.current_submit_config())
         self.cfg = base_cfg
         self.force = bool(force)
-        links = int(max_links if max_links is not None else (base_cfg.get("JAVDB_MAX_LINKS") or 20))
-        self.max_links = max(1, min(500, links))
+        raw_links = max_links if max_links is not None else base_cfg.get("JAVDB_MAX_LINKS")
+        links = 20 if raw_links is None else int(raw_links)
+        self.max_links = max(0, min(500, links))
         self.entries = list(base_cfg.get("JAVDB_ENTRY_URLS") or [])
         self.javdb_base = base_cfg.get("JAVDB_BASE") or "https://javdb.com"
         self.excludes = list(base_cfg.get("EXCLUDE_KEYWORDS") or [])
@@ -724,7 +725,7 @@ class JavDBCrawlSession:
             if created:
                 self.added += 1
                 pending["last_item_id"] = item["id"]
-                reached = self.added >= self.max_links
+                reached = self.max_links > 0 and self.added >= self.max_links
                 if reached or not ed2ks:
                     if pending.get("javdb_id"):
                         ltx_submit_store.mark_javdb_seen(pending["javdb_id"])
@@ -746,7 +747,7 @@ class JavDBCrawlSession:
             self.done = True
             return self._step_result()
 
-        if self.added >= self.max_links:
+        if self.max_links > 0 and self.added >= self.max_links:
             self.done = True
             self._log_finish()
             return self._step_result()
@@ -757,7 +758,8 @@ class JavDBCrawlSession:
 
         if not self._started_logged:
             self._started_logged = True
-            logger.info(f"📮 [投稿] 开始 JavDB 巡检：入口 {len(self.entries)} 个，从第 1 页开始，最大获取链接数 {self.max_links} 条。")
+            lim_txt = "不限" if self.max_links <= 0 else f"{self.max_links} 条"
+            logger.info(f"📮 [投稿] 开始 JavDB 巡检：入口 {len(self.entries)} 个，从第 1 页开始，最大获取链接数 {lim_txt}。")
 
         # 1) 优先消费同一详情页尚未尝试的剩余 LTX ED2K
         pending_res = self._consume_pending_detail()
@@ -803,6 +805,7 @@ class JavDBCrawlSession:
                 self._row_idx = 0
                 self._visited_on_page = 0
                 self._page_loaded = True
+                logger.info(f"📮 [投稿] JavDB 列表页 {page_url} 解析到 {len(rows)} 部影片。")
 
             while not self._cancelled and self._row_idx < len(self._current_rows):
                 row = self._current_rows[self._row_idx]
@@ -903,7 +906,7 @@ class JavDBCrawlSession:
                     if not created:
                         continue
                     self.added += 1
-                    reached = self.added >= self.max_links
+                    reached = self.max_links > 0 and self.added >= self.max_links
                     rest = valid_ed2ks[idx + 1 :]
                     if rest and not reached:
                         self._pending_detail = {

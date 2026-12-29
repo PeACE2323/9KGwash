@@ -15,6 +15,10 @@
     items: [],
     counts: {},
     fanhaoStats: {},
+    sehuatangBase: "https://www.sehuatang.net",
+    fhModalSearch: "",
+    fhModalReason: "",
+    fhModalPage: 1,
     paused: false,
     crawlActive: false,
     pollTimer: null,
@@ -64,6 +68,22 @@
     ["failed", "失败"],
     ["", "全部"],
   ];
+
+  function buildSehuatangSearchUrl(fanhao) {
+    const base = String(st.sehuatangBase || "https://www.sehuatang.net").trim().replace(/\/+$/, "") || "https://www.sehuatang.net";
+    const kw = String(fanhao || "").trim();
+    if (!kw) return `${base}/search.php?mod=forum`;
+    return `${base}/search.php?mod=forum&srchtxt=${encodeURIComponent(kw)}&searchsubmit=yes`;
+  }
+
+  function numVal(id, def) {
+    const el = $(id);
+    if (!el) return def;
+    const raw = String(el.value == null ? "" : el.value).trim();
+    if (raw === "") return def;
+    const n = Number(raw);
+    return Number.isFinite(n) ? Math.max(0, n) : def;
+  }
 
   function esc(s) {
     return String(s == null ? "" : s)
@@ -195,6 +215,7 @@
     if (!data) return;
     st.counts = data.counts || st.counts;
     if (data.fanhao_stats) st.fanhaoStats = data.fanhao_stats;
+    if (data.sehuatang_base) st.sehuatangBase = data.sehuatang_base;
     const wk = data.worker || {};
     st.paused = !!wk.paused;
     st.crawlActive = !!(wk.crawl_active || wk.crawling);
@@ -220,8 +241,10 @@
     const dailyBadge = $("ltxs-daily-badge");
     if (dailyBadge) {
       const ds = wk.daily_submitted || 0;
-      const dl = wk.daily_limit || 30;
-      dailyBadge.textContent = `今日 ${ds}/${dl}` + (wk.auto_stopped_by_limit ? " (已停)" : "");
+      const dl = Number(wk.daily_limit != null ? wk.daily_limit : 30);
+      dailyBadge.textContent = dl > 0
+        ? `今日 ${ds}/${dl}` + (wk.auto_stopped_by_limit ? " (已停)" : "")
+        : `今日 ${ds}/不限`;
       dailyBadge.className = "ltx-badge" + (wk.daily_limit_reached ? " warn" : "");
     }
     const offDailyBadge = $("ltxs-offline-daily-badge");
@@ -237,7 +260,7 @@
     if (fhBadge) {
       const fs = st.fanhaoStats || {};
       fhBadge.textContent = `已记录番号 ${fs.total || 0}`;
-      fhBadge.title = `已投稿 ${fs.submitted || 0} · 已跳过 ${fs.skipped || 0} · 失败 ${fs.failed || 0} · 进行中 ${fs.active || 0}（清空列表默认保留，用于 JavDB 自动跳过）`;
+      fhBadge.title = `点击管理已记录番号 · 投稿成功 ${fs.submitted || 0} · 已存在资源 ${fs.exists || 0} · 手动标记 ${fs.manual || 0}`;
     }
     const actEl = $("ltxs-worker-action");
     if (actEl) {
@@ -403,10 +426,12 @@
          </div>`
       : "";
 
+    const shtSearchUrl = buildSehuatangSearchUrl(it.fanhao || "");
     const shtRowHtml = `<div class="ltx-submit-sht-row">
-        <input type="text" class="js-sht-url ltx-submit-mini-input" placeholder="色花堂帖子链接（98T投稿必填）" value="${esc(shtUrlVal)}">
-        <button type="button" class="btn btn-ghost btn-xs js-search-sht">🔍 搜98堂</button>
-        ${shtUrlVal ? `<a class="btn btn-ghost btn-xs" href="${esc(shtUrlVal)}" target="_blank" rel="noopener" title="${esc(shtTitleVal || shtUrlVal)}">帖子 ↗</a>` : ""}
+        <input type="text" class="js-sht-url ltx-submit-mini-input" placeholder="色花堂帖子链接（手动输入即保存）" value="${esc(shtUrlVal)}" data-saved-val="${esc(shtUrlVal)}">
+        <span class="ltx-submit-sht-saved js-sht-save-state"></span>
+        <a class="btn btn-ghost btn-xs js-search-sht" href="${esc(shtSearchUrl)}" target="_blank" rel="noopener" title="在新标签页打开 98 堂搜索该番号">🔍 搜98堂</a>
+        <a class="btn btn-ghost btn-xs js-sht-open" href="${esc(shtUrlVal || "#")}" target="_blank" rel="noopener" title="${esc(shtTitleVal || shtUrlVal)}"${shtUrlVal ? "" : " hidden"}>帖子 ↗</a>
       </div>` +
       (shtTitleVal ? `<div class="ltx-submit-sht-title" title="${esc(shtTitleVal)}">🌸 ${esc(shtTitleVal)}</div>` : "");
 
@@ -467,6 +492,7 @@
     const statusText = STATUS_LABELS[it.status] || it.status;
     const badgeCls = statusBadgeCls(it.status);
     const tags = [];
+    if (it.status === "queued_submit" && Number(it.priority || 0) > 0) tags.push(`<span class="ltx-submit-tag is-priority">⚡ 插队</span>`);
     if (dec.source === "sehuatang" || dec.watermark === "98t") tags.push(`<span class="ltx-submit-tag">98T</span>`);
     if (dec.is_4k) tags.push(`<span class="ltx-submit-tag">4K</span>`);
     if (dec.is_60fps) tags.push(`<span class="ltx-submit-tag">60帧</span>`);
@@ -536,30 +562,65 @@
       if (copyEd2kBtn) {
         copyEd2kBtn.addEventListener("click", () => copyText(copyEd2kBtn.dataset.ed2k || "", "已复制 ED2K 链接"));
       }
-      const searchShtBtn = el.querySelector(".js-search-sht");
-      if (searchShtBtn) {
-        searchShtBtn.addEventListener("click", async () => {
-          searchShtBtn.disabled = true;
-          searchShtBtn.textContent = "搜索中…";
-          try {
-            const { okHttp, data } = await api(`/api/ltx/submit/items/${encodeURIComponent(id)}/search_sehuatang`, {
-              method: "POST",
-              body: "{}",
-            });
-            const res = (data && data.result) || {};
-            if (okHttp && data.ok && res.matched && res.url) {
-              const inp = el.querySelector(".js-sht-url");
-              if (inp) inp.value = res.url;
-              showToast(`已匹配色花堂帖子（${res.matched_size || "大小一致"}）`);
-              loadItems();
-            } else {
-              showToast(res.error || data.error || "未找到同大小色花堂帖子");
-            }
-          } finally {
-            searchShtBtn.disabled = false;
-            searchShtBtn.textContent = "🔍 搜98堂";
+      const shtInput = el.querySelector(".js-sht-url");
+      if (shtInput) {
+        const stateEl = el.querySelector(".js-sht-save-state");
+        const openLink = el.querySelector(".js-sht-open");
+        let saveTimer = null;
+        let lastSaved = String(shtInput.dataset.savedVal || "").trim();
+        let seq = 0;
+
+        const syncOpenLink = (val) => {
+          if (!openLink) return;
+          if (val) {
+            openLink.href = val;
+            openLink.title = val;
+            openLink.hidden = false;
+          } else {
+            openLink.href = "#";
+            openLink.hidden = true;
           }
+        };
+
+        const doSaveSht = async () => {
+          clearTimeout(saveTimer);
+          const val = shtInput.value.trim();
+          if (val === lastSaved) return;
+          const mySeq = ++seq;
+          if (stateEl) {
+            stateEl.textContent = "保存中…";
+            stateEl.className = "ltx-submit-sht-saved js-sht-save-state";
+          }
+          const { okHttp, data } = await api(`/api/ltx/submit/items/${encodeURIComponent(id)}/sehuatang_url`, {
+            method: "POST",
+            body: JSON.stringify({ sehuatang_url: val }),
+          });
+          if (mySeq !== seq) return;
+          if (okHttp && data.ok) {
+            lastSaved = val;
+            shtInput.dataset.savedVal = val;
+            syncOpenLink(val);
+            if (stateEl) {
+              stateEl.textContent = val ? "已保存" : "已清空";
+              stateEl.className = "ltx-submit-sht-saved js-sht-save-state is-ok";
+            }
+          } else if (stateEl) {
+            stateEl.textContent = "保存失败";
+            stateEl.className = "ltx-submit-sht-saved js-sht-save-state is-err";
+          }
+        };
+
+        shtInput.addEventListener("input", () => {
+          syncOpenLink(shtInput.value.trim());
+          clearTimeout(saveTimer);
+          if (stateEl) {
+            stateEl.textContent = "待保存…";
+            stateEl.className = "ltx-submit-sht-saved js-sht-save-state";
+          }
+          saveTimer = setTimeout(doSaveSht, 400);
         });
+        shtInput.addEventListener("change", doSaveSht);
+        shtInput.addEventListener("blur", doSaveSht);
       }
       const gotoBtn = el.querySelector("[data-goto-review]");
       if (gotoBtn) {
@@ -653,8 +714,8 @@
         : action === "ignore"
           ? "已忽略"
           : action === "submit_98t"
-            ? "已加入色花堂投稿队列"
-            : "已加入投稿队列";
+            ? "已插队加入色花堂投稿队列（等待当前投稿结束后优先执行）"
+            : "已插队加入投稿队列（等待当前投稿结束后优先执行）";
       showToast(msg);
       loadItems();
       loadStatus(false);
@@ -669,7 +730,16 @@
     if (okHttp && data.ok) renderStatus(data);
   }
 
-  async function loadItems() {
+  function isEditingInItemsBox() {
+    const box = $("ltxs-items-box");
+    const active = document.activeElement;
+    if (!box || !active || !box.contains(active)) return false;
+    const tag = active.tagName || "";
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+  }
+
+  async function loadItems(opts) {
+    if (opts && opts.fromPoll && isEditingInItemsBox()) return;
     const params = new URLSearchParams({
       status: st.filterStatus,
       q: st.search,
@@ -686,28 +756,28 @@
       TG_API_HASH: ($("ltxs-tg-api-hash") && $("ltxs-tg-api-hash").value.trim()) || "",
       TG_BOT_USERNAME: ($("ltxs-tg-bot") && $("ltxs-tg-bot").value.trim()) || "",
       PROXY_URL: ($("ltxs-proxy-url") && $("ltxs-proxy-url").value.trim()) || "",
-      BOT_REPLY_TIMEOUT: Number(($("ltxs-bot-timeout") && $("ltxs-bot-timeout").value) || 90),
+      BOT_REPLY_TIMEOUT: numVal("ltxs-bot-timeout", 90),
       CD2_BASE: ($("ltxs-cd2-base") && $("ltxs-cd2-base").value.trim()) || "",
       CD2_OFFLINE_DIR: ($("ltxs-cd2-dir") && $("ltxs-cd2-dir").value.trim()) || "",
       CD2_USER: ($("ltxs-cd2-user") && $("ltxs-cd2-user").value.trim()) || "",
       CD2_PASS: ($("ltxs-cd2-pass") && $("ltxs-cd2-pass").value) || "",
       CD2_TOKEN: ($("ltxs-cd2-token") && $("ltxs-cd2-token").value.trim()) || "",
-      OFFLINE_WAIT_SECONDS: Number(($("ltxs-offline-wait") && $("ltxs-offline-wait").value) || 180),
+      OFFLINE_WAIT_SECONDS: numVal("ltxs-offline-wait", 180),
       AUTO_CLEAN_OFFLINE: !!($("ltxs-auto-clean") && $("ltxs-auto-clean").checked),
       JAVDB_BASE: ($("ltxs-javdb-base") && $("ltxs-javdb-base").value.trim()) || "https://javdb.com",
       JAVDB_CRON: ($("ltxs-javdb-cron") && $("ltxs-javdb-cron").value.trim()) || "",
-      JAVDB_MAX_LINKS: Number(($("ltxs-javdb-max-links") && $("ltxs-javdb-max-links").value) || 20),
+      JAVDB_MAX_LINKS: numVal("ltxs-javdb-max-links", 20),
       EXCLUDE_KEYWORDS: ($("ltxs-exclude-kw") && $("ltxs-exclude-kw").value) || "",
-      MIN_SIZE_GB: Math.max(0, Number(($("ltxs-min-size-gb") && $("ltxs-min-size-gb").value) || 0) || 0),
+      MIN_SIZE_GB: numVal("ltxs-min-size-gb", 0),
       JAVDB_ENTRY_URLS: ($("ltxs-javdb-entries") && $("ltxs-javdb-entries").value) || "",
       JAVDB_COOKIE: ($("ltxs-javdb-cookie") && $("ltxs-javdb-cookie").value.trim()) || "",
       SEHUATANG_BASE: ($("ltxs-sht-base") && $("ltxs-sht-base").value.trim()) || "https://www.sehuatang.net",
       SEHUATANG_COOKIE: ($("ltxs-sht-cookie") && $("ltxs-sht-cookie").value.trim()) || "",
-      STEP_DELAY_MIN: Number(($("ltxs-delay-min") && $("ltxs-delay-min").value) || 1.5),
-      STEP_DELAY_MAX: Number(($("ltxs-delay-max") && $("ltxs-delay-max").value) || 3.0),
-      SUBMIT_GAP_SEC: Number(($("ltxs-submit-gap") && $("ltxs-submit-gap").value) || 20),
-      DAILY_LIMIT: Number(($("ltxs-daily-limit") && $("ltxs-daily-limit").value) || 30),
-      DAILY_OFFLINE_LIMIT: Math.max(0, Number(($("ltxs-daily-offline-limit") && $("ltxs-daily-offline-limit").value) || 0) || 0),
+      STEP_DELAY_MIN: numVal("ltxs-delay-min", 1.5),
+      STEP_DELAY_MAX: numVal("ltxs-delay-max", 3.0),
+      SUBMIT_GAP_SEC: numVal("ltxs-submit-gap", 20),
+      DAILY_LIMIT: numVal("ltxs-daily-limit", 30),
+      DAILY_OFFLINE_LIMIT: numVal("ltxs-daily-offline-limit", 0),
       DRY_RUN: !!($("ltxs-dry-run") && $("ltxs-dry-run").checked),
       SUBMIT_MODE: ($("ltxs-submit-mode") && $("ltxs-submit-mode").value) || "manual",
       VLM_API_BASE: ($("ltxs-vlm-base") && $("ltxs-vlm-base").value.trim()) || "",
@@ -745,6 +815,7 @@
     setVal("ltxs-javdb-entries", (c.JAVDB_ENTRY_URLS || []).join("\n"));
     setVal("ltxs-javdb-cookie", c.JAVDB_COOKIE);
     setVal("ltxs-sht-base", c.SEHUATANG_BASE || "https://www.sehuatang.net");
+    if (c.SEHUATANG_BASE) st.sehuatangBase = c.SEHUATANG_BASE;
     setVal("ltxs-sht-cookie", c.SEHUATANG_COOKIE);
     setVal("ltxs-delay-min", c.STEP_DELAY_MIN);
     setVal("ltxs-delay-max", c.STEP_DELAY_MAX);
@@ -804,7 +875,7 @@
     st.pollTimer = setInterval(() => {
       if (!st.active) return;
       loadStatus(false);
-      if (st.subView === "queue") loadItems();
+      if (st.subView === "queue") loadItems({ fromPoll: true });
     }, 5000);
   }
 
@@ -860,6 +931,134 @@
 
   function closeClearModal() {
     if ($("ltxs-clear-modal")) $("ltxs-clear-modal").hidden = true;
+  }
+
+  const FH_REASON_PILLS = [
+    ["", "全部"],
+    ["submitted", "投稿成功"],
+    ["exists", "已存在资源"],
+    ["manual", "手动标记"],
+  ];
+
+  function openFanhaoModal() {
+    st.fhModalPage = 1;
+    setMsg("ltxs-fh-msg", "", "");
+    if ($("ltxs-fanhao-modal")) $("ltxs-fanhao-modal").hidden = false;
+    loadFanhaoRecords();
+  }
+
+  function closeFanhaoModal() {
+    if ($("ltxs-fanhao-modal")) $("ltxs-fanhao-modal").hidden = true;
+  }
+
+  function renderFanhaoPills(stats) {
+    const box = $("ltxs-fh-pills");
+    if (!box) return;
+    const s = stats || st.fanhaoStats || {};
+    const counts = {
+      "": s.total || 0,
+      submitted: s.submitted || 0,
+      exists: s.exists || 0,
+      manual: s.manual || 0,
+    };
+    box.innerHTML = FH_REASON_PILLS.map(([key, label]) => {
+      const on = st.fhModalReason === key;
+      return `<button type="button" class="ltx-pill${on ? " is-active" : ""}" data-fh-reason="${esc(key)}">${esc(label)} <span class="ltx-pill-n">${counts[key] || 0}</span></button>`;
+    }).join("");
+    box.querySelectorAll("[data-fh-reason]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        st.fhModalReason = btn.dataset.fhReason || "";
+        st.fhModalPage = 1;
+        loadFanhaoRecords();
+      });
+    });
+  }
+
+  function reasonBadgeHtml(rec) {
+    const rt = rec.reason_type || "";
+    const label = rec.reason_label || (rt === "submitted" ? "投稿成功" : rt === "exists" ? "已存在资源" : "手动标记");
+    const cls = rt === "submitted" ? "ok" : rt === "exists" ? "warn" : "";
+    const ico = rt === "submitted" ? "✅ " : rt === "exists" ? "📦 " : "🏷️ ";
+    return `<span class="ltx-badge ${cls}">${ico}${esc(label)}</span>`;
+  }
+
+  async function loadFanhaoRecords() {
+    const params = new URLSearchParams({
+      q: st.fhModalSearch,
+      reason_type: st.fhModalReason,
+      page: String(st.fhModalPage),
+      page_size: "50",
+    });
+    const { okHttp, data } = await api("/api/ltx/submit/fanhao_records?" + params.toString());
+    if (!okHttp || !data.ok) {
+      setMsg("ltxs-fh-msg", (data && data.error) || "加载失败", "err");
+      return;
+    }
+    if (data.stats) st.fanhaoStats = data.stats;
+    renderFanhaoPills(data.stats);
+    const listEl = $("ltxs-fh-list");
+    const rows = data.records || [];
+    if (listEl) {
+      if (!rows.length) {
+        listEl.innerHTML = `<div class="empty-hint">当前筛选下没有已记录番号。</div>`;
+      } else {
+        listEl.innerHTML = rows.map((rec) => {
+          const fh = rec.fanhao || "";
+          const link = rec.javdb_url
+            ? `<a class="ltx-submit-row-link" href="${esc(rec.javdb_url)}" target="_blank" rel="noopener" title="打开 JavDB">↗</a>`
+            : "";
+          return `
+            <div class="ltx-fh-row">
+              <div class="ltx-fh-code">
+                <strong class="ltx-fanhao">${esc(fh)}</strong>
+                ${link}
+              </div>
+              <div class="ltx-fh-reason">${reasonBadgeHtml(rec)}</div>
+              <div class="ltx-fh-detail" title="${esc(rec.reason_detail || "")}">${esc(rec.reason_detail || "-")}</div>
+              <div class="ltx-fh-time">${esc(fmtTimeShort(rec.updated_at || rec.created_at))}</div>
+              <div class="ltx-fh-ops">
+                <button type="button" class="btn btn-ghost btn-xs" data-del-fh="${esc(fh)}">剔除</button>
+              </div>
+            </div>`;
+        }).join("");
+        listEl.querySelectorAll("[data-del-fh]").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const fh = btn.dataset.delFh || "";
+            if (!fh) return;
+            const { okHttp: okD, data: d } = await api(`/api/ltx/submit/fanhao_records/${encodeURIComponent(fh)}`, {
+              method: "DELETE",
+            });
+            if (okD && d.ok) {
+              if (d.stats) st.fanhaoStats = d.stats;
+              showToast(`已剔除番号 ${fh}`);
+              loadFanhaoRecords();
+              loadStatus(false);
+            } else {
+              setMsg("ltxs-fh-msg", (d && d.error) || "剔除失败", "err");
+            }
+          });
+        });
+      }
+    }
+    const total = Number(data.total || 0);
+    const ps = Number(data.page_size || 50);
+    const meta = $("ltxs-fh-meta");
+    if (meta) meta.textContent = `共 ${total} 条 · 第 ${data.page || 1} 页`;
+    const pager = $("ltxs-fh-pager");
+    if (pager) {
+      const totalPages = Math.max(1, Math.ceil(total / ps));
+      if (totalPages <= 1) {
+        pager.hidden = true;
+      } else {
+        pager.hidden = false;
+        pager.innerHTML =
+          `<button type="button" class="btn btn-ghost btn-xs" id="ltxs-fh-prev" ${st.fhModalPage <= 1 ? "disabled" : ""}>上一页</button>` +
+          `<span class="ltx-pager-info">${st.fhModalPage} / ${totalPages}</span>` +
+          `<button type="button" class="btn btn-ghost btn-xs" id="ltxs-fh-next" ${st.fhModalPage >= totalPages ? "disabled" : ""}>下一页</button>`;
+        if ($("ltxs-fh-prev")) $("ltxs-fh-prev").onclick = () => { if (st.fhModalPage > 1) { st.fhModalPage--; loadFanhaoRecords(); } };
+        if ($("ltxs-fh-next")) $("ltxs-fh-next").onclick = () => { if (st.fhModalPage < totalPages) { st.fhModalPage++; loadFanhaoRecords(); } };
+      }
+    }
   }
 
   function bindEvents() {
@@ -1056,18 +1255,70 @@
       });
     }
 
+    // 已记录番号管理弹窗
+    if ($("ltxs-fanhao-badge")) $("ltxs-fanhao-badge").addEventListener("click", openFanhaoModal);
+    if ($("ltxs-fanhao-manage-btn")) $("ltxs-fanhao-manage-btn").addEventListener("click", openFanhaoModal);
+    if ($("ltxs-fh-close")) $("ltxs-fh-close").addEventListener("click", closeFanhaoModal);
+    if ($("ltxs-fanhao-modal")) {
+      $("ltxs-fanhao-modal").addEventListener("click", (e) => {
+        if (e.target === $("ltxs-fanhao-modal")) closeFanhaoModal();
+      });
+    }
+    if ($("ltxs-fh-search")) {
+      let ft = null;
+      $("ltxs-fh-search").addEventListener("input", () => {
+        clearTimeout(ft);
+        ft = setTimeout(() => {
+          st.fhModalSearch = $("ltxs-fh-search").value.trim();
+          st.fhModalPage = 1;
+          loadFanhaoRecords();
+        }, 220);
+      });
+    }
+    if ($("ltxs-fh-add-btn")) {
+      $("ltxs-fh-add-btn").addEventListener("click", async () => {
+        const codes = ($("ltxs-fh-add-input") && $("ltxs-fh-add-input").value.trim()) || "";
+        const detail = ($("ltxs-fh-add-detail") && $("ltxs-fh-add-detail").value.trim()) || "";
+        if (!codes) {
+          setMsg("ltxs-fh-msg", "请输入要标记的番号", "err");
+          return;
+        }
+        setMsg("ltxs-fh-msg", "保存中…", "");
+        const { okHttp, data } = await api("/api/ltx/submit/fanhao_records", {
+          method: "POST",
+          body: JSON.stringify({ fanhao: codes, detail }),
+        });
+        if (okHttp && data.ok) {
+          if ($("ltxs-fh-add-input")) $("ltxs-fh-add-input").value = "";
+          if ($("ltxs-fh-add-detail")) $("ltxs-fh-add-detail").value = "";
+          if (data.stats) st.fanhaoStats = data.stats;
+          setMsg("ltxs-fh-msg", `已标记 ${data.count || 0} 个番号`, "ok");
+          loadFanhaoRecords();
+          loadStatus(false);
+        } else {
+          setMsg("ltxs-fh-msg", (data && data.error) || "添加失败", "err");
+        }
+      });
+    }
+
     // 审图快捷键：1=无水印投稿, 2=98T跳过, 3=忽略
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         closeLightbox();
         closeImport();
         closeClearModal();
+        closeFanhaoModal();
         return;
       }
       if (!st.active || st.subView !== "queue" || st.filterStatus !== "ready_review") return;
       const tag = (e.target && e.target.tagName) || "";
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (!$("ltxs-lightbox").hidden || !$("ltxs-import-modal").hidden || ($("ltxs-clear-modal") && !$("ltxs-clear-modal").hidden)) return;
+      if (
+        !$("ltxs-lightbox").hidden ||
+        !$("ltxs-import-modal").hidden ||
+        ($("ltxs-clear-modal") && !$("ltxs-clear-modal").hidden) ||
+        ($("ltxs-fanhao-modal") && !$("ltxs-fanhao-modal").hidden)
+      ) return;
       const firstCard = document.querySelector("#ltxs-items-box .ltx-submit-card[data-item-id]");
       if (!firstCard) return;
       const id = firstCard.dataset.itemId;

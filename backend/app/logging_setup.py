@@ -135,6 +135,7 @@ class CategorizedLogger:
         self._emit(logging.DEBUG, msg, *args, **kwargs)
 
     def exception(self, msg, *args, **kwargs):
+        kwargs.setdefault("exc_info", True)
         self._emit(logging.ERROR, msg, *args, **kwargs)
 
 

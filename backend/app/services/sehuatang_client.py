@@ -461,8 +461,10 @@ def search_threads(
         if res_status != 200:
             return {"ok": False, "results": [], "error": f"色花堂搜索返回 HTTP {res_status}"}
         if "没有找到匹配结果" in res_html:
+            logger.info(f"📮 [投稿] 色花堂搜索「{kw}」无匹配结果。")
             return {"ok": True, "results": [], "error": ""}
         results = parse_search_results(res_html, base_url=base)
+        logger.info(f"📮 [投稿] 色花堂搜索「{kw}」命中 {len(results)} 条候选帖子。")
         return {"ok": True, "results": results, "error": ""}
 
     return {"ok": False, "results": [], "error": "色花堂搜索重试失败"}

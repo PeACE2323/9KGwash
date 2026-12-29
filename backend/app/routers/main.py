@@ -83,7 +83,7 @@ def get_logs():
         limit = int(request.args.get("limit", 100))
     except (TypeError, ValueError):
         limit = 100
-    limit = max(1, min(limit, 500))
+    limit = max(1, min(limit, 2000))
 
     strip = request.args.get("strip", "1") not in ("0", "false", "no")
 

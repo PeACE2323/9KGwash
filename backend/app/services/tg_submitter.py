@@ -57,26 +57,49 @@ DEFAULT_BOT_REPLY_TIMEOUT = 90.0
 
 
 def _resolve_bot_timeout(cfg: dict | None, timeout: float | None = None) -> float:
-    """解析 Bot 等待超时：显式传参优先，否则读取配置 BOT_REPLY_TIMEOUT（10~600s），默认 90s。"""
+    """解析 Bot 等待超时：显式传参优先，否则读取配置 BOT_REPLY_TIMEOUT；0 表示不限制。"""
     if timeout is not None:
-        return max(0.1, float(timeout))
+        val = float(timeout)
+        return 0.0 if val <= 0 else max(0.1, val)
     raw = (cfg or {}).get("BOT_REPLY_TIMEOUT")
     if raw is not None and str(raw).strip() != "":
         try:
-            return max(10.0, min(600.0, float(raw)))
+            val = float(raw)
+            return 0.0 if val <= 0 else max(10.0, min(600.0, val))
         except (TypeError, ValueError):
             pass
     return DEFAULT_BOT_REPLY_TIMEOUT
 
-# 风控 / 封禁 / 违规关键词
+
+def _bounded_sub_timeout(wait_timeout: float, cap: float) -> float:
+    """辅助探活/返回面板/立即发布等子等待的上限超时，避免主超时为 0 时无响应死锁。"""
+    return float(cap) if wait_timeout <= 0 else min(float(wait_timeout), float(cap))
+
+
+def _brief_text(text: str, max_len: int = 240) -> str:
+    """将多行消息折叠为单行摘要，便于日志排查。"""
+    s = re.sub(r"\s*\n+\s*", " / ", str(text or "")).strip()
+    if len(s) > max_len:
+        return s[:max_len] + "…"
+    return s
+
+
+def _brief_buttons(buttons) -> str:
+    flat = _flatten_buttons(buttons)
+    return "[" + ", ".join(flat[:12]) + "]" if flat else "[]"
+
+
+# 风控 / 封禁 / 违规关键词（移除裸词「24 小时」，改为上下文正则 _RISK_24H_RE 防止误杀正常提示）
 _RISK_KEYWORDS = (
     "暂停 Bot",
     "暂停取链",
     "暂停使用",
-    "24 小时",
-    "24小时",
+    "暂停投稿",
+    "禁止使用",
+    "禁止投稿",
     "封禁",
     "已被封",
+    "已被禁",
     "违规",
     "操作过于频繁",
     "请求过于频繁",
@@ -84,7 +107,14 @@ _RISK_KEYWORDS = (
     "触发限制",
     "账户受限",
     "账号受限",
+    "限制使用",
     "FloodWait",
+)
+
+_RISK_24H_RE = re.compile(
+    r"(?:暂停|封禁|禁言|限制|冻结|拉黑|处罚|惩罚)[^\n]{0,24}24\s*小时"
+    r"|24\s*小时[^\n]{0,16}(?:内禁止|内暂停|内无法使用|内不可使用|后解封|后恢复)",
+    re.IGNORECASE,
 )
 
 # 查重「阻塞 / 已收录」判断词
@@ -135,16 +165,30 @@ def detect_risk_or_ban(text: str) -> str:
     body = str(text or "")
     if not body:
         return ""
+    # 正常引导/核对/成功面板直接放行，防止影片标题或常规说明触发误熔断
+    if "搬运投稿" in body and "请提交搬运资源对应的网站链接" in body:
+        return ""
+    if "色花堂投稿" in body and ("请提交色花堂" in body or "帖子链接" in body):
+        return ""
+    if "核对投稿番号" in body:
+        return ""
+    if "投稿成功" in body and "发布队列" in body:
+        return ""
+
+    filtered_lines: list[str] = []
+    for line in body.splitlines():
+        if not line.strip():
+            continue
+        if any(p in line for p in ("若被举报", "如被举报", "仅适用于非新资源", "为了保护投稿人")):
+            continue
+        filtered_lines.append(line)
+    effective_body = "\n".join(filtered_lines)
+    if not effective_body:
+        return ""
+
+    low_body = effective_body.lower()
     for kw in _RISK_KEYWORDS:
-        if kw.lower() in body.lower():
-            # 注意：图 2 的常规规则说明里自带「若被举报...将暂停 Bot 取链...24 小时」，
-            # 不能把正常的「搬运投稿」说明当成真实封禁！
-            if "搬运投稿" in body and "请提交搬运资源对应的网站链接" in body:
-                return ""
-            if "核对投稿番号" in body and "请选择水印情况" in body:
-                return ""
-            if "若被举报" in body and "核实违规" in body:
-                continue
+        if kw.lower() in low_body:
             # 同账号取链额度不足提示（投稿反而赚取额度），不是风控或封禁
             if kw == "额度不足" and (
                 "成功投稿可获得额度" in body
@@ -153,6 +197,10 @@ def detect_risk_or_ban(text: str) -> str:
             ):
                 continue
             return f"Bot 返回疑似风控/限制文案（命中「{kw}」）"
+
+    m_24 = _RISK_24H_RE.search(effective_body)
+    if m_24:
+        return f"Bot 返回疑似风控/限制文案（命中「{m_24.group(0).strip()}」）"
     return ""
 
 
@@ -764,6 +812,7 @@ class _TelethonTransport:
         self._poll_interval = max(0.01, float(poll_interval))
         self._edit_watch_id: int | None = None
         self._edit_watch_sig: tuple[str, tuple[str, ...]] | None = None
+        self.last_seen_replies: list[str] = []
 
     @staticmethod
     def _msg_sig(msg_obj) -> tuple[str, tuple[str, ...]]:
@@ -827,9 +876,10 @@ class _TelethonTransport:
 
     async def _wait_reply(self, predicate, timeout: float = DEFAULT_BOT_REPLY_TIMEOUT) -> dict | None:
         client = await self._ensure_ready()
-        deadline = time.monotonic() + max(0.1, float(timeout))
+        deadline = None if float(timeout or 0) <= 0 else (time.monotonic() + max(0.1, float(timeout)))
         seen_sigs: dict[int, tuple[str, tuple[str, ...]]] = {}
-        while time.monotonic() < deadline:
+        self.last_seen_replies = []
+        while deadline is None or time.monotonic() < deadline:
             msgs = list(await client.get_messages(self._entity, limit=15) or [])
             if self._edit_watch_id is not None and not any(int(m.id) == self._edit_watch_id for m in msgs):
                 watched = await client.get_messages(self._entity, ids=self._edit_watch_id)
@@ -861,6 +911,10 @@ class _TelethonTransport:
                     self._edit_watch_id = None
                     self._edit_watch_sig = None
                     return {"id": mid, "text": text, "buttons": btns, "_raw": m}
+                if len(self.last_seen_replies) < 6:
+                    self.last_seen_replies.append(
+                        f"msg_id={mid} btns={_brief_buttons(btns)} text={_brief_text(text, 160)}"
+                    )
             await asyncio.sleep(self._poll_interval)
         return None
 
@@ -876,7 +930,8 @@ class _TelethonTransport:
         return self._mgr._run_coro(self._click(raw, btn_text, msg_id=mid), timeout=30.0)  # noqa: SLF001
 
     def wait_for(self, predicate, timeout: float = DEFAULT_BOT_REPLY_TIMEOUT) -> dict | None:
-        return self._mgr._run_coro(self._wait_reply(predicate, timeout=timeout), timeout=timeout + 15.0)  # noqa: SLF001
+        coro_timeout = None if float(timeout or 0) <= 0 else (float(timeout) + 15.0)
+        return self._mgr._run_coro(self._wait_reply(predicate, timeout=timeout), timeout=coro_timeout)  # noqa: SLF001
 
 
 _manager = _TGManager()
@@ -926,9 +981,33 @@ def _sleep_step(cfg: dict) -> None:
     time.sleep(random.uniform(dmin, dmax))
 
 
-def _trip_circuit(reason: str) -> None:
-    logger.error(f"📮 [投稿] 触发安全熔断并暂停队列：{reason}")
-    ltx_submit_store.set_paused(True, reason)
+def _trip_circuit(
+    reason: str,
+    *,
+    stage: str = "",
+    fanhao: str = "",
+    raw_text: str = "",
+    buttons=None,
+) -> str:
+    stage_txt = stage or "未知步骤"
+    fh_txt = fanhao or "-"
+    raw_brief = _brief_text(raw_text, 400) if raw_text else ""
+    btns_brief = _brief_buttons(buttons)
+    logger.error(
+        f"📮 [投稿] 触发安全熔断并暂停队列｜步骤：{stage_txt}｜番号：{fh_txt}｜原因：{reason}"
+        + (f"｜按钮：{btns_brief}" if buttons else "")
+        + (f"｜Bot原文：{raw_brief}" if raw_brief else "")
+    )
+    parts = [reason]
+    if stage:
+        parts.append(f"步骤：{stage}")
+    if fanhao:
+        parts.append(f"番号：{fanhao}")
+    if raw_text:
+        parts.append(f"Bot原文：{_brief_text(raw_text, 180)}")
+    full_reason = "｜".join(parts)
+    ltx_submit_store.set_paused(True, full_reason)
+    return full_reason
 
 
 def _resolve_item_fanhao(item: dict) -> str:
@@ -973,31 +1052,49 @@ def _bot_check_flow(tr, item: dict, cfg: dict, timeout: float | None = None) -> 
         }
 
     tr.send_text(ed2k)
+    logger.info(
+        f"📮 [投稿] {code or item.get('id')} [查重] 已发送 ED2K（{len(ed2k)} 字符，"
+        f"超时={'不限' if wait_timeout <= 0 else f'{int(round(wait_timeout))}s'}）：{_brief_text(ed2k, 140)}"
+    )
 
     def _pred(text: str, btns: list[str]) -> bool:
         return parse_check_reply(text, btns, fanhao=code)["matched"]
 
+    t0 = time.monotonic()
     r1 = tr.wait_for(_pred, timeout=wait_timeout)
     if not r1:
+        seen_tail = getattr(tr, "last_seen_replies", None) or []
+        if seen_tail:
+            logger.warning(f"📮 [投稿] {code or item.get('id')} [查重] 等待超时，期间未匹配消息：{' || '.join(seen_tail)}")
         return {
             "ok": False,
             "reply": None,
             "parsed": {},
             "bot_reply": "",
-            "reason": f"等待 Bot 查重回复超时（已等待 {int(round(wait_timeout))}s）",
+            "reason": f"等待 Bot 查重回复超时（已等待 {int(round(time.monotonic() - t0))}s）",
             "risk": "",
             "fatal": True,
         }
+    logger.info(
+        f"📮 [投稿] {code or item.get('id')} [查重] 收到回复（{time.monotonic() - t0:.1f}s，"
+        f"msg_id={r1.get('id') or 0}，按钮={_brief_buttons(r1.get('buttons'))}）：{_brief_text(r1.get('text', ''), 200)}"
+    )
     p1 = parse_check_reply(r1.get("text", ""), r1.get("buttons", []), fanhao=code)
     if p1.get("risk"):
-        _trip_circuit(p1["risk"])
+        full_risk = _trip_circuit(
+            p1["risk"],
+            stage="ED2K查重",
+            fanhao=code,
+            raw_text=r1.get("text", ""),
+            buttons=r1.get("buttons", []),
+        )
         return {
             "ok": False,
             "reply": r1,
             "parsed": p1,
             "bot_reply": r1.get("text", ""),
-            "reason": p1["risk"],
-            "risk": p1["risk"],
+            "reason": full_risk,
+            "risk": full_risk,
             "fatal": True,
         }
     if p1.get("fatal_error"):
@@ -1040,28 +1137,42 @@ def _bot_check_flow(tr, item: dict, cfg: dict, timeout: float | None = None) -> 
     def _pred_fanhao(text: str, btns: list[str]) -> bool:
         return parse_check_reply(text, btns, fanhao=code, expect_fanhao_status=True)["matched"]
 
+    t1 = time.monotonic()
     r2 = tr.wait_for(_pred_fanhao, timeout=wait_timeout)
     if not r2:
+        seen_tail = getattr(tr, "last_seen_replies", None) or []
+        if seen_tail:
+            logger.warning(f"📮 [投稿] {code} [查重-补发番号] 等待超时，期间未匹配消息：{' || '.join(seen_tail)}")
         return {
             "ok": False,
             "reply": None,
             "parsed": {},
             "bot_reply": r1.get("text", ""),
-            "reason": f"已补发番号 {code}，等待 Bot 番号状态回复超时（已等待 {int(round(wait_timeout))}s）",
+            "reason": f"已补发番号 {code}，等待 Bot 番号状态回复超时（已等待 {int(round(time.monotonic() - t1))}s）",
             "risk": "",
             "fatal": True,
         }
+    logger.info(
+        f"📮 [投稿] {code} [查重-补发番号] 收到回复（{time.monotonic() - t1:.1f}s，"
+        f"msg_id={r2.get('id') or 0}，按钮={_brief_buttons(r2.get('buttons'))}）：{_brief_text(r2.get('text', ''), 200)}"
+    )
     p2 = parse_check_reply(r2.get("text", ""), r2.get("buttons", []), fanhao=code, expect_fanhao_status=True)
     combined = (r1.get("text", "") or "") + "\n---\n" + (r2.get("text", "") or "")
     if p2.get("risk"):
-        _trip_circuit(p2["risk"])
+        full_risk = _trip_circuit(
+            p2["risk"],
+            stage="补发番号查重",
+            fanhao=code,
+            raw_text=r2.get("text", ""),
+            buttons=r2.get("buttons", []),
+        )
         return {
             "ok": False,
             "reply": r2,
             "parsed": p2,
             "bot_reply": combined,
-            "reason": p2["risk"],
-            "risk": p2["risk"],
+            "reason": full_risk,
+            "risk": full_risk,
             "fatal": True,
         }
     if p2.get("fatal_error"):
@@ -1149,13 +1260,13 @@ def check_item_with_bot(
         except FloodWaitError as e:
             sec = getattr(e, "seconds", 60)
             reason = f"Telegram 触发 FloodWait（需等待 {sec} 秒）"
-            _trip_circuit(reason)
+            full_risk = _trip_circuit(reason, stage="查重FloodWait", fanhao=_resolve_item_fanhao(item))
             return {
                 "ok": False,
                 "can_submit": False,
-                "reason": reason,
+                "reason": full_risk,
                 "bot_reply": "",
-                "risk": reason,
+                "risk": full_risk,
                 "check_msg_id": 0,
                 "check_submit_btn": "",
             }
@@ -1283,17 +1394,23 @@ def submit_item_with_bot(
                                 or ("资源来源" in t)
                                 or bool(find_button_text(b, src_btn_kw))
                                 or any(kw in t for kw in expired_kws),
-                                timeout=min(wait_timeout, 25.0),
+                                timeout=_bounded_sub_timeout(wait_timeout, 25.0),
                             )
                             if r2_try:
                                 risk = detect_risk_or_ban(r2_try["text"])
                                 if risk:
-                                    _trip_circuit(risk)
-                                    return {"ok": False, "status": "failed", "reason": risk, "bot_reply": r2_try["text"], "dry_run": False}
+                                    full_risk = _trip_circuit(
+                                        risk,
+                                        stage="复用查重消息点击进行投稿",
+                                        fanhao=fanhao,
+                                        raw_text=r2_try.get("text", ""),
+                                        buttons=r2_try.get("buttons", []),
+                                    )
+                                    return {"ok": False, "status": "failed", "reason": full_risk, "bot_reply": r2_try["text"], "dry_run": False}
                                 if find_button_text(r2_try.get("buttons"), src_btn_kw):
                                     r2 = r2_try
                                 else:
-                                    logger.warning(f"📮 [投稿] {fanhao or item.get('id')} 复用查重消息已失效（{str(r2_try.get('text') or '').strip()[:80]}），回退重新查重。")
+                                    logger.warning(f"📮 [投稿] {fanhao or item.get('id')} 复用查重消息已失效（{_brief_text(r2_try.get('text', ''), 120)}），回退重新查重。")
                             else:
                                 logger.warning(f"📮 [投稿] {fanhao or item.get('id')} 复用查重消息点击无响应，回退重新查重。")
                     else:
@@ -1329,6 +1446,7 @@ def submit_item_with_bot(
 
                 # 2) 点「进行投稿」→ 等待选择资源来源
                 _sleep_step(cfg)
+                logger.info(f"📮 [投稿] {fanhao or item.get('id')} [步骤2] 点击「{btn_start}」等待资源来源面板。")
                 tr.click_button(r1, btn_start)
                 r2 = tr.wait_for(
                     lambda t, b: bool(detect_risk_or_ban(t)) or ("资源来源" in t) or bool(find_button_text(b, src_btn_kw)),
@@ -1338,8 +1456,14 @@ def submit_item_with_bot(
                     return {"ok": False, "status": "failed", "reason": "步骤2超时：未收到资源来源面板", "bot_reply": "", "dry_run": False}
                 risk = detect_risk_or_ban(r2["text"])
                 if risk:
-                    _trip_circuit(risk)
-                    return {"ok": False, "status": "failed", "reason": risk, "bot_reply": r2["text"], "dry_run": False}
+                    full_risk = _trip_circuit(
+                        risk,
+                        stage="步骤2-资源来源面板",
+                        fanhao=fanhao,
+                        raw_text=r2.get("text", ""),
+                        buttons=r2.get("buttons", []),
+                    )
+                    return {"ok": False, "status": "failed", "reason": full_risk, "bot_reply": r2["text"], "dry_run": False}
 
             btn_source = find_button_text(r2["buttons"], src_btn_kw)
             if not btn_source:
@@ -1347,6 +1471,7 @@ def submit_item_with_bot(
 
             # 3) 点「色花堂」/「搬运」→ 等待提交链接提示
             _sleep_step(cfg)
+            logger.info(f"📮 [投稿] {fanhao or item.get('id')} [步骤3] 点击「{btn_source}」等待投稿链接提示。")
             tr.click_button(r2, btn_source)
             if source == "sehuatang":
                 r3 = tr.wait_for(
@@ -1362,19 +1487,37 @@ def submit_item_with_bot(
                 return {"ok": False, "status": "failed", "reason": f"步骤3超时：未收到{src_btn_kw}投稿提示", "bot_reply": "", "dry_run": False}
             risk = detect_risk_or_ban(r3["text"])
             if risk:
-                _trip_circuit(risk)
-                return {"ok": False, "status": "failed", "reason": risk, "bot_reply": r3["text"], "dry_run": False}
+                full_risk = _trip_circuit(
+                    risk,
+                    stage=f"步骤3-{src_btn_kw}投稿提示",
+                    fanhao=fanhao,
+                    raw_text=r3.get("text", ""),
+                    buttons=r3.get("buttons", []),
+                )
+                return {"ok": False, "status": "failed", "reason": full_risk, "bot_reply": r3["text"], "dry_run": False}
 
             # 4) 发送来源 URL → 等待核对投稿番号（自动跳过「正在检查色花堂来源，请稍候...」）
             _sleep_step(cfg)
-            tr.send_text(sehuatang_url if source == "sehuatang" else javdb_url)
+            target_url = sehuatang_url if source == "sehuatang" else javdb_url
+            logger.info(f"📮 [投稿] {fanhao or item.get('id')} [步骤4] 发送来源链接：{target_url}")
+            tr.send_text(target_url)
             r4 = tr.wait_for(lambda t, b: parse_verify_reply(t, b, expected_fanhao=fanhao)["matched"], timeout=wait_timeout)
             if not r4:
                 return {"ok": False, "status": "failed", "reason": "步骤4超时：未收到核对投稿番号面板", "bot_reply": "", "dry_run": False}
+            logger.info(
+                f"📮 [投稿] {fanhao or item.get('id')} [步骤4] 收到核对回复"
+                f"（按钮={_brief_buttons(r4.get('buttons'))}）：{_brief_text(r4.get('text', ''), 200)}"
+            )
             p4 = parse_verify_reply(r4["text"], r4["buttons"], expected_fanhao=fanhao)
             if p4.get("risk"):
-                _trip_circuit(p4["risk"])
-                return {"ok": False, "status": "failed", "reason": p4["risk"], "bot_reply": r4["text"], "dry_run": False}
+                full_risk = _trip_circuit(
+                    p4["risk"],
+                    stage="步骤4-核对投稿番号",
+                    fanhao=fanhao,
+                    raw_text=r4.get("text", ""),
+                    buttons=r4.get("buttons", []),
+                )
+                return {"ok": False, "status": "failed", "reason": full_risk, "bot_reply": r4["text"], "dry_run": False}
             if p4.get("fatal_error"):
                 returned_to_panel = False
                 btn_back = find_button_text(r4.get("buttons"), "返回面板")
@@ -1387,16 +1530,22 @@ def submit_item_with_bot(
                             lambda t, b: bool(detect_risk_or_ban(t))
                             or any(kw in t for kw in panel_kws)
                             or not find_button_text(b, "返回面板"),
-                            timeout=min(wait_timeout, 8.0),
+                            timeout=_bounded_sub_timeout(wait_timeout, 8.0),
                         )
                         if r_back:
                             risk = detect_risk_or_ban(r_back.get("text", ""))
                             if risk:
-                                _trip_circuit(risk)
+                                full_risk = _trip_circuit(
+                                    risk,
+                                    stage="步骤4-返回面板",
+                                    fanhao=fanhao,
+                                    raw_text=r_back.get("text", ""),
+                                    buttons=r_back.get("buttons", []),
+                                )
                                 return {
                                     "ok": False,
                                     "status": "failed",
-                                    "reason": risk,
+                                    "reason": full_risk,
                                     "bot_reply": r_back["text"],
                                     "dry_run": False,
                                     "returned_to_panel": False,
@@ -1452,8 +1601,14 @@ def submit_item_with_bot(
                         if r_wm:
                             risk = detect_risk_or_ban(r_wm["text"])
                             if risk:
-                                _trip_circuit(risk)
-                                return {"ok": False, "status": "failed", "reason": risk, "bot_reply": r_wm["text"], "dry_run": False}
+                                full_risk = _trip_circuit(
+                                    risk,
+                                    stage="步骤5-选择无水印",
+                                    fanhao=fanhao,
+                                    raw_text=r_wm.get("text", ""),
+                                    buttons=r_wm.get("buttons", []),
+                                )
+                                return {"ok": False, "status": "failed", "reason": full_risk, "bot_reply": r_wm["text"], "dry_run": False}
                             cur = r_wm
                 else:
                     btn_wm = find_button_text(cur["buttons"], "自定义水印")
@@ -1527,6 +1682,7 @@ def submit_item_with_bot(
             btn_ok = find_button_text(cur["buttons"], "确认")
             if not btn_ok:
                 return {"ok": False, "status": "failed", "reason": "步骤6缺少「确认」按钮", "bot_reply": cur["text"], "dry_run": False}
+            logger.info(f"📮 [投稿] {fanhao or item.get('id')} [步骤6] 点击「{btn_ok}」等待确认番号提示。")
             tr.click_button(cur, btn_ok)
             r6 = tr.wait_for(
                 lambda t, b: bool(detect_risk_or_ban(t)) or ("已确认番号" in t) or ("10 分钟" in t) or ("10分钟" in t),
@@ -1536,19 +1692,36 @@ def submit_item_with_bot(
                 return {"ok": False, "status": "failed", "reason": "步骤6超时：未收到已确认番号提示", "bot_reply": "", "dry_run": False}
             risk = detect_risk_or_ban(r6["text"])
             if risk:
-                _trip_circuit(risk)
-                return {"ok": False, "status": "failed", "reason": risk, "bot_reply": r6["text"], "dry_run": False}
+                full_risk = _trip_circuit(
+                    risk,
+                    stage="步骤6-确认投稿番号",
+                    fanhao=fanhao,
+                    raw_text=r6.get("text", ""),
+                    buttons=r6.get("buttons", []),
+                )
+                return {"ok": False, "status": "failed", "reason": full_risk, "bot_reply": r6["text"], "dry_run": False}
 
             # 7) 发送完整 ED2K → 等待投稿成功
             _sleep_step(cfg)
+            logger.info(f"📮 [投稿] {fanhao or item.get('id')} [步骤7] 发送完整 ED2K 提交。")
             tr.send_text(ed2k)
             r7 = tr.wait_for(lambda t, b: parse_success_reply(t)["matched"], timeout=wait_timeout)
             if not r7:
                 return {"ok": False, "status": "failed", "reason": "步骤7超时：未收到投稿成功确认", "bot_reply": "", "dry_run": False}
+            logger.info(
+                f"📮 [投稿] {fanhao or item.get('id')} [步骤7] 收到提交结果"
+                f"（按钮={_brief_buttons(r7.get('buttons'))}）：{_brief_text(r7.get('text', ''), 200)}"
+            )
             p7 = parse_success_reply(r7["text"])
             if p7.get("risk"):
-                _trip_circuit(p7["risk"])
-                return {"ok": False, "status": "failed", "reason": p7["risk"], "bot_reply": r7["text"], "dry_run": False}
+                full_risk = _trip_circuit(
+                    p7["risk"],
+                    stage="步骤7-提交结果",
+                    fanhao=fanhao,
+                    raw_text=r7.get("text", ""),
+                    buttons=r7.get("buttons", []),
+                )
+                return {"ok": False, "status": "failed", "reason": full_risk, "bot_reply": r7["text"], "dry_run": False}
             if p7["ok"]:
                 bot_reply_text = r7["text"]
                 published_immediately = False
@@ -1560,7 +1733,7 @@ def submit_item_with_bot(
                         try:
                             _sleep_step(cfg)
                             cb_msg = str(tr.click_button(r7, btn_pub) or "").strip()
-                            pub_wait = min(wait_timeout, 3.0 if cb_msg else 10.0)
+                            pub_wait = _bounded_sub_timeout(wait_timeout, 3.0 if cb_msg else 10.0)
                             pub_kws = ("立即发布", "已发布", "取消延时", "已推送", "已触发", "非新资源", "不支持", "无法", "失败")
                             r_pub = tr.wait_for(
                                 lambda t, b: bool(detect_risk_or_ban(t))
@@ -1572,12 +1745,25 @@ def submit_item_with_bot(
                                 timeout=pub_wait,
                             )
                             pub_risk = ""
+                            pub_raw_text = ""
+                            pub_btns = None
                             if r_pub:
                                 pub_risk = detect_risk_or_ban(r_pub.get("text", ""))
+                                if pub_risk:
+                                    pub_raw_text = r_pub.get("text", "")
+                                    pub_btns = r_pub.get("buttons", [])
                             if not pub_risk and cb_msg:
                                 pub_risk = detect_risk_or_ban(cb_msg)
+                                if pub_risk:
+                                    pub_raw_text = cb_msg
                             if pub_risk:
-                                _trip_circuit(pub_risk)
+                                _trip_circuit(
+                                    pub_risk,
+                                    stage="步骤7-立即发布",
+                                    fanhao=fanhao,
+                                    raw_text=pub_raw_text,
+                                    buttons=pub_btns,
+                                )
 
                             pub_detail = str((r_pub or {}).get("text") or cb_msg or "").strip()
                             deny_kws = ("不支持", "无法", "失败", "仅适用于非新资源", "未满", "❌")
@@ -1587,12 +1773,12 @@ def submit_item_with_bot(
                                 bot_reply_text = f"{bot_reply_text}\n---\n[立即发布] {pub_detail}"
                             logger.info(
                                 f"📮 [投稿] {fanhao or item.get('id')} 98T 投稿成功，已点击「{btn_pub}」"
-                                f"（结果：{pub_detail[:80] if pub_detail else '已触发'}）。"
+                                f"（结果：{_brief_text(pub_detail, 120) if pub_detail else '已触发'}）。"
                             )
                         except FloodWaitError as e:
                             sec = getattr(e, "seconds", 60)
                             fw_reason = f"Telegram 触发 FloodWait（需等待 {sec} 秒）"
-                            _trip_circuit(fw_reason)
+                            _trip_circuit(fw_reason, stage="步骤7-立即发布FloodWait", fanhao=fanhao)
                             logger.warning(f"📮 [投稿] {fanhao or item.get('id')} 已投稿成功，但点击「立即发布」触发 FloodWait: {fw_reason}")
                         except Exception as e:  # noqa: BLE001
                             logger.warning(f"📮 [投稿] {fanhao or item.get('id')} 已投稿成功，但点击「立即发布」异常: {e}")
@@ -1610,7 +1796,7 @@ def submit_item_with_bot(
         except FloodWaitError as e:
             sec = getattr(e, "seconds", 60)
             reason = f"Telegram 触发 FloodWait（需等待 {sec} 秒）"
-            _trip_circuit(reason)
-            return {"ok": False, "status": "failed", "reason": reason, "bot_reply": "", "dry_run": False}
+            full_risk = _trip_circuit(reason, stage="投稿FloodWait", fanhao=fanhao)
+            return {"ok": False, "status": "failed", "reason": full_risk, "bot_reply": "", "dry_run": False}
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "status": "failed", "reason": str(e), "bot_reply": "", "dry_run": False}

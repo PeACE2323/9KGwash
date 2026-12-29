@@ -282,9 +282,11 @@ def find_offline_file(
     client=None,
     cd2_offline_dir: str = "",
     ed2k_url: str = "",
+    stop_event=None,
 ) -> tuple[str, str]:
-    """轮询本地挂载目录等待离线文件出现。返回 ``(local_path, error)``。"""
-    deadline = time.monotonic() + max(5.0, float(wait_seconds))
+    """轮询本地挂载目录等待离线文件出现。``wait_seconds <= 0`` 表示不限时等待。"""
+    wait_n = int(wait_seconds or 0)
+    deadline = None if wait_n <= 0 else (time.monotonic() + max(5.0, float(wait_n)))
     last_cd2_check = 0.0
     ed2k_hash = ""
     parts = str(ed2k_url or "").split("|")
@@ -292,6 +294,8 @@ def find_offline_file(
         ed2k_hash = parts[4].strip().upper()
 
     while True:
+        if stop_event is not None and stop_event.is_set():
+            return "", f"等待离线文件被停止：{expected_filename}"
         cands = _iter_candidate_videos(local_dir)
         matched = _match_video(cands, expected_filename, expected_size, fanhao)
         if matched:
@@ -314,8 +318,11 @@ def find_offline_file(
             except Exception:  # noqa: BLE001
                 pass
 
-        if time.monotonic() >= deadline:
-            return "", f"等待离线文件超时（{wait_seconds}s）：{expected_filename}"
+        if deadline is not None and time.monotonic() >= deadline:
+            seen_names = [name for _p, name, _sz in cands[:5]]
+            extra = f"（当前目录视频：{', '.join(seen_names)}）" if seen_names else "（当前目录无视频文件）"
+            logger.warning(f"📮 [投稿] 等待离线文件超时（{wait_n}s）：{expected_filename} {extra}")
+            return "", f"等待离线文件超时（{wait_n}s）：{expected_filename}"
         time.sleep(max(0.2, float(poll_interval)))
 
 

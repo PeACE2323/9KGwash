@@ -4697,3 +4697,98 @@ html[data-theme="light"] .ltx-submit-tag {
   color: var(--yellow-text);
   border-color: var(--yellow);
 }
+.ltx-badge-btn {
+  cursor: pointer;
+  font: inherit;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+.ltx-badge-btn:hover {
+  border-color: var(--pink);
+  color: var(--pink-soft);
+}
+.ltx-submit-tag.is-priority {
+  color: var(--yellow-text);
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.4);
+}
+.ltx-submit-sht-saved {
+  font-size: 11px;
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+.ltx-submit-sht-saved.is-ok {
+  color: var(--green-text);
+}
+.ltx-submit-sht-saved.is-err {
+  color: var(--red-text, #f87171);
+}
+.ltx-fh-modal-card {
+  width: min(92vw, 860px);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+}
+.ltx-fh-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  overflow: hidden;
+}
+.ltx-fh-add-row,
+.ltx-fh-filter-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.ltx-fh-add-row input,
+.ltx-fh-filter-row input {
+  flex: 1 1 200px;
+  min-width: 150px;
+}
+.ltx-fh-list {
+  flex: 1 1 auto;
+  min-height: 200px;
+  max-height: 46vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-right: 2px;
+}
+.ltx-fh-row {
+  display: grid;
+  grid-template-columns: minmax(115px, auto) 118px 1fr 94px auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-inset);
+  font-size: 12px;
+}
+.ltx-fh-code {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+.ltx-fh-detail {
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.ltx-fh-time {
+  color: var(--text-faint);
+  font-family: var(--mono);
+  font-size: 11px;
+  text-align: right;
+  white-space: nowrap;
+}
+.ltx-fh-ops {
+  text-align: right;
+}

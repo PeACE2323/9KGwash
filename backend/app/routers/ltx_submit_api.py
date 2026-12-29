@@ -111,14 +111,19 @@ def save_config():
 
     mount_dir = cd2_client.resolve_mount_dir(app_config.mount_base_path(), res.get("CD2_OFFLINE_DIR") or "")
     min_sz = f"{res['MIN_SIZE_GB']:g}GB" if res.get("MIN_SIZE_GB") else "不限"
+    bot_to = f"{res['BOT_REPLY_TIMEOUT']}s" if res.get("BOT_REPLY_TIMEOUT") else "不限"
+    off_to = f"{res['OFFLINE_WAIT_SECONDS']}s" if res.get("OFFLINE_WAIT_SECONDS") else "不限"
+    max_lk = f"{res['JAVDB_MAX_LINKS']}条" if res.get("JAVDB_MAX_LINKS") else "不限"
+    day_lim = f"{res['DAILY_LIMIT']}" if res.get("DAILY_LIMIT") else "不限"
+    off_lim = f"{res['DAILY_OFFLINE_LIMIT']}" if res.get("DAILY_OFFLINE_LIMIT") else "不限"
+    gap_txt = f"{res['SUBMIT_GAP_SEC']}s" if res.get("SUBMIT_GAP_SEC") else "不限"
     logger.info(
         f"📮 [投稿] 配置已保存：模式={'全自动' if res.get('SUBMIT_MODE') == 'auto' else '手动'}，"
         f"定时={'启用' if res.get('ENABLED') else '关闭'}，"
         f"演练={'是' if res.get('DRY_RUN') else '否'}，"
-        f"Bot超时={res.get('BOT_REPLY_TIMEOUT')}s，"
-        f"最大获取链接={res.get('JAVDB_MAX_LINKS')}，"
-        f"最小体积={min_sz}，"
-        f"每日离线上限={res.get('DAILY_OFFLINE_LIMIT') or '不限'}，"
+        f"Bot超时={bot_to}，离线等待={off_to}，"
+        f"最大获取链接={max_lk}，最小体积={min_sz}，"
+        f"投稿间隔={gap_txt}，每日投稿上限={day_lim}，每日离线上限={off_lim}，"
         f"CD2离线目录={res.get('CD2_OFFLINE_DIR') or '未设置'}，"
         f"代理={ltx_submit_store.mask_proxy_url(res.get('PROXY_URL') or '') or '无'}。"
     )
@@ -149,6 +154,7 @@ def status():
             "dry_run": bool(cfg.get("DRY_RUN", True)),
             "submit_mode": str(cfg.get("SUBMIT_MODE") or "manual"),
             "enabled": bool(cfg.get("ENABLED", False)),
+            "sehuatang_base": str(cfg.get("SEHUATANG_BASE") or "https://www.sehuatang.net"),
             "cd2_configured": bool(
                 cfg.get("CD2_BASE")
                 and cfg.get("CD2_OFFLINE_DIR")
@@ -370,6 +376,28 @@ def search_sehuatang(item_id: str):
     return jsonify({"ok": bool(res.get("ok")), "result": res, "item": updated, "error": res.get("error") or ""})
 
 
+@bp.route("/items/<item_id>/sehuatang_url", methods=["POST"])
+def save_sehuatang_url(item_id: str):
+    item = ltx_submit_store.get_item(item_id)
+    if not item:
+        return jsonify({"ok": False, "error": "条目不存在"}), 404
+    data = request.get_json(silent=True) or {}
+    sht_url = str(data.get("sehuatang_url") or "").strip()[:500]
+    old_url = str(item.get("sehuatang_url") or "").strip()
+    update_fields: dict = {
+        "sehuatang_url": sht_url,
+        "decision": {"sehuatang_url": sht_url},
+    }
+    if sht_url != old_url:
+        update_fields["sehuatang_title"] = ""
+    if sht_url and "色花堂" in str(item.get("error") or ""):
+        update_fields["error"] = ""
+    updated = ltx_submit_store.update_item(item_id, **update_fields)
+    fh = item.get("fanhao") or item_id[:8]
+    logger.info(f"📮 [投稿] {fh} 已手动保存色花堂帖子链接：{sht_url or '(已清空)'}")
+    return jsonify({"ok": True, "item": updated, "sehuatang_url": sht_url})
+
+
 @bp.route("/items/<item_id>/decide", methods=["POST"])
 def decide(item_id: str):
     item = ltx_submit_store.get_item(item_id)
@@ -391,10 +419,14 @@ def decide(item_id: str):
     custom_wm = str(data.get("custom_watermark") or "").strip()[:60]
     sht_url = str(data.get("sehuatang_url") or prev_dec.get("sehuatang_url") or item.get("sehuatang_url") or "").strip()
 
+    now_ts = __import__("time").time()
+    fh_label = item.get("fanhao") or item_id[:8]
     if action == "submit_none":
         updated = ltx_submit_store.update_item(
             item_id,
             status="queued_submit",
+            priority=1,
+            queued_at=now_ts,
             decision={
                 "source": "repost",
                 "watermark": "none",
@@ -411,6 +443,7 @@ def decide(item_id: str):
             error="",
         )
         ltx_submit_store.remove_frames_dir(item_id)
+        logger.info(f"📮 [投稿] {fh_label} 人工审核通过（无水印），已插队加入投稿队列。")
         ltx_submit_pipeline.wake_worker()
     elif action == "submit_custom":
         if not custom_wm:
@@ -418,6 +451,8 @@ def decide(item_id: str):
         updated = ltx_submit_store.update_item(
             item_id,
             status="queued_submit",
+            priority=1,
+            queued_at=now_ts,
             decision={
                 "source": "repost",
                 "watermark": "custom",
@@ -434,6 +469,7 @@ def decide(item_id: str):
             error="",
         )
         ltx_submit_store.remove_frames_dir(item_id)
+        logger.info(f"📮 [投稿] {fh_label} 人工审核通过（自定义水印={custom_wm}），已插队加入投稿队列。")
         ltx_submit_pipeline.wake_worker()
     elif action == "submit_98t":
         sht_title = str(item.get("sehuatang_title") or "")
@@ -453,6 +489,8 @@ def decide(item_id: str):
         updated = ltx_submit_store.update_item(
             item_id,
             status="queued_submit",
+            priority=1,
+            queued_at=now_ts,
             sehuatang_url=sht_url,
             sehuatang_title=sht_title,
             sehuatang_info=sht_info,
@@ -472,6 +510,7 @@ def decide(item_id: str):
             error="",
         )
         ltx_submit_store.remove_frames_dir(item_id)
+        logger.info(f"📮 [投稿] {fh_label} 人工审核通过（98T色花堂），已插队加入投稿队列。")
         ltx_submit_pipeline.wake_worker()
     elif action == "skip_98t":
         updated = ltx_submit_store.update_item(
@@ -577,6 +616,50 @@ def remove(item_id: str):
             "fanhao_stats": ltx_submit_store.fanhao_stats(),
         }
     )
+
+
+# ---------------------------------------------------------------------------
+# 已记录番号管理（仅投稿成功 / 已存在资源 / 手动标记）
+# ---------------------------------------------------------------------------
+@bp.route("/fanhao_records", methods=["GET"])
+def get_fanhao_records():
+    q = request.args.get("q", "")
+    reason_type = request.args.get("reason_type", "")
+    try:
+        page = int(request.args.get("page", 1))
+    except (TypeError, ValueError):
+        page = 1
+    try:
+        page_size = int(request.args.get("page_size", 50))
+    except (TypeError, ValueError):
+        page_size = 50
+    data = ltx_submit_store.list_fanhao_records(search=q, reason_type=reason_type, page=page, page_size=page_size)
+    return jsonify({"ok": True, **data})
+
+
+@bp.route("/fanhao_records", methods=["POST"])
+def add_fanhao_records():
+    data = request.get_json(silent=True) or {}
+    raw = data.get("fanhao")
+    if raw is None:
+        raw = data.get("codes") or ""
+    detail = str(data.get("detail") or "").strip()
+    res = ltx_submit_store.add_manual_fanhao_records(raw, detail=detail)
+    if res["count"] == 0:
+        return jsonify({"ok": False, "error": "请输入至少一个有效的番号"}), 400
+    logger.info(
+        f"📮 [投稿] 手动标记番号：新增 {len(res['added'])} 个，更新 {len(res['updated'])} 个（备注：{detail or '用户手动标记'}）。"
+    )
+    return jsonify({"ok": True, **res})
+
+
+@bp.route("/fanhao_records/<fanhao>", methods=["DELETE"])
+def delete_fanhao_record(fanhao: str):
+    ok, stats = ltx_submit_store.delete_fanhao_record(fanhao)
+    if not ok:
+        return jsonify({"ok": False, "error": f"未找到番号记录：{fanhao}"}), 404
+    logger.info(f"📮 [投稿] 已手动剔除番号记录：{ltx_submit_store.norm_fanhao(fanhao)}")
+    return jsonify({"ok": True, "stats": stats})
 
 
 # ---------------------------------------------------------------------------

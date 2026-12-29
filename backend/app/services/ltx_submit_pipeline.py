@@ -108,9 +108,9 @@ def _cd2_ready(cfg: dict) -> bool:
 
 
 def _process_submit(item: dict, cfg: dict) -> bool:
-    daily_limit = int(cfg.get("DAILY_LIMIT") or 30)
-    if ltx_submit_store.daily_submitted_count() >= daily_limit:
-        _set_runtime(action=f"已达今日上限（{daily_limit}）", current_id="", current_fanhao="")
+    limit_hit, submitted_cnt, daily_limit = ltx_submit_store.is_daily_limit_reached(cfg)
+    if limit_hit:
+        _set_runtime(action=f"已达今日上限（{submitted_cnt}/{daily_limit}）", current_id="", current_fanhao="")
         return False
 
     gap = int(cfg.get("SUBMIT_GAP_SEC") or 0)
@@ -125,10 +125,19 @@ def _process_submit(item: dict, cfg: dict) -> bool:
 
     iid = item["id"]
     fh = item.get("fanhao") or iid[:8]
+    dec = item.get("decision") or {}
+    is_prio = int(item.get("priority") or 0) > 0
     ltx_submit_store.update_item(iid, status="submitting", error="")
-    _set_runtime(action=f"正在投稿 {fh}", current_id=iid, current_fanhao=fh)
+    _set_runtime(action=f"正在投稿 {fh}{'（插队）' if is_prio else ''}", current_id=iid, current_fanhao=fh)
+    logger.info(
+        f"📮 [投稿] {fh} 开始投稿（{'插队优先' if is_prio else '普通队列'}，"
+        f"来源={dec.get('source') or 'repost'}，水印={dec.get('watermark') or 'none'}，"
+        f"字幕={dec.get('sub_type') or 'none'}，4K={bool(dec.get('is_4k'))}，60帧={bool(dec.get('is_60fps'))}）。"
+    )
 
+    t0 = time.monotonic()
     res = tg_submitter.submit_item_with_bot(item, cfg)
+    elapsed = time.monotonic() - t0
     _set_runtime(last_submit_at=time.time())
     if res.get("ok") and res.get("status") == "submitted":
         ltx_submit_store.update_item(
@@ -138,16 +147,17 @@ def _process_submit(item: dict, cfg: dict) -> bool:
             bot_reply=res.get("bot_reply") or "",
             frames=[],
             corners=[],
+            priority=0,
             error="",
         )
         ltx_submit_store.remove_frames_dir(iid)
         new_cnt = ltx_submit_store.inc_daily_submitted()
         logger.info(
-            f"📮 [投稿] {fh} 投稿完成（{'Dry Run' if res.get('dry_run') else '实弹'}"
-            f"{'、已点击立即发布' if res.get('published_immediately') else ''}）。"
+            f"📮 [投稿] {fh} 投稿完成（耗时 {elapsed:.1f}s，{'Dry Run' if res.get('dry_run') else '实弹'}"
+            f"{'、已点击立即发布' if res.get('published_immediately') else ''}，今日 {new_cnt}/{'不限' if daily_limit <= 0 else daily_limit}）。"
         )
         is_auto = str(cfg.get("SUBMIT_MODE") or "manual").strip().lower() == "auto"
-        if is_auto and new_cnt >= daily_limit:
+        if is_auto and daily_limit > 0 and new_cnt >= daily_limit:
             today = time.strftime("%Y-%m-%d")
             _set_runtime(
                 action=f"已达今日上限（{new_cnt}/{daily_limit}），自动投稿已停止",
@@ -164,33 +174,36 @@ def _process_submit(item: dict, cfg: dict) -> bool:
             status="skipped_dup",
             frames=[],
             corners=[],
+            priority=0,
             error=res.get("reason") or "已被他人抢投",
             bot_reply=res.get("bot_reply") or "",
         )
         ltx_submit_store.remove_frames_dir(iid)
-        logger.info(f"📮 [投稿] {fh} 投稿前二次查重跳过：{res.get('reason')}")
+        logger.info(f"📮 [投稿] {fh} 投稿前二次查重跳过（耗时 {elapsed:.1f}s）：{res.get('reason')}")
     elif res.get("status") == "skipped_98t":
         ltx_submit_store.update_item(
             iid,
             status="skipped_98t",
             frames=[],
             corners=[],
+            priority=0,
             error=res.get("reason") or "98T 帖子不符合投稿要求",
             bot_reply=res.get("bot_reply") or "",
         )
         ltx_submit_store.remove_frames_dir(iid)
-        logger.info(f"📮 [投稿] {fh} 98T 来源不符合要求，已跳过并继续下一条：{res.get('reason')}")
+        logger.info(f"📮 [投稿] {fh} 98T 来源不符合要求（耗时 {elapsed:.1f}s），已跳过并继续下一条：{res.get('reason')}")
     else:
         ltx_submit_store.update_item(
             iid,
             status="failed",
             frames=[],
             corners=[],
+            priority=0,
             error=res.get("reason") or "投稿失败",
             bot_reply=res.get("bot_reply") or "",
         )
         ltx_submit_store.remove_frames_dir(iid)
-        logger.warning(f"📮 [投稿] {fh} 投稿失败：{res.get('reason')}")
+        logger.warning(f"📮 [投稿] {fh} 投稿失败（耗时 {elapsed:.1f}s）：{res.get('reason')}")
     return True
 
 
@@ -199,14 +212,17 @@ def _process_check(item: dict, cfg: dict) -> bool:
     fh = item.get("fanhao") or iid[:8]
     ltx_submit_store.update_item(iid, status="checking", error="")
     _set_runtime(action=f"正在查重 {fh}", current_id=iid, current_fanhao=fh)
+    logger.info(f"📮 [投稿] {fh} 开始向 Bot 查重（id={iid[:12]}，文件={item.get('filename') or '-'}）。")
 
+    t0 = time.monotonic()
     res = tg_submitter.check_item_with_bot(item, cfg)
+    elapsed = time.monotonic() - t0
     if res.get("risk"):
         ltx_submit_store.update_item(iid, status="collected", error=res["risk"], bot_reply=res.get("bot_reply") or "")
         return False
     if not res.get("ok"):
         ltx_submit_store.update_item(iid, status="failed", error=res.get("reason") or "查重失败", bot_reply=res.get("bot_reply") or "")
-        logger.warning(f"📮 [投稿] {fh} 查重失败：{res.get('reason') or '查重失败'}")
+        logger.warning(f"📮 [投稿] {fh} 查重失败（耗时 {elapsed:.1f}s）：{res.get('reason') or '查重失败'}")
         return True
     if res.get("can_submit"):
         ltx_submit_store.update_item(
@@ -217,7 +233,9 @@ def _process_check(item: dict, cfg: dict) -> bool:
             bot_check_submit_btn=str(res.get("check_submit_btn") or ""),
             error="",
         )
-        logger.info(f"📮 [投稿] {fh} 查重通过，加入 CD2 离线抽帧队列。")
+        logger.info(
+            f"📮 [投稿] {fh} 查重通过（耗时 {elapsed:.1f}s，msg_id={res.get('check_msg_id') or 0}），加入 CD2 离线抽帧队列。"
+        )
     else:
         reason = res.get("reason") or "查重未通过"
         ltx_submit_store.update_item(
@@ -237,7 +255,7 @@ def _process_check(item: dict, cfg: dict) -> bool:
             )
             if sib_skipped:
                 logger.info(f"📮 [投稿] {fh} 已收录，联动跳过同影片其余 {sib_skipped} 条待查重链接。")
-        logger.info(f"📮 [投稿] {fh} 查重跳过：{reason}")
+        logger.info(f"📮 [投稿] {fh} 查重跳过（耗时 {elapsed:.1f}s）：{reason}")
     return True
 
 
@@ -265,6 +283,7 @@ def _process_preview(item: dict, cfg: dict) -> bool:
     try:
         ed2k_opt = javdb_crawler.optimize_ed2k(item.get("ed2k") or "")
         cli = cd2_client.client_from_config(cfg)
+        logger.info(f"📮 [投稿] {fh} 提交 CD2 离线任务：目录={off_dir}，本地挂载={local_dir}，文件={item.get('filename') or '-'}。")
         add_res = cli.add_offline_files(ed2k_opt, off_dir, check_after_secs=5)
         if not add_res.get("success"):
             ltx_submit_store.update_item(
@@ -272,6 +291,7 @@ def _process_preview(item: dict, cfg: dict) -> bool:
                 status="failed",
                 error=f"CD2 提交离线失败：{add_res.get('error_message') or '未知错误'}",
             )
+            logger.warning(f"📮 [投稿] {fh} CD2 提交离线失败：{add_res.get('error_message') or '未知错误'}")
             return True
 
         new_offlined = ltx_submit_store.inc_daily_offlined()
@@ -284,7 +304,8 @@ def _process_preview(item: dict, cfg: dict) -> bool:
                 f"📮 [投稿] 已达今日离线上限（{new_offlined}/{offline_limit}），离线抽帧与巡检已自动停止，次日自动恢复（或调高上限保存后继续）。"
             )
 
-        wait_sec = int(cfg.get("OFFLINE_WAIT_SECONDS") or 180)
+        raw_wait = cfg.get("OFFLINE_WAIT_SECONDS")
+        wait_sec = 180 if raw_wait is None else int(raw_wait)
         local_file, ferr = frame_probe.find_offline_file(
             local_dir=local_dir,
             expected_filename=item.get("filename") or "",
@@ -294,12 +315,22 @@ def _process_preview(item: dict, cfg: dict) -> bool:
             client=cli,
             cd2_offline_dir=off_dir,
             ed2k_url=ed2k_opt,
+            stop_event=_stop_event,
         )
         if ferr or not local_file:
             ltx_submit_store.update_item(iid, status="failed", error=ferr or "未找到离线完成文件")
+            logger.warning(f"📮 [投稿] {fh} 未找到离线文件：{ferr or '未找到离线完成文件'}")
             return True
 
-        probe, _perr = frame_probe.probe_video(local_file)
+        logger.info(f"📮 [投稿] {fh} 已定位离线文件：{local_file}")
+        probe, perr = frame_probe.probe_video(local_file)
+        if perr:
+            logger.warning(f"📮 [投稿] {fh} ffprobe 探测异常（继续尝试抽帧）：{perr}")
+        else:
+            logger.info(
+                f"📮 [投稿] {fh} ffprobe 结果：{probe.get('width')}x{probe.get('height')}@{probe.get('fps')}fps，"
+                f"时长={probe.get('duration')}s，4K={probe.get('is_4k')}，60帧={probe.get('is_60fps')}，软中字={probe.get('has_cn_sub_stream')}。"
+            )
         out_dir = os.path.join(ltx_submit_store.SUBMIT_FRAMES_DIR, iid)
         frames, corners, xerr = frame_probe.extract_frames(
             local_file,
@@ -343,6 +374,8 @@ def _process_preview(item: dict, cfg: dict) -> bool:
                     ltx_submit_store.update_item(
                         iid,
                         status="queued_submit",
+                        priority=0,
+                        queued_at=time.time(),
                         frames=[],
                         corners=[],
                         probe=probe,
@@ -433,6 +466,8 @@ def _process_preview(item: dict, cfg: dict) -> bool:
                 ltx_submit_store.update_item(
                     iid,
                     status="queued_submit",
+                    priority=0,
+                    queued_at=time.time(),
                     frames=[],
                     corners=[],
                     probe=probe,
@@ -499,6 +534,7 @@ def _process_preview(item: dict, cfg: dict) -> bool:
             f"等待人工审核。{summary}"
         )
     except Exception as e:  # noqa: BLE001
+        logger.exception(f"📮 [投稿] {fh} 离线抽帧异常: {e}")
         ltx_submit_store.remove_frames_dir(iid)
         ltx_submit_store.update_item(iid, status="failed", frames=[], corners=[], error=f"离线抽帧异常: {e}")
     return True
@@ -632,7 +668,7 @@ def _worker_loop() -> None:
         try:
             did = _worker_tick()
         except Exception as e:  # noqa: BLE001
-            logger.error(f"📮 [投稿] Worker 异常: {e}")
+            logger.exception(f"📮 [投稿] Worker 异常: {e}")
         if not did:
             _wake_event.wait(3.0)
             _wake_event.clear()

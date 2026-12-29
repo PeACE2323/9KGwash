@@ -1332,11 +1332,26 @@ orphan_fdir = os.path.join(ltx_submit_store.SUBMIT_FRAMES_DIR, "CCCCCCCCCCCCCCCC
 os.makedirs(orphan_fdir, exist_ok=True)
 with open(os.path.join(orphan_fdir, "frame_0.jpg"), "wb") as f:
     f.write(b"\xff\xd8\xff\xe0ORPHAN")
-# 人工构造无 fanhao_records 的旧状态文件，验证启动回填
+# 人工构造无 fanhao_records 的旧状态文件，验证启动回填（仅 submitted/skipped_dup）并清理非法脏记录
 import json as _json
 with open(ltx_submit_store.SUBMIT_STATE_FILE, "r", encoding="utf-8") as f:
     _raw_st = _json.load(f)
-_raw_st.pop("fanhao_records", None)
+_raw_st["fanhao_records"] = {
+    "DIRTY-001": {"fanhao": "DIRTY-001", "status": "failed", "has_resource": True},
+}
+_raw_st["items"]["E1" * 16] = {
+    "id": "E1" * 16,
+    "fanhao": "OK-001",
+    "status": "submitted",
+    "updated_at": 1700000001.0,
+}
+_raw_st["items"]["E2" * 16] = {
+    "id": "E2" * 16,
+    "fanhao": "DUP-001",
+    "status": "skipped_dup",
+    "error": "查重命中：已收录",
+    "updated_at": 1700000002.0,
+}
 with open(ltx_submit_store.SUBMIT_STATE_FILE, "w", encoding="utf-8") as f:
     _json.dump(_raw_st, f, ensure_ascii=False)
 ltx_submit_store.reset_store()
@@ -1347,7 +1362,16 @@ check(
     not rec_item.get("frames") and not os.path.exists(legacy_fdir) and not os.path.exists(orphan_fdir),
     (rec_item.get("frames"), os.path.exists(legacy_fdir), os.path.exists(orphan_fdir)),
 )
-check("重启自动回填历史番号记录 fanhao_records", ltx_submit_store.is_fanhao_acquired("test-001"), ltx_submit_store.fanhao_stats())
+check(
+    "重启自动回填 submitted/skipped_dup 并清理 failed 脏记录",
+    ltx_submit_store.is_fanhao_acquired("OK-001")
+    and ltx_submit_store.is_fanhao_acquired("DUP-001")
+    and not ltx_submit_store.is_fanhao_acquired("TEST-001")
+    and not ltx_submit_store.is_fanhao_acquired("DIRTY-001"),
+    ltx_submit_store.fanhao_stats(),
+)
+ltx_submit_store.delete_item("E1" * 16, clear_fanhao=True)
+ltx_submit_store.delete_item("E2" * 16, clear_fanhao=True)
 
 # ===========================================================================
 print("\n=== F. Flask API 全量闭环与帧安全访问 ===")
@@ -1454,10 +1478,17 @@ check(
 r_items = client.get("/api/ltx/submit/items?status=queued")
 check("GET /api/ltx/submit/items 按排队筛选", r_items.status_code == 200 and (r_items.get_json() or {})["total"] == 1)
 
-# 验证 status 接口暴露 fanhao_stats
+# 验证 status 接口暴露 fanhao_stats（仅 submitted/exists/manual 三类，当前只有 failed 与 queued_submit 故 total==0）
 r_st = client.get("/api/ltx/submit/status")
 st_json = r_st.get_json() or {}
-check("GET /api/ltx/submit/status 包含 fanhao_stats", r_st.status_code == 200 and "fanhao_stats" in st_json and st_json["fanhao_stats"].get("total", 0) >= 1, st_json)
+_fs_chk = st_json.get("fanhao_stats") or {}
+check(
+    "GET /api/ltx/submit/status 包含 fanhao_stats",
+    r_st.status_code == 200
+    and set(("total", "submitted", "exists", "manual")).issubset(_fs_chk.keys())
+    and _fs_chk.get("total") == 0,
+    st_json,
+)
 
 # 验证清空接口：clear_fanhao=False 保留番号记录，JavDB 仍跳过
 ltx_submit_store.upsert_item(
@@ -2688,7 +2719,7 @@ js_main = open(os.path.join(BASE, "app", "static", "js", "app.js"), "r", encodin
 js_sub = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), "r", encoding="utf-8").read()
 css = open(os.path.join(BASE, "app", "static", "css", "app.css"), "r", encoding="utf-8").read()
 
-check("版本号已升至 9.41.0", BASE_VERSION == "9.41.0", BASE_VERSION)
+check("版本号已升至 9.42.0", BASE_VERSION == "9.42.0", BASE_VERSION)
 check("HTML 含 Bot 超时、最大获取链接数与色花堂配置", 'id="ltxs-bot-timeout"' in html and 'id="ltxs-javdb-max-links"' in html and 'id="ltxs-sht-base"' in html and 'id="ltxs-sht-cookie"' in html and 'id="ltxs-sht-test-btn"' in html and 'id="ltxs-javdb-pages"' not in html)
 check("ltx_submit.js 含新配置与色花堂审图控件", "BOT_REPLY_TIMEOUT" in js_sub and "JAVDB_MAX_LINKS" in js_sub and "SEHUATANG_COOKIE" in js_sub and "submit_98t" in js_sub and "js-copy-ed2k" in js_sub and "js-sub-type" in js_sub and "js-sht-url" in js_sub)
 check("HTML 含每日离线上限输入框与徽章", 'id="ltxs-daily-offline-limit"' in html and 'id="ltxs-offline-daily-badge"' in html)
@@ -2698,12 +2729,122 @@ check("ltx_submit.js 含 MIN_SIZE_GB 读写", "MIN_SIZE_GB" in js_sub and "ltxs-
 check("HTML 保持恰有 3 个 class=\"progress\"", html.count('class="progress"') == 3, html.count('class="progress"'))
 check("HTML 含频道投稿子页签与面板", 'data-ltx-tab="submit"' in html and 'data-ltx-pane="submit"' in html)
 check("HTML 频道投稿队列含 card-fill、清空按钮与弹窗选项", "ltx-submit-queue-card" in html and 'id="ltxs-clear-btn"' in html and 'id="ltxs-clear-modal"' in html and 'id="ltxs-clear-fanhao"' in html and 'id="ltxs-fanhao-badge"' in html)
+check("HTML 含已记录番号管理弹窗与按钮", 'id="ltxs-fanhao-modal"' in html and 'id="ltxs-fanhao-manage-btn"' in html and 'id="ltxs-fh-add-btn"' in html and 'id="ltxs-fh-search"' in html)
+check("HTML 投稿配置所有数字输入框 min=0", all(tok in html for tok in ('id="ltxs-bot-timeout" min="0"', 'id="ltxs-offline-wait" min="0"', 'id="ltxs-javdb-max-links" min="0"', 'id="ltxs-daily-limit" min="0"', 'id="ltxs-daily-offline-limit" min="0"')))
+check("ltx_submit.js 含搜98堂新开标签页、输入即保存、插队标签与番号管理弹窗", 'target="_blank"' in js_sub and "buildSehuatangSearchUrl" in js_sub and "/sehuatang_url" in js_sub and "is-priority" in js_sub and "/api/ltx/submit/fanhao_records" in js_sub and "numVal(" in js_sub)
 check("HTML 日志标签含独立频道投稿按钮", 'data-cat="submit"' in html)
 check("HTML 投稿配置含模式选择与 VLM 配置", 'id="ltxs-submit-mode"' in html and 'id="ltxs-vlm-base"' in html and 'id="ltxs-inspector-test-btn"' in html)
 check("HTML 引入 ltx_submit.js", "js/ltx_submit.js" in html)
 check("app.js switchLtxTab 支持 submit", 'name === "submit"' in js_main and "window.LtxSubmit" in js_main)
 check("CSS 含频道投稿撑满布局、搜索框修复与高密度列表样式", ".ltx-submit-grid" in css and ".ltx-submit-card" in css and ".ltx-submit-list" in css and ".ltx-submit-row" in css and ".ltx-search-wrap .ltx-search" in css and '.ltx-pane[data-ltx-pane="submit"]' in css)
 check("ltx_submit.js 含列表渲染、删除按钮、停止巡检与清空番号记录逻辑", "renderListRow" in js_sub and "clear_fanhao" in js_sub and "/api/ltx/submit/items/clear" in js_sub and "/api/ltx/submit/crawl/stop" in js_sub and "停止巡检" in js_sub)
+
+# ===========================================================================
+print("\n=== H. v9.42.0 六项增强专项回归 ===")
+# 1) 「24 小时」防误熔断 + _trip_circuit 详细原因
+check("仅适用于发布超过 24 小时的非新资源 不误熔断", tg_submitter.detect_risk_or_ban("⚠️ 仅适用于发布超过 24 小时的非新资源，暂时无法立即发布。") == "")
+check("核对投稿番号标题含 24 小时 不误熔断", tg_submitter.detect_risk_or_ban("📋 核对投稿番号\n来源：色花堂\n番号: TEST-001\n影片: 24 小时密着") == "")
+check("账号已被限制 24 小时 正确命中熔断", bool(tg_submitter.detect_risk_or_ban("❌ 您的账号已被限制 24 小时，请稍后再试。")))
+ltx_submit_store.set_paused(False, "")
+_full_risk = tg_submitter._trip_circuit("命中限制", stage="ED2K查重", fanhao="RISK-001", raw_text="账号已被限制 24 小时", buttons=["返回"])  # noqa: SLF001
+_p_on, _p_reason = ltx_submit_store.is_paused()
+check("_trip_circuit 写入步骤、番号与 Bot 原文", _p_on and "ED2K查重" in _p_reason and "RISK-001" in _p_reason and "账号已被限制 24 小时" in _p_reason and _full_risk == _p_reason, _p_reason)
+ltx_submit_store.set_paused(False, "")
+
+# 2) 已记录番号仅 3 类 + GET/POST/DELETE API
+ltx_submit_store.clear_state()
+ltx_submit_store.upsert_item("A0" * 16, fanhao="FH-COL", status="collected")
+ltx_submit_store.upsert_item("A1" * 16, fanhao="FH-FAIL", status="failed", error="err")
+ltx_submit_store.upsert_item("A2" * 16, fanhao="FH-98T", status="skipped_98t")
+ltx_submit_store.upsert_item("A3" * 16, fanhao="FH-IGN", status="ignored")
+ltx_submit_store.upsert_item("A4" * 16, fanhao="FH-SUB", status="submitted")
+ltx_submit_store.upsert_item("A5" * 16, fanhao="FH-DUP", status="skipped_dup", javdb_id="JdDup", error="频道已收录")
+check(
+    "fanhao_records 仅记录 submitted 与 skipped_dup",
+    ltx_submit_store.is_fanhao_acquired("FH-SUB")
+    and ltx_submit_store.is_fanhao_acquired("FH-DUP")
+    and not ltx_submit_store.is_fanhao_acquired("FH-COL")
+    and not ltx_submit_store.is_fanhao_acquired("FH-FAIL")
+    and not ltx_submit_store.is_fanhao_acquired("FH-98T")
+    and not ltx_submit_store.is_fanhao_acquired("FH-IGN"),
+    ltx_submit_store.fanhao_stats(),
+)
+_r_fh_add = client.post("/api/ltx/submit/fanhao_records", json={"fanhao": "MAN-001, man-002", "detail": "已手动投过"})
+check("POST /api/ltx/submit/fanhao_records 批量手动标记", _r_fh_add.status_code == 200 and (_r_fh_add.get_json() or {}).get("count") == 2, _r_fh_add.get_json())
+_r_fh_list = client.get("/api/ltx/submit/fanhao_records?reason_type=manual&q=MAN-001")
+_fh_list_j = _r_fh_list.get_json() or {}
+check(
+    "GET /api/ltx/submit/fanhao_records 搜索与原因筛选",
+    _r_fh_list.status_code == 200
+    and _fh_list_j.get("total") == 1
+    and _fh_list_j["records"][0]["reason_label"] == "手动标记"
+    and _fh_list_j["records"][0]["reason_detail"] == "已手动投过",
+    _fh_list_j,
+)
+ltx_submit_store.mark_javdb_seen("JdDup")
+_r_fh_del = client.delete("/api/ltx/submit/fanhao_records/FH-DUP")
+check(
+    "DELETE /api/ltx/submit/fanhao_records/<fh> 剔除并清理 seen_javdb",
+    _r_fh_del.status_code == 200 and not ltx_submit_store.is_fanhao_acquired("FH-DUP") and not ltx_submit_store.is_javdb_seen("JdDup"),
+    _r_fh_del.get_json(),
+)
+
+# 3) 色花堂链接手动输入即保存 + status 返回 sehuatang_base
+_sht_save_id = "B1" * 16
+ltx_submit_store.upsert_item(_sht_save_id, fanhao="SHT-999", status="ready_review", error="色花堂未找到")
+_r_sht_save = client.post(f"/api/ltx/submit/items/{_sht_save_id}/sehuatang_url", json={"sehuatang_url": "https://www.sehuatang.net/forum.php?mod=viewthread&tid=12345"})
+_sht_saved_it = (_r_sht_save.get_json() or {}).get("item") or {}
+check(
+    "POST sehuatang_url 即时保存并清空旧色花堂错误",
+    _r_sht_save.status_code == 200
+    and _sht_saved_it.get("sehuatang_url") == "https://www.sehuatang.net/forum.php?mod=viewthread&tid=12345"
+    and _sht_saved_it.get("error") == "",
+    _sht_saved_it,
+)
+_r_st_base = client.get("/api/ltx/submit/status")
+check("GET /api/ltx/submit/status 包含 sehuatang_base", bool((_r_st_base.get_json() or {}).get("sehuatang_base")))
+
+# 4) 待审核投稿插队模式
+ltx_submit_store.clear_state()
+ltx_submit_store.upsert_item("C0" * 16, fanhao="AUTO-1", status="queued_submit", priority=0, queued_at=100.0)
+ltx_submit_store.upsert_item("C1" * 16, fanhao="REV-1", status="ready_review", javdb_url="https://javdb.com/v/R1", ed2k="ed2k://|file|REV-1.mp4|1000|" + "C1" * 16 + "|/")
+ltx_submit_store.upsert_item("C2" * 16, fanhao="REV-2", status="ready_review", javdb_url="https://javdb.com/v/R2", ed2k="ed2k://|file|REV-2.mp4|1000|" + "C2" * 16 + "|/")
+client.post(f"/api/ltx/submit/items/{'C1' * 16}/decide", json={"action": "submit_none"})
+client.post(f"/api/ltx/submit/items/{'C2' * 16}/decide", json={"action": "submit_none"})
+_p1 = ltx_submit_store.pop_next_by_status("queued_submit")
+check("待审核提交插队优先于普通队列", bool(_p1 and _p1["fanhao"] == "REV-1" and int(_p1.get("priority") or 0) == 1), _p1)
+ltx_submit_store.update_item("C1" * 16, status="submitted")
+_p2 = ltx_submit_store.pop_next_by_status("queued_submit")
+check("多条插队按先后顺序执行", bool(_p2 and _p2["fanhao"] == "REV-2"), _p2)
+ltx_submit_store.update_item("C2" * 16, status="submitted")
+_p3 = ltx_submit_store.pop_next_by_status("queued_submit")
+check("插队清空后恢复普通队列", bool(_p3 and _p3["fanhao"] == "AUTO-1"), _p3)
+
+# 5) 所有数字配置 0 = 不限制
+_zero_cfg = ltx_submit_store.normalize_submit_config({
+    "BOT_REPLY_TIMEOUT": 0,
+    "OFFLINE_WAIT_SECONDS": 0,
+    "JAVDB_MAX_LINKS": 0,
+    "MIN_SIZE_GB": 0,
+    "STEP_DELAY_MIN": 0,
+    "STEP_DELAY_MAX": 0,
+    "SUBMIT_GAP_SEC": 0,
+    "DAILY_LIMIT": 0,
+    "DAILY_OFFLINE_LIMIT": 0,
+})
+check(
+    "所有数字配置项 0 均保留为 0",
+    all(_zero_cfg[k] == 0 for k in (
+        "BOT_REPLY_TIMEOUT", "OFFLINE_WAIT_SECONDS", "JAVDB_MAX_LINKS",
+        "MIN_SIZE_GB", "STEP_DELAY_MIN", "STEP_DELAY_MAX",
+        "SUBMIT_GAP_SEC", "DAILY_LIMIT", "DAILY_OFFLINE_LIMIT",
+    )),
+    _zero_cfg,
+)
+check("DAILY_LIMIT=0 时不触发每日上限", ltx_submit_store.is_daily_limit_reached(_zero_cfg)[0] is False)
+check("BOT_REPLY_TIMEOUT=0 时 _resolve_bot_timeout 返回 0.0", tg_submitter._resolve_bot_timeout(_zero_cfg) == 0.0)  # noqa: SLF001
+_zero_sess = javdb_crawler.JavDBCrawlSession(_zero_cfg, session=_MockSkipSess())
+check("JAVDB_MAX_LINKS=0 时 JavDBCrawlSession.max_links 为 0", _zero_sess.max_links == 0)
 
 node_bin = shutil.which("node") or r"C:\Users\zhang\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
 if node_bin and (os.path.exists(node_bin) or shutil.which(node_bin)):
