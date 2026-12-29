@@ -793,7 +793,13 @@ def section_h():
     # 气泡贴边换向，避免被左侧导航或视口边缘裁掉
     check("H25 气泡可换向", ".help-dot.tip-right::after" in css and ".help-dot.tip-left::after" in css)
     check("H26 气泡可下翻", ".help-dot.tip-below::after" in css)
-    check("H27 换向逻辑", "placeHelpTip" in js and "tip-right" in js and "tip-below" in js)
+    check(
+        "H27 换向逻辑",
+        "placeHelpTip" in js
+        and "help-tooltip" in js
+        and "has-help-portal" in js
+        and "dotRect.bottom + gap" in js,
+    )
     # 新的 avdb 板块多选优先级组件
     check(
         "H28 板块说明与刷新入口",

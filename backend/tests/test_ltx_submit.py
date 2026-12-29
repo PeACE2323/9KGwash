@@ -2739,7 +2739,7 @@ js_main = open(os.path.join(BASE, "app", "static", "js", "app.js"), "r", encodin
 js_sub = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), "r", encoding="utf-8").read()
 css = open(os.path.join(BASE, "app", "static", "css", "app.css"), "r", encoding="utf-8").read()
 
-check("版本号已升至 9.44.1", BASE_VERSION == "9.44.1", BASE_VERSION)
+check("版本号已升至 9.44.2", BASE_VERSION == "9.44.2", BASE_VERSION)
 check("HTML 含 Bot 超时、最大获取链接数与色花堂配置", 'id="ltxs-bot-timeout"' in html and 'id="ltxs-javdb-max-links"' in html and 'id="ltxs-sht-base"' in html and 'id="ltxs-sht-cookie"' in html and 'id="ltxs-sht-test-btn"' in html and 'id="ltxs-javdb-pages"' not in html)
 check("ltx_submit.js 含新配置与色花堂审图控件", "BOT_REPLY_TIMEOUT" in js_sub and "JAVDB_MAX_LINKS" in js_sub and "SEHUATANG_COOKIE" in js_sub and "submit_98t" in js_sub and "js-copy-ed2k" in js_sub and "js-sub-type" in js_sub and "js-sht-url" in js_sub)
 check("HTML 含每日离线上限输入框与徽章", 'id="ltxs-daily-offline-limit"' in html and 'id="ltxs-offline-daily-badge"' in html)
@@ -2872,6 +2872,174 @@ check("DAILY_LIMIT=0 时不触发每日上限", ltx_submit_store.is_daily_limit_
 check("BOT_REPLY_TIMEOUT=0 时 _resolve_bot_timeout 返回 0.0", tg_submitter._resolve_bot_timeout(_zero_cfg) == 0.0)  # noqa: SLF001
 _zero_sess = javdb_crawler.JavDBCrawlSession(_zero_cfg, session=_MockSkipSess())
 check("JAVDB_MAX_LINKS=0 时 JavDBCrawlSession.max_links 为 0", _zero_sess.max_links == 0)
+
+# 6) 9.44.2 手动提交与手动重试不受投稿配置限制（绕过 DAILY_LIMIT / DAILY_OFFLINE_LIMIT / SUBMIT_GAP_SEC）
+ltx_submit_store.clear_state()
+ltx_submit_store.save_submit_config({
+    "ENABLED": True,
+    "JAVDB_CRON": "",
+    "SUBMIT_MODE": "auto",
+    "DRY_RUN": True,
+    "TG_API_ID": "123",
+    "TG_API_HASH": "hash",
+    "TG_BOT_USERNAME": "bot",
+    "CD2_BASE": "http://127.0.0.1:19798",
+    "CD2_OFFLINE_DIR": "/115open/tmp",
+    "CD2_TOKEN": "tok",
+    "DAILY_LIMIT": 1,
+    "DAILY_OFFLINE_LIMIT": 1,
+    "SUBMIT_GAP_SEC": 600,
+})
+ltx_submit_store.inc_daily_submitted()
+ltx_submit_store.inc_daily_offlined()
+import time as _time  # noqa: E402
+ltx_submit_pipeline._set_runtime(last_submit_at=_time.time())  # noqa: SLF001
+
+_man_events = []
+_orig_sub_m = tg_submitter.submit_item_with_bot
+_orig_chk_m = tg_submitter.check_item_with_bot
+_orig_tg_ready_m = ltx_submit_pipeline._tg_ready
+_orig_cd2_ready_m = ltx_submit_pipeline._cd2_ready
+_orig_cd2_cli_m = cd2_client.client_from_config
+_orig_find_m = frame_probe.find_offline_file
+_orig_probe_m = frame_probe.probe_video
+_orig_extract_m = frame_probe.extract_frames
+_orig_cleanup_m = frame_probe.cleanup_temp_file
+_orig_inspect_m = frame_inspector.inspect_item_frames
+try:
+    ltx_submit_pipeline._tg_ready = lambda _cfg: True
+    ltx_submit_pipeline._cd2_ready = lambda _cfg: True
+    tg_submitter.check_item_with_bot = lambda it, _cfg: (_man_events.append(("check", it["fanhao"])), {"ok": True, "can_submit": True, "bot_reply": "ok"})[1]
+    tg_submitter.submit_item_with_bot = lambda it, _cfg: (_man_events.append(("submit", it["fanhao"])), {"ok": True, "status": "submitted", "dry_run": True})[1]
+
+    class _MockManCD2:
+        def add_offline_files(self, *a, **kw):
+            return {"success": True}
+
+    cd2_client.client_from_config = lambda _cfg: _MockManCD2()
+    frame_probe.find_offline_file = lambda **kw: (os.path.join(MOUNT_DIR, "115open", "tmp", "v.mp4"), "")
+    frame_probe.probe_video = lambda _p: ({"width": 1920, "height": 1080, "fps": 30.0, "duration": 60.0, "is_4k": False, "is_60fps": False, "has_cn_sub_stream": False}, "")
+    frame_probe.extract_frames = lambda _p, _d, duration=0.0: (["frame_1.jpg"], ["corner_tl.jpg"], "")
+    frame_probe.cleanup_temp_file = lambda *a, **kw: (True, "local")
+    frame_inspector.inspect_item_frames = lambda *a, **kw: {"ok": True, "engine": "ocr", "has_98t_watermark": False, "has_other_watermark": False, "has_chinese_subtitle": False, "confidence": "high", "summary": "ok"}
+
+    # 自动条目在已达上限且冷却中仍被阻断
+    ltx_submit_store.upsert_item("E0" * 16, fanhao="AUTO-BLK", status="queued_submit", manual_override=False)
+    _t_auto_blk = ltx_submit_pipeline._worker_tick()
+    check("自动条目达 DAILY_LIMIT 与冷却时仍被阻断", _t_auto_blk is False and _man_events == [], (_t_auto_blk, _man_events))
+
+    # 手动审图 submit_none：绕过 DAILY_LIMIT 与 SUBMIT_GAP_SEC，完成后复位 manual_override
+    _m_id1 = "E1" * 16
+    ltx_submit_store.upsert_item(
+        _m_id1,
+        fanhao="MAN-SUB1",
+        status="ready_review",
+        javdb_url="https://javdb.com/v/M1",
+        ed2k="ed2k://|file|MAN-SUB1.mp4|1000|" + _m_id1 + "|/",
+    )
+    _r_m1 = client.post(f"/api/ltx/submit/items/{_m_id1}/decide", json={"action": "submit_none"})
+    _m1_after_dec = ltx_submit_store.get_item(_m_id1)
+    _t_m1 = ltx_submit_pipeline._worker_tick()
+    _m1_done = ltx_submit_store.get_item(_m_id1)
+    check(
+        "手动 submit_none 绕过 DAILY_LIMIT 与 SUBMIT_GAP_SEC 并复位 manual_override",
+        _r_m1.status_code == 200
+        and _m1_after_dec.get("manual_override") is True
+        and _t_m1 is True
+        and ("submit", "MAN-SUB1") in _man_events
+        and _m1_done.get("status") == "submitted"
+        and _m1_done.get("manual_override") is False,
+        (_m1_after_dec, _t_m1, _man_events, _m1_done),
+    )
+
+    # 手动审图 submit_98t：同样绕过限制
+    _m_id2 = "E2" * 16
+    ltx_submit_store.upsert_item(
+        _m_id2,
+        fanhao="MAN-98T",
+        status="ready_review",
+        sehuatang_url="https://www.sehuatang.net/forum.php?mod=viewthread&tid=55555",
+        ed2k="ed2k://|file|MAN-98T.mp4|1000|" + _m_id2 + "|/",
+    )
+    _r_m2 = client.post(f"/api/ltx/submit/items/{_m_id2}/decide", json={"action": "submit_98t"})
+    _t_m2 = ltx_submit_pipeline._worker_tick()
+    _m2_done = ltx_submit_store.get_item(_m_id2)
+    check(
+        "手动 submit_98t 绕过 DAILY_LIMIT 与 SUBMIT_GAP_SEC",
+        _r_m2.status_code == 200
+        and _t_m2 is True
+        and ("submit", "MAN-98T") in _man_events
+        and _m2_done.get("status") == "submitted"
+        and _m2_done.get("manual_override") is False,
+        (_t_m2, _man_events, _m2_done),
+    )
+
+    # 手动重试（直接回到 queued_submit）
+    _m_id3 = "E3" * 16
+    ltx_submit_store.upsert_item(
+        _m_id3,
+        fanhao="MAN-RTQ",
+        status="failed",
+        decision={"watermark": "none", "source": "repost"},
+        ed2k="ed2k://|file|MAN-RTQ.mp4|1000|" + _m_id3 + "|/",
+    )
+    _r_m3 = client.post(f"/api/ltx/submit/items/{_m_id3}/retry", json={})
+    _t_m3 = ltx_submit_pipeline._worker_tick()
+    _m3_done = ltx_submit_store.get_item(_m_id3)
+    check(
+        "手动 retry(queued_submit) 绕过 DAILY_LIMIT 与 SUBMIT_GAP_SEC",
+        _r_m3.status_code == 200
+        and _t_m3 is True
+        and ("submit", "MAN-RTQ") in _man_events
+        and _m3_done.get("status") == "submitted"
+        and _m3_done.get("manual_override") is False,
+        (_t_m3, _man_events, _m3_done),
+    )
+
+    # 手动重试全链路（collected -> need_preview -> queued_submit -> submitted），绕过 DAILY_OFFLINE_LIMIT + DAILY_LIMIT + SUBMIT_GAP_SEC
+    _man_events.clear()
+    _m_id4 = "E4" * 16
+    ltx_submit_store.upsert_item(
+        _m_id4,
+        fanhao="MAN-FULL",
+        status="failed",
+        ed2k="ed2k://|file|MAN-FULL.mp4|1000|" + _m_id4 + "|/",
+    )
+    _r_m4 = client.post(f"/api/ltx/submit/items/{_m_id4}/retry", json={"stage": "collected"})
+    _t4_1 = ltx_submit_pipeline._worker_tick()  # collected -> need_preview
+    _t4_2 = ltx_submit_pipeline._worker_tick()  # need_preview -> queued_submit
+    _t4_3 = ltx_submit_pipeline._worker_tick()  # queued_submit -> submitted
+    _m4_done = ltx_submit_store.get_item(_m_id4)
+    check(
+        "手动 retry(collected) 全链路绕过离线上限、投稿上限与冷却间隔",
+        _r_m4.status_code == 200
+        and _t4_1 is True
+        and _t4_2 is True
+        and _t4_3 is True
+        and _man_events == [("check", "MAN-FULL"), ("submit", "MAN-FULL")]
+        and _m4_done.get("status") == "submitted"
+        and _m4_done.get("manual_override") is False,
+        (_t4_1, _t4_2, _t4_3, _man_events, _m4_done),
+    )
+
+    # 确认普通 collected / need_preview 条目仍被 DAILY_OFFLINE_LIMIT 阻断
+    ltx_submit_store.upsert_item("E5" * 16, fanhao="AUTO-OFF-BLK", status="need_preview", manual_override=False)
+    _man_events.clear()
+    _t_auto_off_blk = ltx_submit_pipeline._worker_tick()
+    check("无手动直通条目时自动条目仍受 DAILY_LIMIT / DAILY_OFFLINE_LIMIT 限制", _t_auto_off_blk is False and _man_events == [], (_t_auto_off_blk, _man_events))
+finally:
+    tg_submitter.submit_item_with_bot = _orig_sub_m
+    tg_submitter.check_item_with_bot = _orig_chk_m
+    ltx_submit_pipeline._tg_ready = _orig_tg_ready_m
+    ltx_submit_pipeline._cd2_ready = _orig_cd2_ready_m
+    cd2_client.client_from_config = _orig_cd2_cli_m
+    frame_probe.find_offline_file = _orig_find_m
+    frame_probe.probe_video = _orig_probe_m
+    frame_probe.extract_frames = _orig_extract_m
+    frame_probe.cleanup_temp_file = _orig_cleanup_m
+    frame_inspector.inspect_item_frames = _orig_inspect_m
+    ltx_submit_pipeline._set_runtime(last_submit_at=0.0)  # noqa: SLF001
+    client.post("/api/ltx/submit/config", json={"DAILY_OFFLINE_LIMIT": 0, "ENABLED": False, "JAVDB_CRON": ""})
 
 node_bin = shutil.which("node") or r"C:\Users\zhang\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\node\bin\node.exe"
 if node_bin and (os.path.exists(node_bin) or shutil.which(node_bin)):

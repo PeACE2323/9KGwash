@@ -66,10 +66,13 @@
   /* ----------------------------- 通用 ----------------------------- */
   function toast(msg) {
     const el = $("toast");
-    $("toast-msg").textContent = msg;
+    if (!el) return;
+    const msgEl = $("toast-msg");
+    if (msgEl) msgEl.textContent = msg;
+    else el.textContent = msg;
     el.classList.add("show");
-    clearTimeout(toast._t);
-    toast._t = setTimeout(() => el.classList.remove("show"), 1700);
+    clearTimeout(el._toastTimer);
+    el._toastTimer = setTimeout(() => el.classList.remove("show"), 1700);
   }
 
   function confirmDialog(title, body, okText, primary) {
@@ -175,8 +178,18 @@
     bd.classList.add("show");
   }
 
+  let activeHelpDot = null;
+  let helpTooltipEl = null;
+  function hideHelpTip() {
+    activeHelpDot = null;
+    if (!helpTooltipEl) return;
+    helpTooltipEl.classList.remove("is-open");
+    helpTooltipEl.setAttribute("aria-hidden", "true");
+  }
+
   function switchView(name) {
     if (!VIEW_META[name]) name = "overview";
+    hideHelpTip();
     state.currentView = name;
 
     document.querySelectorAll(".nav-item").forEach((btn) => {
@@ -2871,36 +2884,119 @@
     if ($("bk-prune")) $("bk-prune").addEventListener("click", pruneBackup);
     if ($("bk-refresh")) $("bk-refresh").addEventListener("click", loadBackupStatus);
 
-    // 委托：圆圈问号只是「悬停看说明」，点它不要连带切换所在 label 的开关
-    document.addEventListener("click", (e) => {
-      const dot = e.target.closest(".help-dot");
-      if (!dot) return;
-      e.preventDefault();
-      e.stopPropagation();
-    });
+    // 全局 body 级悬浮说明气泡：脱离任何祖先 overflow / z-index 裁切
+    if (!helpTooltipEl) {
+      helpTooltipEl = document.createElement("div");
+      helpTooltipEl.id = "help-tooltip";
+      helpTooltipEl.className = "help-tooltip";
+      helpTooltipEl.setAttribute("role", "tooltip");
+      helpTooltipEl.setAttribute("aria-hidden", "true");
+      document.body.appendChild(helpTooltipEl);
+      document.body.classList.add("has-help-portal");
+    }
 
-    // 委托：气泡贴边时自动换方向，避免被左侧导航或视口边缘裁掉
+    // 委托：气泡按视口坐标定位并补偿 root zoom，避免被父容器或视口边缘裁掉
     const placeHelpTip = (dot) => {
-      dot.classList.remove("tip-right", "tip-left", "tip-below");
-      const r = dot.getBoundingClientRect();
-      const host = document.querySelector(".content");
-      const hr = host
-        ? host.getBoundingClientRect()
-        : { left: 0, right: window.innerWidth, top: 0 };
+      if (!helpTooltipEl || !dot) return;
+      const text = (dot.getAttribute("data-tip") || "").trim();
+      if (!text) {
+        hideHelpTip();
+        return;
+      }
+      helpTooltipEl.textContent = text;
+      helpTooltipEl.style.left = "0px";
+      helpTooltipEl.style.top = "0px";
+      helpTooltipEl.classList.add("is-open");
+      helpTooltipEl.setAttribute("aria-hidden", "false");
+
       const z = parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
-      const half = Math.min(320 * z, window.innerWidth * 0.72) / 2;
-      if (r.left - half < hr.left + 6) dot.classList.add("tip-right");
-      else if (r.right + half > hr.right - 6) dot.classList.add("tip-left");
-      if (r.top - 96 * z < hr.top + 6) dot.classList.add("tip-below");
+      const tipRect = helpTooltipEl.getBoundingClientRect();
+      const dotRect = dot.getBoundingClientRect();
+      const scale =
+        helpTooltipEl.offsetWidth > 0 && tipRect.width > 0
+          ? tipRect.width / helpTooltipEl.offsetWidth
+          : z;
+
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      const pad = 10;
+      const gap = 9 * scale;
+
+      let vx = dotRect.left + dotRect.width / 2 - tipRect.width / 2;
+      vx = Math.max(pad, Math.min(vx, Math.max(pad, vw - tipRect.width - pad)));
+
+      let vy = dotRect.top - tipRect.height - gap;
+      if (vy < pad) {
+        vy = dotRect.bottom + gap;
+      }
+      if (vy + tipRect.height > vh - pad) {
+        vy = Math.max(pad, vh - tipRect.height - pad);
+      }
+
+      helpTooltipEl.style.left = (vx / scale).toFixed(1) + "px";
+      helpTooltipEl.style.top = (vy / scale).toFixed(1) + "px";
     };
+
+    // 委托：圆圈问号只是「看说明」，点它不要连带切换所在 label 的开关
+    document.addEventListener("click", (e) => {
+      const dot = e.target.closest && e.target.closest(".help-dot");
+      if (dot) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (activeHelpDot === dot && helpTooltipEl && helpTooltipEl.classList.contains("is-open")) {
+          hideHelpTip();
+        } else {
+          activeHelpDot = dot;
+          placeHelpTip(dot);
+        }
+        return;
+      }
+      if (activeHelpDot) hideHelpTip();
+    });
     document.addEventListener("mouseover", (e) => {
       const dot = e.target.closest && e.target.closest(".help-dot");
-      if (dot) placeHelpTip(dot);
+      if (dot) {
+        activeHelpDot = dot;
+        placeHelpTip(dot);
+      }
+    });
+    document.addEventListener("mouseout", (e) => {
+      if (!activeHelpDot) return;
+      const dot = e.target.closest && e.target.closest(".help-dot");
+      if (dot !== activeHelpDot) return;
+      if (e.relatedTarget && activeHelpDot.contains(e.relatedTarget)) return;
+      if (document.activeElement === activeHelpDot) return;
+      hideHelpTip();
     });
     document.addEventListener("focusin", (e) => {
       const dot = e.target.closest && e.target.closest(".help-dot");
-      if (dot) placeHelpTip(dot);
+      if (dot) {
+        activeHelpDot = dot;
+        placeHelpTip(dot);
+      }
     });
+    document.addEventListener("focusout", (e) => {
+      if (!activeHelpDot) return;
+      const dot = e.target.closest && e.target.closest(".help-dot");
+      if (dot === activeHelpDot) hideHelpTip();
+    });
+    window.addEventListener(
+      "scroll",
+      () => {
+        if (!activeHelpDot) return;
+        if (!document.body.contains(activeHelpDot)) {
+          hideHelpTip();
+          return;
+        }
+        const r = activeHelpDot.getBoundingClientRect();
+        if (r.bottom < 0 || r.top > window.innerHeight || r.right < 0 || r.left > window.innerWidth) {
+          hideHelpTip();
+          return;
+        }
+        placeHelpTip(activeHelpDot);
+      },
+      true
+    );
 
     // 委托：点击带 data-copy 的元素即复制
     document.addEventListener("click", (e) => {
@@ -2912,6 +3008,7 @@
 
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        hideHelpTip();
         if (!$("weight-modal").hidden) {
           closeTagModal();
         } else if (!$("browser").hidden) {
@@ -2930,6 +3027,10 @@
 
     window.addEventListener("resize", () => {
       if (window.innerWidth > 900) closeDrawer();
+      if (activeHelpDot) {
+        if (document.body.contains(activeHelpDot)) placeHelpTip(activeHelpDot);
+        else hideHelpTip();
+      }
     });
 
     bindLtx();

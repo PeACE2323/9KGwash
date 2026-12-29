@@ -110,10 +110,12 @@
   function showToast(text) {
     const el = $("toast");
     if (!el) return;
-    el.textContent = text;
+    const msgEl = $("toast-msg");
+    if (msgEl) msgEl.textContent = text;
+    else el.textContent = text;
     el.classList.add("show");
-    clearTimeout(showToast._t);
-    showToast._t = setTimeout(() => el.classList.remove("show"), 2600);
+    clearTimeout(el._toastTimer);
+    el._toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
   }
 
   async function api(url, opts) {

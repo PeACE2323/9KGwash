@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 
 from flask import Blueprint, Response, jsonify, request
 
@@ -422,13 +423,14 @@ def decide(item_id: str):
     custom_wm = str(data.get("custom_watermark") or "").strip()[:60]
     sht_url = str(data.get("sehuatang_url") or prev_dec.get("sehuatang_url") or item.get("sehuatang_url") or "").strip()
 
-    now_ts = __import__("time").time()
+    now_ts = time.time()
     fh_label = item.get("fanhao") or item_id[:8]
     if action == "submit_none":
         updated = ltx_submit_store.update_item(
             item_id,
             status="queued_submit",
             priority=1,
+            manual_override=True,
             queued_at=now_ts,
             decision={
                 "source": "repost",
@@ -458,6 +460,7 @@ def decide(item_id: str):
             item_id,
             status="queued_submit",
             priority=1,
+            manual_override=True,
             queued_at=now_ts,
             decision={
                 "source": "repost",
@@ -499,6 +502,7 @@ def decide(item_id: str):
             item_id,
             status="queued_submit",
             priority=1,
+            manual_override=True,
             queued_at=now_ts,
             sehuatang_url=sht_url,
             sehuatang_title=sht_title,
@@ -528,6 +532,8 @@ def decide(item_id: str):
         updated = ltx_submit_store.update_item(
             item_id,
             status="skipped_98t",
+            priority=0,
+            manual_override=False,
             decision={
                 "watermark": "98t",
                 "sub_type": sub_type,
@@ -546,6 +552,8 @@ def decide(item_id: str):
         updated = ltx_submit_store.update_item(
             item_id,
             status="ignored",
+            priority=0,
+            manual_override=False,
             frames=[],
             corners=[],
             error="人工忽略",
@@ -584,7 +592,14 @@ def retry(item_id: str):
             target = "need_preview"
         else:
             target = "collected"
-    update_fields = {"status": target, "error": ""}
+    update_fields = {
+        "status": target,
+        "error": "",
+        "manual_override": True,
+        "priority": 1,
+    }
+    if target == "queued_submit":
+        update_fields["queued_at"] = time.time()
     if target == "collected":
         update_fields["bot_check_msg_id"] = 0
         update_fields["bot_check_submit_btn"] = ""

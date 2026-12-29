@@ -221,7 +221,7 @@ check("/api/weight 200", r_weight.status_code == 200 and (r_weight.get_json() or
 
 # ===========================================================================
 print("\n=== F. 防缓存响应头与构建日期时区 ===")
-check("版本号已升至 9.44.1", BASE_VERSION == "9.44.1", BASE_VERSION)
+check("版本号已升至 9.44.2", BASE_VERSION == "9.44.2", BASE_VERSION)
 
 cc_home = r_home.headers.get("Cache-Control", "")
 check("首页响应含 no-store 与 no-cache", "no-store" in cc_home and "no-cache" in cc_home, cc_home)
@@ -469,6 +469,31 @@ check("全部 7 个弹窗均含右上角 .modal-close 关闭按钮",
       HTML.count('class="btn btn-ghost btn-icon modal-close"'))
 check("app.js 绑定 modal-close / browser-close / weight-modal-close",
       all(tok in JS for tok in ('"modal-close"', '"browser-close"', '"weight-modal-close"')))
+
+# ===========================================================================
+print("\n=== K. 9.44.2 Toast 安全写入与全站 .help-dot 全局悬浮气泡 ===")
+JS_SUB = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), encoding="utf-8").read()
+check("app.js toast 安全写入 #toast-msg",
+      'const msgEl = $("toast-msg");' in JS and "if (msgEl) msgEl.textContent = msg;" in JS)
+_show_toast_m = re.search(r"function showToast\(text\)\s*\{([^}]+)\}", JS_SUB)
+check("ltx_submit.js showToast 安全写入 #toast-msg 且不覆盖 #toast 子节点",
+      bool(_show_toast_m)
+      and '$("toast-msg")' in _show_toast_m.group(1)
+      and "if (msgEl) msgEl.textContent = text;" in _show_toast_m.group(1),
+      _show_toast_m.group(1) if _show_toast_m else "not found")
+
+_dots_html = re.findall(r'<span[^>]*class="[^"]*help-dot[^"]*"[^>]*>', HTML)
+_dots_js = re.findall(r'<span[^>]*class="[^"]*help-dot[^"]*"[^>]*>', JS)
+_all_dots = _dots_html + _dots_js
+check("全站所有 .help-dot 均含非空 data-tip",
+      len(_all_dots) >= 34 and all(re.search(r'data-tip="[^"]+"', d) for d in _all_dots),
+      len(_all_dots))
+check("CSS 定义全局 .help-tooltip（fixed / z-index: 9999）",
+      ".help-tooltip {" in CSS and "position: fixed;" in CSS and "z-index: 9999;" in CSS)
+check("CSS 含 body.has-help-portal 禁用局部 ::after 与 field overflow: visible",
+      "body.has-help-portal .help-dot::after" in CSS and ".field > span:first-child:has(.help-dot)" in CSS)
+check("JS 创建 #help-tooltip 并启用 has-help-portal",
+      'helpTooltipEl.id = "help-tooltip"' in JS and 'classList.add("has-help-portal")' in JS)
 
 print("\n" + "=" * 50)
 print(f"结果: {PASS} 通过, {FAIL} 失败")

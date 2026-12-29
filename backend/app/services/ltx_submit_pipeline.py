@@ -108,15 +108,16 @@ def _cd2_ready(cfg: dict) -> bool:
 
 
 def _process_submit(item: dict, cfg: dict) -> bool:
+    is_manual = bool(item.get("manual_override"))
     limit_hit, submitted_cnt, daily_limit = ltx_submit_store.is_daily_limit_reached(cfg)
-    if limit_hit:
+    if not is_manual and limit_hit:
         _set_runtime(action=f"已达今日上限（{submitted_cnt}/{daily_limit}）", current_id="", current_fanhao="")
         return False
 
     gap = int(cfg.get("SUBMIT_GAP_SEC") or 0)
     with _status_lock:
         last_at = float(_runtime.get("last_submit_at") or 0.0)
-    if gap > 0 and last_at > 0:
+    if not is_manual and gap > 0 and last_at > 0:
         remain = gap - (time.time() - last_at)
         if remain > 0:
             _set_runtime(action=f"投稿冷却中（{int(remain)}s）", current_id="", current_fanhao="")
@@ -128,9 +129,9 @@ def _process_submit(item: dict, cfg: dict) -> bool:
     dec = item.get("decision") or {}
     is_prio = int(item.get("priority") or 0) > 0
     ltx_submit_store.update_item(iid, status="submitting", error="")
-    _set_runtime(action=f"正在投稿 {fh}{'（插队）' if is_prio else ''}", current_id=iid, current_fanhao=fh)
+    _set_runtime(action=f"正在投稿 {fh}{'（手动直通）' if is_manual else ('（插队）' if is_prio else '')}", current_id=iid, current_fanhao=fh)
     logger.info(
-        f"📮 [投稿] {fh} 开始投稿（{'插队优先' if is_prio else '普通队列'}，"
+        f"📮 [投稿] {fh} 开始投稿（{'手动直通，跳过限额与间隔' if is_manual else ('插队优先' if is_prio else '普通队列')}，"
         f"来源={dec.get('source') or 'repost'}，水印={dec.get('watermark') or 'none'}，"
         f"字幕={dec.get('sub_type') or 'none'}，4K={bool(dec.get('is_4k'))}，60帧={bool(dec.get('is_60fps'))}）。"
     )
@@ -148,6 +149,7 @@ def _process_submit(item: dict, cfg: dict) -> bool:
             frames=[],
             corners=[],
             priority=0,
+            manual_override=False,
             error="",
         )
         ltx_submit_store.remove_frames_dir(iid)
@@ -175,6 +177,7 @@ def _process_submit(item: dict, cfg: dict) -> bool:
             frames=[],
             corners=[],
             priority=0,
+            manual_override=False,
             error=res.get("reason") or "已被他人抢投",
             bot_reply=res.get("bot_reply") or "",
         )
@@ -187,6 +190,7 @@ def _process_submit(item: dict, cfg: dict) -> bool:
             frames=[],
             corners=[],
             priority=0,
+            manual_override=False,
             error=res.get("reason") or "98T 帖子不符合投稿要求",
             bot_reply=res.get("bot_reply") or "",
         )
@@ -199,6 +203,7 @@ def _process_submit(item: dict, cfg: dict) -> bool:
             frames=[],
             corners=[],
             priority=0,
+            manual_override=False,
             error=res.get("reason") or "投稿失败",
             bot_reply=res.get("bot_reply") or "",
         )
@@ -218,10 +223,24 @@ def _process_check(item: dict, cfg: dict) -> bool:
     res = tg_submitter.check_item_with_bot(item, cfg)
     elapsed = time.monotonic() - t0
     if res.get("risk"):
-        ltx_submit_store.update_item(iid, status="collected", error=res["risk"], bot_reply=res.get("bot_reply") or "")
+        ltx_submit_store.update_item(
+            iid,
+            status="collected",
+            priority=0,
+            manual_override=False,
+            error=res["risk"],
+            bot_reply=res.get("bot_reply") or "",
+        )
         return False
     if not res.get("ok"):
-        ltx_submit_store.update_item(iid, status="failed", error=res.get("reason") or "查重失败", bot_reply=res.get("bot_reply") or "")
+        ltx_submit_store.update_item(
+            iid,
+            status="failed",
+            priority=0,
+            manual_override=False,
+            error=res.get("reason") or "查重失败",
+            bot_reply=res.get("bot_reply") or "",
+        )
         logger.warning(f"📮 [投稿] {fh} 查重失败（耗时 {elapsed:.1f}s）：{res.get('reason') or '查重失败'}")
         return True
     if res.get("can_submit"):
@@ -241,6 +260,8 @@ def _process_check(item: dict, cfg: dict) -> bool:
         ltx_submit_store.update_item(
             iid,
             status="skipped_dup",
+            priority=0,
+            manual_override=False,
             bot_check_text=res.get("bot_reply") or "",
             bot_check_msg_id=0,
             bot_check_submit_btn="",
@@ -260,8 +281,9 @@ def _process_check(item: dict, cfg: dict) -> bool:
 
 
 def _process_preview(item: dict, cfg: dict) -> bool:
+    is_manual = bool(item.get("manual_override"))
     offline_hit, offlined_cnt, offline_limit = ltx_submit_store.is_daily_offline_limit_reached(cfg)
-    if offline_hit:
+    if not is_manual and offline_hit:
         _set_runtime(
             action=f"已达今日离线上限（{offlined_cnt}/{offline_limit}），已自动停止巡检",
             current_id="",
@@ -274,11 +296,17 @@ def _process_preview(item: dict, cfg: dict) -> bool:
     off_dir = str(cfg.get("CD2_OFFLINE_DIR") or "").strip()
     local_dir = cd2_client.resolve_mount_dir(app_config.mount_base_path(), off_dir)
     if not local_dir:
-        ltx_submit_store.update_item(iid, status="failed", error="无法解析 CD2 离线目录对应的本地挂载路径")
+        ltx_submit_store.update_item(
+            iid,
+            status="failed",
+            priority=0,
+            manual_override=False,
+            error="无法解析 CD2 离线目录对应的本地挂载路径",
+        )
         return True
 
     ltx_submit_store.update_item(iid, status="previewing", error="")
-    _set_runtime(action=f"正在离线抽帧 {fh}", current_id=iid, current_fanhao=fh)
+    _set_runtime(action=f"正在离线抽帧 {fh}{'（手动直通）' if is_manual else ''}", current_id=iid, current_fanhao=fh)
 
     try:
         ed2k_opt = javdb_crawler.optimize_ed2k(item.get("ed2k") or "")
@@ -289,6 +317,8 @@ def _process_preview(item: dict, cfg: dict) -> bool:
             ltx_submit_store.update_item(
                 iid,
                 status="failed",
+                priority=0,
+                manual_override=False,
                 error=f"CD2 提交离线失败：{add_res.get('error_message') or '未知错误'}",
             )
             logger.warning(f"📮 [投稿] {fh} CD2 提交离线失败：{add_res.get('error_message') or '未知错误'}")
@@ -318,7 +348,13 @@ def _process_preview(item: dict, cfg: dict) -> bool:
             stop_event=_stop_event,
         )
         if ferr or not local_file:
-            ltx_submit_store.update_item(iid, status="failed", error=ferr or "未找到离线完成文件")
+            ltx_submit_store.update_item(
+                iid,
+                status="failed",
+                priority=0,
+                manual_override=False,
+                error=ferr or "未找到离线完成文件",
+            )
             logger.warning(f"📮 [投稿] {fh} 未找到离线文件：{ferr or '未找到离线完成文件'}")
             return True
 
@@ -344,7 +380,16 @@ def _process_preview(item: dict, cfg: dict) -> bool:
 
         if xerr:
             ltx_submit_store.remove_frames_dir(iid)
-            ltx_submit_store.update_item(iid, status="failed", frames=[], corners=[], error=xerr, probe=probe)
+            ltx_submit_store.update_item(
+                iid,
+                status="failed",
+                priority=0,
+                manual_override=False,
+                frames=[],
+                corners=[],
+                error=xerr,
+                probe=probe,
+            )
             return True
 
         inspect_res = frame_inspector.inspect_item_frames(
@@ -374,7 +419,8 @@ def _process_preview(item: dict, cfg: dict) -> bool:
                     ltx_submit_store.update_item(
                         iid,
                         status="queued_submit",
-                        priority=0,
+                        priority=1 if is_manual else 0,
+                        manual_override=is_manual,
                         queued_at=time.time(),
                         frames=[],
                         corners=[],
@@ -406,6 +452,8 @@ def _process_preview(item: dict, cfg: dict) -> bool:
                 ltx_submit_store.update_item(
                     iid,
                     status="ready_review",
+                    priority=0,
+                    manual_override=False,
                     frames=frames,
                     corners=corners,
                     probe=probe,
@@ -433,6 +481,8 @@ def _process_preview(item: dict, cfg: dict) -> bool:
             ltx_submit_store.update_item(
                 iid,
                 status="ready_review",
+                priority=0,
+                manual_override=False,
                 frames=frames,
                 corners=corners,
                 probe=probe,
@@ -466,7 +516,8 @@ def _process_preview(item: dict, cfg: dict) -> bool:
                 ltx_submit_store.update_item(
                     iid,
                     status="queued_submit",
-                    priority=0,
+                    priority=1 if is_manual else 0,
+                    manual_override=is_manual,
                     queued_at=time.time(),
                     frames=[],
                     corners=[],
@@ -496,6 +547,8 @@ def _process_preview(item: dict, cfg: dict) -> bool:
             ltx_submit_store.update_item(
                 iid,
                 status="ready_review",
+                priority=0,
+                manual_override=False,
                 frames=frames,
                 corners=corners,
                 probe=probe,
@@ -516,6 +569,8 @@ def _process_preview(item: dict, cfg: dict) -> bool:
         ltx_submit_store.update_item(
             iid,
             status="ready_review",
+            priority=0,
+            manual_override=False,
             frames=frames,
             corners=corners,
             probe=probe,
@@ -536,8 +591,42 @@ def _process_preview(item: dict, cfg: dict) -> bool:
     except Exception as e:  # noqa: BLE001
         logger.exception(f"📮 [投稿] {fh} 离线抽帧异常: {e}")
         ltx_submit_store.remove_frames_dir(iid)
-        ltx_submit_store.update_item(iid, status="failed", frames=[], corners=[], error=f"离线抽帧异常: {e}")
+        ltx_submit_store.update_item(
+            iid,
+            status="failed",
+            priority=0,
+            manual_override=False,
+            frames=[],
+            corners=[],
+            error=f"离线抽帧异常: {e}",
+        )
     return True
+
+
+def _run_manual_override_step(cfg: dict) -> bool | None:
+    """优先推进带有 ``manual_override=True`` 的手动提交/重试条目，绕过每日限额与间隔冷却。"""
+    nxt_submit = ltx_submit_store.pop_next_by_status("queued_submit", manual_only=True)
+    if nxt_submit:
+        if cfg.get("DRY_RUN", True) or _tg_ready(cfg):
+            return _process_submit(nxt_submit, cfg)
+        _set_runtime(action="等待 Telegram 登录后投稿", current_id="", current_fanhao="")
+        return False
+
+    nxt_prev = ltx_submit_store.pop_next_by_status("need_preview", manual_only=True)
+    if nxt_prev:
+        if _cd2_ready(cfg):
+            return _process_preview(nxt_prev, cfg)
+        _set_runtime(action="等待 CloudDrive2 配置后离线抽帧", current_id="", current_fanhao="")
+        return False
+
+    nxt_check = ltx_submit_store.pop_next_by_status("collected", manual_only=True)
+    if nxt_check:
+        if _tg_ready(cfg):
+            return _process_check(nxt_check, cfg)
+        _set_runtime(action="等待 Telegram 登录后查重", current_id="", current_fanhao="")
+        return False
+
+    return None
 
 
 def _worker_tick() -> bool:
@@ -553,6 +642,9 @@ def _worker_tick() -> bool:
     if is_auto and limit_hit:
         if _has_active_crawl():
             stop_crawl("已达今日投稿上限，自动结束本轮巡检")
+        manual_res = _run_manual_override_step(cfg)
+        if manual_res is not None:
+            return manual_res
         today = time.strftime("%Y-%m-%d")
         with _status_lock:
             logged_date = str(_runtime.get("limit_logged_date") or "")
@@ -569,6 +661,11 @@ def _worker_tick() -> bool:
         return False
     if not limit_hit:
         _set_runtime(limit_logged_date="")
+
+    # 0) 手动提交 / 手动重试直通：不受每日投稿上限、每日离线上限与投稿间隔冷却限制
+    manual_res = _run_manual_override_step(cfg)
+    if manual_res is not None:
+        return manual_res
 
     # 1) 严格下游优先：先消化 queued_submit（未完成前绝不越级查重或抓取下一条）
     nxt_submit = ltx_submit_store.pop_next_by_status("queued_submit")

@@ -640,6 +640,7 @@ def _default_item(item_id: str) -> dict:
         "error": "",
         "bot_reply": "",
         "priority": 0,
+        "manual_override": False,
         "queued_at": 0.0,
         "created_at": now,
         "updated_at": now,
@@ -920,31 +921,41 @@ def clear_items(status: str = "", search: str = "", *, clear_fanhao: bool = Fals
     }
 
 
-def pop_next_by_status(status: str) -> dict | None:
+def pop_next_by_status(status: str, *, manual_only: bool = False) -> dict | None:
     """取出指定状态的第一条记录（不改变状态）。
 
-    ``queued_submit`` 按 ``(-priority, queued_at, created_at)`` 排序：
-    人工待审核插队（``priority=1``）优先于自动入队（``priority=0``），同优先级先进先出。
+    ``queued_submit`` 按 ``(-manual_override, -priority, queued_at, created_at)`` 排序：
+    手动直通（``manual_override=True``）与人工待审核插队（``priority=1``）优先于自动入队，
+    同优先级先进先出。``manual_only=True`` 时仅筛选 ``manual_override=True`` 条目。
     """
     with _lock:
         st = _ensure_state_loaded_locked()
         matches = [
             v
             for v in (st.get("items") or {}).values()
-            if isinstance(v, dict) and v.get("status") == status
+            if isinstance(v, dict)
+            and v.get("status") == status
+            and (not manual_only or bool(v.get("manual_override")))
         ]
         if not matches:
             return None
         if status == "queued_submit":
             matches.sort(
                 key=lambda x: (
+                    -int(bool(x.get("manual_override"))),
                     -int(x.get("priority") or 0),
                     float(x.get("queued_at") or x.get("created_at") or 0),
                     float(x.get("created_at") or 0),
                 )
             )
         else:
-            matches.sort(key=lambda x: float(x.get("created_at") or 0))
+            matches.sort(
+                key=lambda x: (
+                    -int(bool(x.get("manual_override"))),
+                    -int(x.get("priority") or 0),
+                    float(x.get("created_at") or 0),
+                )
+            )
         return json.loads(json.dumps(matches[0], ensure_ascii=False))
 
 
