@@ -1717,7 +1717,27 @@ check(
 
 r_pause = client.post("/api/ltx/submit/pause", json={"reason": "测试暂停"})
 r_resume = client.post("/api/ltx/submit/resume")
-check("pause / resume 接口正常", r_pause.status_code == 200 and r_resume.status_code == 200)
+check("pause / resume 接口已移除", r_pause.status_code in (404, 405) and r_resume.status_code in (404, 405), (r_pause.status_code, r_resume.status_code))
+
+# 熔断状态下点击「立即巡检」自动解除熔断并启动巡检；触发熔断时联动停止活跃巡检
+ltx_submit_pipeline.stop_crawl("前置清理")
+ltx_submit_store.set_paused(True, "测试熔断态")
+r_cr_unpause = client.post("/api/ltx/submit/crawl", json={})
+j_cr_unpause = r_cr_unpause.get_json() or {}
+check(
+    "熔断态启动巡检自动解除熔断",
+    r_cr_unpause.status_code == 200
+    and (j_cr_unpause.get("worker") or {}).get("paused") is False
+    and (j_cr_unpause.get("worker") or {}).get("crawl_active") is True,
+    (r_cr_unpause.status_code, j_cr_unpause),
+)
+tg_submitter._trip_circuit("测试风控文案", stage="测试", fanhao="TEST-001")
+check(
+    "_trip_circuit 熔断联动停止活跃巡检",
+    ltx_submit_store.is_paused()[0] is True and ltx_submit_pipeline.worker_status().get("crawl_active") is False,
+    ltx_submit_pipeline.worker_status(),
+)
+ltx_submit_store.set_paused(False, "")
 
 # POST /api/ltx/submit/crawl -> crawl_active=True -> POST /api/ltx/submit/crawl/stop -> crawl_active=False
 ltx_submit_pipeline.stop_crawl("前置清理")
@@ -2719,7 +2739,7 @@ js_main = open(os.path.join(BASE, "app", "static", "js", "app.js"), "r", encodin
 js_sub = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), "r", encoding="utf-8").read()
 css = open(os.path.join(BASE, "app", "static", "css", "app.css"), "r", encoding="utf-8").read()
 
-check("版本号已升至 9.44.0", BASE_VERSION == "9.44.0", BASE_VERSION)
+check("版本号已升至 9.44.1", BASE_VERSION == "9.44.1", BASE_VERSION)
 check("HTML 含 Bot 超时、最大获取链接数与色花堂配置", 'id="ltxs-bot-timeout"' in html and 'id="ltxs-javdb-max-links"' in html and 'id="ltxs-sht-base"' in html and 'id="ltxs-sht-cookie"' in html and 'id="ltxs-sht-test-btn"' in html and 'id="ltxs-javdb-pages"' not in html)
 check("ltx_submit.js 含新配置与色花堂审图控件", "BOT_REPLY_TIMEOUT" in js_sub and "JAVDB_MAX_LINKS" in js_sub and "SEHUATANG_COOKIE" in js_sub and "submit_98t" in js_sub and "js-copy-ed2k" in js_sub and "js-sub-type" in js_sub and "js-sht-url" in js_sub)
 check("HTML 含每日离线上限输入框与徽章", 'id="ltxs-daily-offline-limit"' in html and 'id="ltxs-offline-daily-badge"' in html)
@@ -2738,6 +2758,13 @@ check("HTML 引入 ltx_submit.js", "js/ltx_submit.js" in html)
 check("app.js switchLtxTab 支持 submit", 'name === "submit"' in js_main and "window.LtxSubmit" in js_main)
 check("CSS 含频道投稿撑满布局、搜索框修复与高密度列表样式", ".ltx-submit-grid" in css and ".ltx-submit-card" in css and ".ltx-submit-list" in css and ".ltx-submit-row" in css and ".ltx-search-wrap .ltx-search" in css and '.ltx-pane[data-ltx-pane="submit"]' in css)
 check("ltx_submit.js 含列表渲染、删除按钮、停止巡检与清空番号记录逻辑", "renderListRow" in js_sub and "clear_fanhao" in js_sub and "/api/ltx/submit/items/clear" in js_sub and "/api/ltx/submit/crawl/stop" in js_sub and "停止巡检" in js_sub)
+check(
+    "index.html 与 ltx_submit.js 已移除暂停/恢复按钮与接口",
+    "ltxs-pause-btn" not in html
+    and "ltxs-pause-btn" not in js_sub
+    and "/api/ltx/submit/pause" not in js_sub
+    and "/api/ltx/submit/resume" not in js_sub,
+)
 
 # ===========================================================================
 print("\n=== H. v9.42.0 六项增强专项回归 ===")

@@ -19,7 +19,6 @@
     fhModalSearch: "",
     fhModalReason: "",
     fhModalPage: 1,
-    paused: false,
     crawlActive: false,
     pollTimer: null,
     qrTimer: null,
@@ -217,7 +216,6 @@
     if (data.fanhao_stats) st.fanhaoStats = data.fanhao_stats;
     if (data.sehuatang_base) st.sehuatangBase = data.sehuatang_base;
     const wk = data.worker || {};
-    st.paused = !!wk.paused;
     st.crawlActive = !!(wk.crawl_active || wk.crawling);
 
     renderTgState(data.tg);
@@ -277,14 +275,10 @@
       crawlBtn.textContent = st.crawlActive ? "⏹️ 停止巡检" : "🔍 立即巡检";
       crawlBtn.className = st.crawlActive ? "btn btn-danger btn-sm" : "btn btn-primary btn-sm";
     }
-    const pauseBtn = $("ltxs-pause-btn");
-    if (pauseBtn) {
-      pauseBtn.textContent = st.paused ? "▶️ 恢复" : "⏸️ 暂停";
-    }
     const alertEl = $("ltxs-alert");
     if (alertEl) {
-      if (st.paused) {
-        alertEl.textContent = "⛔ 队列已暂停：" + (wk.circuit_reason || "手动暂停");
+      if (wk.paused) {
+        alertEl.textContent = "⛔ 已触发风控熔断并停止巡检：" + (wk.circuit_reason || "触发保护") + "（排查后可点击「立即巡检」重新启动）";
         alertEl.hidden = false;
       } else if (wk.stopped_by_offline_limit) {
         alertEl.textContent = `🛑 已达今日离线上限（${wk.daily_offlined || 0}/${wk.daily_offline_limit || 0}），离线抽帧与巡检已自动停止；次日零点自动恢复，或调高上限（0 为不限）保存后继续。`;
@@ -1088,16 +1082,6 @@
           showToast(okHttp && data.ok ? "已启动 JavDB 巡检（单条串行）" : (data.error || "巡检启动失败"));
         }
         loadStatus(false);
-      });
-    }
-    if ($("ltxs-pause-btn")) {
-      $("ltxs-pause-btn").addEventListener("click", async () => {
-        const url = st.paused ? "/api/ltx/submit/resume" : "/api/ltx/submit/pause";
-        const { okHttp, data } = await api(url, { method: "POST", body: JSON.stringify({}) });
-        if (okHttp && data.ok) {
-          showToast(st.paused ? "已恢复队列" : "已暂停队列");
-          loadStatus(false);
-        }
       });
     }
 

@@ -310,6 +310,9 @@ def import_url():
     if not res.get("ok"):
         return jsonify({"ok": False, "error": res.get("error") or "导入失败"}), 400
     if res.get("added"):
+        if ltx_submit_store.is_paused()[0]:
+            ltx_submit_store.set_paused(False, "")
+            logger.info("📮 [投稿] 手动补录链接已自动解除熔断暂停状态。")
         ltx_submit_pipeline.wake_worker()
     return jsonify(res)
 
@@ -444,6 +447,9 @@ def decide(item_id: str):
         )
         ltx_submit_store.remove_frames_dir(item_id)
         logger.info(f"📮 [投稿] {fh_label} 人工审核通过（无水印），已插队加入投稿队列。")
+        if ltx_submit_store.is_paused()[0]:
+            ltx_submit_store.set_paused(False, "")
+            logger.info("📮 [投稿] 人工审图提交已自动解除熔断暂停状态。")
         ltx_submit_pipeline.wake_worker()
     elif action == "submit_custom":
         if not custom_wm:
@@ -470,6 +476,9 @@ def decide(item_id: str):
         )
         ltx_submit_store.remove_frames_dir(item_id)
         logger.info(f"📮 [投稿] {fh_label} 人工审核通过（自定义水印={custom_wm}），已插队加入投稿队列。")
+        if ltx_submit_store.is_paused()[0]:
+            ltx_submit_store.set_paused(False, "")
+            logger.info("📮 [投稿] 人工审图提交已自动解除熔断暂停状态。")
         ltx_submit_pipeline.wake_worker()
     elif action == "submit_98t":
         sht_title = str(item.get("sehuatang_title") or "")
@@ -511,6 +520,9 @@ def decide(item_id: str):
         )
         ltx_submit_store.remove_frames_dir(item_id)
         logger.info(f"📮 [投稿] {fh_label} 人工审核通过（98T色花堂），已插队加入投稿队列。")
+        if ltx_submit_store.is_paused()[0]:
+            ltx_submit_store.set_paused(False, "")
+            logger.info("📮 [投稿] 人工审图提交已自动解除熔断暂停状态。")
         ltx_submit_pipeline.wake_worker()
     elif action == "skip_98t":
         updated = ltx_submit_store.update_item(
@@ -577,6 +589,9 @@ def retry(item_id: str):
         update_fields["bot_check_msg_id"] = 0
         update_fields["bot_check_submit_btn"] = ""
     updated = ltx_submit_store.update_item(item_id, **update_fields)
+    if ltx_submit_store.is_paused()[0]:
+        ltx_submit_store.set_paused(False, "")
+        logger.info("📮 [投稿] 手动重试已自动解除熔断暂停状态。")
     ltx_submit_pipeline.wake_worker()
     return jsonify(
         {
@@ -660,23 +675,3 @@ def delete_fanhao_record(fanhao: str):
         return jsonify({"ok": False, "error": f"未找到番号记录：{fanhao}"}), 404
     logger.info(f"📮 [投稿] 已手动剔除番号记录：{ltx_submit_store.norm_fanhao(fanhao)}")
     return jsonify({"ok": True, "stats": stats})
-
-
-# ---------------------------------------------------------------------------
-# 暂停 / 恢复
-# ---------------------------------------------------------------------------
-@bp.route("/pause", methods=["POST"])
-def pause():
-    data = request.get_json(silent=True) or {}
-    reason = str(data.get("reason") or "用户手动暂停").strip()[:120]
-    ltx_submit_store.set_paused(True, reason)
-    logger.info(f"📮 [投稿] 队列已暂停：{reason}")
-    return jsonify({"ok": True, "worker": ltx_submit_pipeline.worker_status()})
-
-
-@bp.route("/resume", methods=["POST"])
-def resume():
-    ltx_submit_store.set_paused(False, "")
-    ltx_submit_pipeline.wake_worker()
-    logger.info("📮 [投稿] 队列已恢复运行。")
-    return jsonify({"ok": True, "worker": ltx_submit_pipeline.worker_status()})

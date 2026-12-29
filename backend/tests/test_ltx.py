@@ -2092,7 +2092,89 @@ def section_pending_extract():
             f"{res_fl} / {retry_payloads}",
         )
 
+        # ---- O9b: 手动/批量首次 retry=False 遇「此帖已尝试取链」自动带 retry=True 重试一次并成功 ----
+        attempted_err = "此帖已尝试取链，请核对取链记录后在资源页手动重试"
+        o9b_extracts = []
+        o9b_search = {"n": 0}
+
+        def _search_o9b(u, k):
+            o9b_search["n"] += 1
+            if o9b_search["n"] == 1:
+                return Resp(200, {"code": 0, "data": [pending_row]})
+            if o9b_search["n"] == 2:
+                return Resp(200, {"code": 0, "data": [{**pending_row, "link_status": "failed", "link_error": attempted_err}]})
+            return Resp(200, {"code": 0, "data": [{**pending_row, "link_pending": False, "tid": 2849}]})
+
+        def _extract_o9b(u, k):
+            o9b_extracts.append(k.get("json"))
+            return Resp(200, {"code": 0, "data": {"queued": True}})
+
+        FAKE.reset()
+        FAKE.add("POST", "/api/v1/articles/search", _search_o9b)
+        FAKE.add("POST", "/api/v1/telegram-monitor/articles/284/extract", _extract_o9b)
+        FAKE.add("GET", "/api/v1/articles/download", lambda u, k: Resp(200, {"code": 0, "message": "ok"}))
+        res_o9b = ltx.download_by_fanhao("SNOS-284", dry_run=False, allow_extract=True)
+        check(
+            "O9b 手动遇已尝试取链自动 retry=True 重试一次并成功",
+            res_o9b.get("ok") is True
+            and res_o9b.get("tid") == 2849
+            and [p.get("retry") for p in o9b_extracts] == [False, True],
+            f"{res_o9b} / {o9b_extracts}",
+        )
+
+        # ---- O9c: 重试阶段首轮仍读到旧 failed 不误杀；定时任务不自动二次 retry=True ----
+        ltx.AVDB_EXTRACT_POLL_INTERVALS = (0, 0, 0)
+        o9c_extracts = []
+        o9c_search = {"n": 0}
+
+        def _search_o9c(u, k):
+            o9c_search["n"] += 1
+            if o9c_search["n"] == 1:
+                return Resp(200, {"code": 0, "data": [{**pending_row, "link_status": "failed", "link_error": attempted_err}]})
+            if o9c_search["n"] == 2:
+                return Resp(200, {"code": 0, "data": [{**pending_row, "link_status": "failed", "link_error": attempted_err}]})
+            return Resp(200, {"code": 0, "data": [{**pending_row, "link_pending": False, "tid": 2850}]})
+
+        FAKE.reset()
+        FAKE.add("POST", "/api/v1/articles/search", _search_o9c)
+        FAKE.add("POST", "/api/v1/telegram-monitor/articles/284/extract", lambda u, k: (o9c_extracts.append(k.get("json")), Resp(200, {"code": 0, "data": {"queued": True}}))[1])
+        FAKE.add("GET", "/api/v1/articles/download", lambda u, k: Resp(200, {"code": 0, "message": "ok"}))
+        res_o9c = ltx.download_by_fanhao("SNOS-284", dry_run=False, allow_extract=True)
+        check(
+            "O9c 重试后首轮读到旧 failed 不误杀并成功出链",
+            res_o9c.get("ok") is True and res_o9c.get("tid") == 2850 and len(o9c_extracts) == 1 and o9c_extracts[0].get("retry") is True,
+            f"{res_o9c} / {o9c_extracts}",
+        )
+
+        # 定时任务（retry_on_attempted=False）遇「此帖已尝试取链」绝不二次 retry=True
+        ltx.AVDB_EXTRACT_POLL_INTERVALS = (0, 0)
+        ltx_store.clear_state()
+        ltx_store.save_ltx_config(
+            base_cfg(DRY_RUN=False, AVDB_AUTO_EXTRACT=True, SECTIONS=["LTX破解"], LIBRARIES=[lib(sections=["LTX破解"])])
+        )
+        o9d_extracts = []
+        o9d_search = {"n": 0}
+
+        def _search_o9d(u, k):
+            o9d_search["n"] += 1
+            if o9d_search["n"] == 1:
+                return Resp(200, {"code": 0, "data": [pending_row]})
+            return Resp(200, {"code": 0, "data": [{**pending_row, "link_status": "failed", "link_error": attempted_err}]})
+
+        FAKE.reset()
+        FAKE.add("GET", "/Items", lambda u, k: Resp(200, {"Items": [{"Id": "e284", "Name": "SNOS-284", "Path": "/m/SNOS-284.mp4"}]}))
+        FAKE.add("POST", "/api/v1/articles/library-status", lambda u, k: Resp(200, {"code": 0, "data": []}))
+        FAKE.add("POST", "/api/v1/articles/search", _search_o9d)
+        FAKE.add("POST", "/api/v1/telegram-monitor/articles/284/extract", lambda u, k: (o9d_extracts.append(k.get("json")), Resp(200, {"code": 0, "data": {"queued": True}}))[1])
+        res_o9d = ltx.run_library_task("lib1", trigger="schedule", dry_run=False, mode="full", auto_submit=True)
+        check(
+            "O9c2 定时任务遇已尝试取链不自动二次 retry=True",
+            res_o9d.get("submitted") == 0 and [p.get("retry") for p in o9d_extracts] == [False],
+            f"{res_o9d} / {o9d_extracts}",
+        )
+
         # ---- O10: 配置开启 AVDB_AUTO_EXTRACT=True 后定时与 API 批量自动提取 ----
+        ltx_store.clear_state()
         ltx_store.save_ltx_config(
             base_cfg(DRY_RUN=False, AVDB_AUTO_EXTRACT=True, SECTIONS=["LTX破解"], LIBRARIES=[lib(sections=["LTX破解"])])
         )

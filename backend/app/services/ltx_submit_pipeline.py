@@ -544,7 +544,7 @@ def _worker_tick() -> bool:
     global _crawl_session
     paused, reason = ltx_submit_store.is_paused()
     if paused:
-        _set_runtime(action=f"已熔断暂停：{reason or '手动暂停'}", current_id="", current_fanhao="")
+        _set_runtime(action=f"已风控熔断停止：{reason or '触发保护'}", current_id="", current_fanhao="")
         return False
 
     cfg = ltx_submit_store.current_submit_config()
@@ -702,7 +702,8 @@ def trigger_crawl_async(
     global _crawl_session
     paused, _reason = ltx_submit_store.is_paused()
     if paused:
-        return False, "队列已暂停，请先点击恢复"
+        ltx_submit_store.set_paused(False, "")
+        logger.info("📮 [投稿] 已通过立即巡检解除熔断暂停状态，继续执行巡检。")
     cfg = ltx_submit_store.current_submit_config()
     offline_hit, offlined_cnt, offline_limit = ltx_submit_store.is_daily_offline_limit_reached(cfg)
     if offline_hit:

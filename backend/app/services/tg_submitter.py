@@ -1007,6 +1007,12 @@ def _trip_circuit(
         parts.append(f"Bot原文：{_brief_text(raw_text, 180)}")
     full_reason = "｜".join(parts)
     ltx_submit_store.set_paused(True, full_reason)
+    try:
+        from . import ltx_submit_pipeline  # 惰性导入避免循环依赖
+
+        ltx_submit_pipeline.stop_crawl(f"风控熔断自动停止巡检：{reason}")
+    except Exception:  # noqa: BLE001
+        pass
     return full_reason
 
 

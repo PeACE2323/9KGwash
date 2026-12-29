@@ -869,6 +869,12 @@ def _link_error_of(item: dict) -> str:
     return str(val or "").strip()
 
 
+def _is_already_attempted_error(err: str) -> bool:
+    """判断 Avdb 返回的错误文案是否为「此前已尝试取链」防重拦截。"""
+    msg = str(err or "")
+    return ("已尝试取链" in msg) or ("尝试取链" in msg and "手动重试" in msg)
+
+
 def _pending_summary(item: dict) -> str:
     """按待提取状态生成简洁中文提示（提及可能消耗 Jasna 额度）。"""
     status = _link_status_of(item)
@@ -1239,15 +1245,20 @@ def avdb_extract_and_wait(
     key: str,
     lib: dict | None,
     pending_row: dict,
+    *,
+    retry_on_attempted: bool = False,
 ) -> tuple[list[dict], str, str, dict]:
     """为单个待提取条目触发取链并按退避策略轮询重查，直到出链、失败或超时。
 
     返回 ``(ready_rows, picked_section, error, meta)``。
     若原状态已是 ``resolving``，严禁重复调用 ``/extract``（防止重复扣费），直接进入轮询等待。
+    当 ``retry_on_attempted=True`` 且首次请求为 ``retry=False`` 返回「已尝试取链」时，
+    自动携带 ``retry=True`` 重试一次，并对重试后的前几轮旧 ``failed`` 状态给予宽限防误杀。
     """
     tid = _num(_first(pending_row, *_TID_KEYS))
     source_key = _link_source_key_of(pending_row)
     status = _link_status_of(pending_row)
+    use_retry = status == "failed"
 
     if status == "resolving":
         queued = True
@@ -1256,7 +1267,7 @@ def avdb_extract_and_wait(
         logger.info(f"   [-] ⏳ [提取中] {key} (tid={tid}) Avdb 已在取链中，直接轮询等待回复（不重复触发）")
     else:
         ok, queued, err = avdb_extract_link(
-            cfg, token, tid, source_key, retry=(status == "failed")
+            cfg, token, tid, source_key, retry=use_retry
         )
         if not ok:
             return (
@@ -1268,48 +1279,109 @@ def avdb_extract_and_wait(
         extracted = True
         if queued:
             intervals = tuple(AVDB_EXTRACT_POLL_INTERVALS)
-            logger.info(f"   [-] ⏳ [提取排队] {key} (tid={tid}) 已加入 Avdb 提取队列，开始轮询等待出链")
+            logger.info(
+                f"   [-] ⏳ [提取排队] {key} (tid={tid}, status={status or 'pending'}, retry={use_retry}) "
+                f"已加入 Avdb 提取队列，开始轮询等待出链"
+            )
         else:
             intervals = (0.0,) + tuple(AVDB_EXTRACT_POLL_INTERVALS[:2])
-            logger.info(f"   [-] 🔗 [即时提取] {key} (tid={tid}) Avdb 已取得链接，刷新检索结果")
-
-    for wait_s in intervals:
-        if wait_s > 0:
-            time.sleep(wait_s)
-        rows, picked_sec, s_err = search_and_pick(cfg, token, key, lib)
-        if s_err:
-            continue
-        ready_rows = [r for r in rows if not _is_link_pending(r)]
-        if ready_rows:
-            return (
-                ready_rows,
-                picked_sec,
-                "",
-                {"extracted": extracted, "queued": queued, "status": "ready", "tid": tid},
+            logger.info(
+                f"   [-] 🔗 [即时提取] {key} (tid={tid}, status={status or 'pending'}, retry={use_retry}) "
+                f"Avdb 已取得链接，刷新检索结果"
             )
-        # 检查对应待提取条目是否已明确转为 failed
-        for r in rows:
-            if not _is_link_pending(r):
-                continue
-            r_src = _link_source_key_of(r)
-            r_tid = _num(_first(r, *_TID_KEYS))
-            if (source_key and r_src == source_key) or (tid and r_tid == tid):
-                if _link_status_of(r) == "failed":
-                    err_msg = _link_error_of(r) or "Avdb 提取链接失败"
-                    return (
-                        [],
-                        picked_sec,
-                        err_msg,
-                        {"extracted": extracted, "queued": queued, "status": "failed", "tid": tid},
-                    )
-                break
 
-    return (
-        [],
-        "",
-        "已触发 Avdb 提取链接，正在等待 TG 机器人回复，请稍后重试下载",
-        {"extracted": extracted, "queued": True, "status": "resolving", "tid": tid},
+    def _poll_once(
+        poll_intervals: tuple[float, ...],
+        sent_retry: bool,
+        prev_error: str,
+        is_queued: bool,
+    ) -> tuple[list[dict], str, str, dict]:
+        seen_non_failed = False
+        stale_grace = min(2, max(0, len(poll_intervals) - 1)) if (sent_retry and is_queued) else 0
+        for poll_idx, wait_s in enumerate(poll_intervals):
+            if wait_s > 0:
+                time.sleep(wait_s)
+            rows, picked_sec, s_err = search_and_pick(cfg, token, key, lib)
+            if s_err:
+                continue
+            ready_rows = [r for r in rows if not _is_link_pending(r)]
+            if ready_rows:
+                return (
+                    ready_rows,
+                    picked_sec,
+                    "",
+                    {"extracted": extracted, "queued": is_queued, "status": "ready", "tid": tid},
+                )
+            # 检查对应待提取条目是否已明确转为 failed
+            for r in rows:
+                if not _is_link_pending(r):
+                    continue
+                r_src = _link_source_key_of(r)
+                r_tid = _num(_first(r, *_TID_KEYS))
+                if (source_key and r_src == source_key) or (tid and r_tid == tid):
+                    r_status = _link_status_of(r)
+                    if r_status == "failed":
+                        err_msg = _link_error_of(r) or "Avdb 提取链接失败"
+                        if (
+                            not seen_non_failed
+                            and prev_error
+                            and err_msg == prev_error
+                            and poll_idx < stale_grace
+                        ):
+                            logger.info(
+                                f"   [-] ⏳ [等待刷新] {key} (tid={tid}) 重试后仍读到旧 failed 状态，继续等待队列更新"
+                            )
+                            break
+                        return (
+                            [],
+                            picked_sec,
+                            err_msg,
+                            {"extracted": extracted, "queued": is_queued, "status": "failed", "tid": tid},
+                        )
+                    seen_non_failed = True
+                    break
+
+        return (
+            [],
+            "",
+            "已触发 Avdb 提取链接，正在等待 TG 机器人回复，请稍后重试下载",
+            {"extracted": extracted, "queued": True, "status": "resolving", "tid": tid},
+        )
+
+    res_rows, res_sec, res_err, res_meta = _poll_once(
+        intervals,
+        sent_retry=use_retry,
+        prev_error=_link_error_of(pending_row) if use_retry else "",
+        is_queued=queued,
     )
+    if (
+        not res_rows
+        and res_meta.get("status") == "failed"
+        and retry_on_attempted
+        and not use_retry
+        and status != "resolving"
+        and _is_already_attempted_error(res_err)
+    ):
+        logger.info(
+            f"   [-] 🔁 [重试提取] {key} (tid={tid}) Avdb 提示此前已尝试取链，携带 retry=True 重试一次"
+        )
+        ok2, queued2, err2 = avdb_extract_link(cfg, token, tid, source_key, retry=True)
+        if not ok2:
+            return (
+                [],
+                "",
+                err2,
+                {"extracted": extracted, "queued": False, "status": "error", "tid": tid},
+            )
+        extracted = True
+        intervals2 = (
+            tuple(AVDB_EXTRACT_POLL_INTERVALS)
+            if queued2
+            else (0.0,) + tuple(AVDB_EXTRACT_POLL_INTERVALS[:2])
+        )
+        return _poll_once(intervals2, sent_retry=True, prev_error=res_err, is_queued=queued2)
+
+    return res_rows, res_sec, res_err, res_meta
 
 
 def _cand_label(section: str, size_label: str, tid: int) -> str:
@@ -1327,6 +1399,7 @@ def submit_with_fallback(
     rows: list[dict],
     picked_section: str = "",
     allow_extract: bool = False,
+    retry_on_attempted: bool = False,
 ) -> dict:
     """按「现成链接优先 → 板块优先级 → 同板块体积从大到小」逐个尝试提交下载。
 
@@ -1476,7 +1549,9 @@ def submit_with_fallback(
                 "count": total_seen,
             }
 
-        ext_rows, ext_sec, ext_err, ext_meta = avdb_extract_and_wait(cfg, token, key, lib, target)
+        ext_rows, ext_sec, ext_err, ext_meta = avdb_extract_and_wait(
+            cfg, token, key, lib, target, retry_on_attempted=retry_on_attempted
+        )
         if ext_rows:
             hit = _try_rows(ext_rows, ext_sec or p_sec, extracted_flag=True)
             if hit is not None:
@@ -2405,7 +2480,14 @@ def download_by_fanhao(
         }
 
     sub = submit_with_fallback(
-        cfg, token, key, lib, rows, picked_section, allow_extract=eff_allow_extract
+        cfg,
+        token,
+        key,
+        lib,
+        rows,
+        picked_section,
+        allow_extract=eff_allow_extract,
+        retry_on_attempted=True,
     )
     ok = bool(sub["ok"])
     still_pending = bool(sub.get("link_pending"))
