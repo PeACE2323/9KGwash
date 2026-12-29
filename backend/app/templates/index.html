@@ -1003,6 +1003,12 @@
                 <span class="help-dot" tabindex="0" role="note" aria-label="模拟运行说明"
                       data-tip="勾选后，定时补全与下载只会做匹配和写日志，不会向 avdb 或 CD2 提交任何下载指令。确认判据和资源站都对了再关掉。">?</span>
               </label>
+              <label class="switch-item">
+                <input type="checkbox" class="switch" id="ltx-avdb-auto-extract">
+                <span>自动提取待取链资源</span>
+                <span class="help-dot" tabindex="0" role="note" aria-label="自动提取待取链资源说明"
+                      data-tip="默认关闭：定时补全与批量下载自动跳过 Avdb 中尚未提取链接（link_pending）的帖子，防止误扣 Jasna 额度；手动点击单条时弹窗确认后提取。开启后，优先自动调用 Avdb 提取链接并轮询出链再下载。">?</span>
+              </label>
             </div>
 
             <div class="form-subhead">LTXLib 兜底来源（仅在 avdb 无资源时启用）</div>

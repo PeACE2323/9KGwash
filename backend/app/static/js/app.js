@@ -3430,6 +3430,7 @@
     if (picker) picker.setValues(state.ltxSelectedSections);
     set("ltx-max-per-run", cfg.MAX_PER_RUN);
     if ($("ltx-dry-run")) $("ltx-dry-run").checked = cfg.DRY_RUN !== false;
+    if ($("ltx-avdb-auto-extract")) $("ltx-avdb-auto-extract").checked = !!cfg.AVDB_AUTO_EXTRACT;
 
     if ($("ltx-ltxlib-enabled")) $("ltx-ltxlib-enabled").checked = !!cfg.LTXLIB_FALLBACK_ENABLED;
     set("ltx-ltxlib-base", cfg.LTXLIB_BASE);
@@ -3460,6 +3461,7 @@
       SECTIONS: sections,
       MAX_PER_RUN: val("ltx-max-per-run"),
       DRY_RUN: $("ltx-dry-run") ? $("ltx-dry-run").checked : true,
+      AVDB_AUTO_EXTRACT: $("ltx-avdb-auto-extract") ? $("ltx-avdb-auto-extract").checked : false,
       LTXLIB_FALLBACK_ENABLED: $("ltx-ltxlib-enabled") ? $("ltx-ltxlib-enabled").checked : false,
       LTXLIB_BASE: val("ltx-ltxlib-base"),
       LTXLIB_COOKIE: rawVal("ltx-ltxlib-cookie").trim(),
@@ -4066,6 +4068,7 @@
     if (obj.skipped_submitted) why.push(`已提交 ${obj.skipped_submitted}`);
     if (obj.skipped_ltx) why.push(`已是 LTX ${obj.skipped_ltx}`);
     if (obj.skipped_none) why.push(`无资源 ${obj.skipped_none}`);
+    if (obj.skipped_pending) why.push(`待提取 ${obj.skipped_pending}`);
     return obj.skipped ? `跳过 ${obj.skipped} 个${why.length ? `（${why.join("、")}）` : ""}` : "";
   }
 
@@ -4104,6 +4107,9 @@
         `将要下载的资源数：${pre.total} 个`,
       ];
       if (skipText) lines.push(`自动${skipText}`);
+      if (pre.pending_count > 0) {
+        lines.push(`其中 ${pre.pending_count} 个需先通过 Avdb 提取链接，可能消耗 Jasna 下载额度。`);
+      }
       if (pre.dry_run) lines.push("当前为模拟运行模式，仅记录日志，不会真正提交下载。");
       lines.push("点击「确认」后开始批量下载。");
 
@@ -4169,6 +4175,12 @@
     if (st === "submitted") return '<span class="ltx-badge ok">已提交 ✓</span>';
     if (st === "dry_run") return '<span class="ltx-badge warn">模拟提交</span>';
     if (st === "failed") return `<span class="ltx-badge bad" title="${escapeHtml(item.download_note || "提交失败")}">提交失败</span>`;
+    if (item.source_state === "found" && item.source_link_pending) {
+      if (item.source_link_status === "resolving") {
+        return `<span class="ltx-badge warn" title="${escapeHtml(item.source_note || "Avdb 正在提取链接")}">提取中</span>`;
+      }
+      return `<span class="ltx-badge warn" title="${escapeHtml(item.source_note || "需先通过 Avdb 提取链接（可能消耗 Jasna 额度）")}">待提取</span>`;
+    }
     if (item.source_state === "found") return `<span class="ltx-badge warn">可补 · ${item.source_count || 1}源</span>`;
     if (item.source_state === "none") return '<span class="ltx-badge">无资源</span>';
     if (item.source_state === "error") return `<span class="ltx-badge bad" title="${escapeHtml(item.source_note || "搜索失败")}">搜索失败</span>`;
@@ -4303,9 +4315,11 @@
         const dstr = ltxShortDate(it.updated_at);
         if (dstr) metaParts.push(dstr);
 
+        const isPendingLink = !!(it.source_state === "found" && it.source_link_pending && it.download_state !== "submitted");
+        const pendingStatus = String(it.source_link_status || "");
         const btn = it.is_ltx
           ? ""
-          : `<button type="button" class="btn btn-xs ltx-dl" data-fanhao="${fh}">下载</button>`;
+          : `<button type="button" class="btn btn-xs ltx-dl" data-fanhao="${fh}"${isPendingLink ? ` data-pending="1" data-link-status="${escapeHtml(pendingStatus)}"` : ""}>${isPendingLink ? "提取下载" : "下载"}</button>`;
 
         const metaTitle = (it.download_state === "failed" && it.download_note)
           ? it.download_note
@@ -4364,22 +4378,67 @@
     updateLtxSelectionUI();
   }
 
+  async function ltxConfirmExtract(fanhao, linkStatus, detail) {
+    const resolving = linkStatus === "resolving";
+    const title = resolving ? "等待 Avdb 提取链接" : "确认提取链接并下载";
+    const lines = [
+      `番号：${fanhao}`,
+      resolving
+        ? "该资源已在 Avdb 取链队列中，继续等待不会重复触发提取或再次扣费。"
+        : "该资源尚未提取链接，将使用 Avdb 的 TG 监控账号先提取链接（Jasna 首次取得收费链接会消耗下载额度）。",
+    ];
+    if (detail) lines.push(detail);
+    lines.push(resolving ? "点击「确认」后开始轮询等待出链并提交下载。" : "点击「确认」后开始提取并提交下载。");
+    return await confirmDialog(title, lines.join("\n"), "确认", true);
+  }
+
   async function downloadLtxOne(fanhao, btn) {
     const old = btn.textContent;
+    const isPending = btn.dataset.pending === "1";
+    const linkStatus = btn.dataset.linkStatus || "";
+    const autoExtract = !!(state.ltxCfg && state.ltxCfg.AVDB_AUTO_EXTRACT);
+    let allowExtract = false;
+
+    if (isPending && !autoExtract) {
+      const ok = await ltxConfirmExtract(fanhao, linkStatus, "");
+      if (!ok) return;
+      allowExtract = true;
+    } else if (isPending && autoExtract) {
+      allowExtract = true;
+    }
+
     btn.disabled = true;
-    btn.textContent = "提交中…";
+    btn.textContent = allowExtract ? "提取并下载中…" : "提交中…";
     try {
-      const res = await apiPost("/api/ltx/download", { fanhao });
+      let res = await apiPost(
+        "/api/ltx/download",
+        allowExtract ? { fanhao, allow_extract: true } : { fanhao }
+      );
+      if (!res.ok && res.needs_extract_confirm && !allowExtract) {
+        const ok = await ltxConfirmExtract(fanhao, res.link_status || "", res.error || "");
+        if (!ok) {
+          btn.disabled = false;
+          btn.textContent = old;
+          return;
+        }
+        allowExtract = true;
+        btn.textContent = "提取并下载中…";
+        res = await apiPost("/api/ltx/download", { fanhao, allow_extract: true });
+      }
       if (res.ok) {
         if (res.dry_run) {
           toast(res.provider === "ltxlib" ? `${fanhao} 模拟提交成功（LTXLib 兜底）` : `${fanhao} 模拟提交成功`);
         } else if (res.provider === "ltxlib") {
           toast(`${fanhao} 已通过 LTXLib 兜底提交至 CD2`);
+        } else if (res.extracted) {
+          toast(`${fanhao} 已提取链接并提交下载`);
         } else if (res.fallback) {
           toast(res.section ? `${fanhao} 已提交下载（回退至 ${res.section}）` : `${fanhao} 已提交下载（已回退提交）`);
         } else {
           toast(`${fanhao} 已提交下载`);
         }
+      } else if (res.link_pending && res.link_status === "resolving") {
+        toast(`${fanhao} 已触发提取，正在等待 TG 机器人回复，请稍后重试`);
       } else {
         toast(`${fanhao} 失败：${res.error || ""}`);
       }

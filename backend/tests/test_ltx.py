@@ -1903,6 +1903,222 @@ def section_n():
     )
 
 
+def section_pending_extract():
+    print("[O] Avdb 待提取链接（link_pending）适配")
+    reset_store()
+    FAKE.reset()
+    old_intervals = ltx.AVDB_EXTRACT_POLL_INTERVALS
+    ltx.AVDB_EXTRACT_POLL_INTERVALS = (0, 0)
+    try:
+        # ---- O1: 默认配置 AVDB_AUTO_EXTRACT=False ----
+        cfg_def = ltx_store.normalize_ltx_config({})
+        check("O1 默认关闭自动提取", cfg_def.get("AVDB_AUTO_EXTRACT") is False)
+
+        # ---- O2: 混合候选排序（现成链接严格优先于待提取，即便待提取体积更大/板块更靠前） ----
+        rows_mix = [
+            {"tid": 1, "section": "LTX破解", "size": "20 GB", "link_pending": True, "link_source_key": "k1", "title": "待提取大"},
+            {"tid": 2, "section": "LTXJAV", "size": "5 GB", "link_pending": False, "title": "现成小"},
+            {"tid": 3, "section": "LTX破解", "size": "2 GB", "link_pending": False, "title": "现成破解"},
+        ]
+        sorted_mix, known_mix = ltx.filter_by_section(rows_mix, ["LTX破解", "LTXJAV"])
+        check(
+            "O2 现成链接优先于待提取",
+            known_mix is True and [r["tid"] for r in sorted_mix] == [3, 2, 1],
+            str([r["tid"] for r in sorted_mix]),
+        )
+
+        # 仅用 _sort_by_size_desc 也应把现成链接放前面
+        sorted_sz = ltx._sort_by_size_desc(rows_mix[:2])
+        check("O2b 体积排序现成优先", [r["tid"] for r in sorted_sz] == [2, 1], str([r["tid"] for r in sorted_sz]))
+
+        # ---- O3: 混合候选直接下载现成链接，不触发 /extract ----
+        ltx_store.save_ltx_config(
+            base_cfg(DRY_RUN=False, AVDB_AUTO_EXTRACT=False, SECTIONS=["LTX破解", "LTXJAV"], LIBRARIES=[lib(sections=["LTX破解", "LTXJAV"])])
+        )
+        FAKE.reset()
+        FAKE.add("POST", "/api/v1/articles/search", lambda u, k: Resp(200, {"code": 0, "data": list(rows_mix)}))
+        FAKE.add("GET", "/api/v1/articles/download", lambda u, k: Resp(200, {"code": 0, "message": "ok"}))
+        FAKE.add("POST", "/api/v1/telegram-monitor/articles/", lambda u, k: Resp(200, {"code": 0, "data": {"queued": False}}))
+        res_mix = ltx.download_by_fanhao("SNOS-100", dry_run=False)
+        check(
+            "O3 混合候选下现成且不调 extract",
+            res_mix.get("ok") is True and res_mix.get("tid") == 3 and FAKE.count("POST", "/extract") == 0,
+            f"{res_mix} / extract={FAKE.count('POST', '/extract')}",
+        )
+
+        # ---- O4: 默认关闭自动提取：扫描写入 source_link_pending，定时补全跳过不调 /extract ----
+        reset_store()
+        ltx_store.save_ltx_config(
+            base_cfg(DRY_RUN=False, AVDB_AUTO_EXTRACT=False, SECTIONS=["LTX破解"], LIBRARIES=[lib(sections=["LTX破解"])])
+        )
+        pending_row = {
+            "tid": 284,
+            "section": "LTX破解",
+            "size": "8 GB",
+            "link_pending": True,
+            "link_status": "",
+            "link_source_key": "src-284",
+            "title": "SNOS-284 待提取",
+        }
+        FAKE.reset()
+        FAKE.add("GET", "/Items", lambda u, k: Resp(200, {"Items": [{"Id": "e284", "Name": "SNOS-284", "Path": "/m/SNOS-284.mp4"}]}))
+        FAKE.add("POST", "/api/v1/articles/library-status", lambda u, k: Resp(200, {"code": 0, "data": []}))
+        FAKE.add("POST", "/api/v1/articles/search", lambda u, k: Resp(200, {"code": 0, "data": [pending_row]}))
+        FAKE.add("GET", "/api/v1/articles/download", lambda u, k: Resp(400, {"code": 400, "message": "文章不存在或已排除"}))
+        FAKE.add("POST", "/api/v1/telegram-monitor/articles/", lambda u, k: Resp(200, {"code": 0, "data": {"queued": False}}))
+
+        res_scan = ltx.run_library_task("lib1", trigger="schedule", dry_run=False, mode="full", auto_submit=True)
+        it_284 = ltx_store.get_item("SNOS-284")
+        check(
+            "O4a 定时补全默认跳过待提取且不调 extract/download",
+            res_scan.get("ok") is True
+            and res_scan.get("submitted") == 0
+            and it_284.get("source_link_pending") is True
+            and it_284.get("download_state") != "failed"
+            and FAKE.count("POST", "/extract") == 0
+            and FAKE.count("GET", "/articles/download") == 0,
+            f"{res_scan} / {it_284}",
+        )
+
+        # ---- O4b: 批量预检计入 skipped_pending ----
+        client = create_app().test_client()
+        r_pre = client.post("/api/ltx/download_batch", json={"fanhaos": ["SNOS-284"], "preview": True})
+        jp = r_pre.get_json() or {}
+        check(
+            "O4b 批量预检跳过待提取",
+            r_pre.status_code == 400 and jp.get("skipped_pending") == 1,
+            str(jp),
+        )
+
+        # ---- O4c: 手动单条未传 allow_extract 返回 needs_extract_confirm ----
+        r_one = client.post("/api/ltx/download", json={"fanhao": "SNOS-284", "dry_run": False})
+        jo = r_one.get_json() or {}
+        check(
+            "O4c 手动单条未确认不调 extract",
+            r_one.status_code == 400
+            and jo.get("needs_extract_confirm") is True
+            and jo.get("link_pending") is True
+            and FAKE.count("POST", "/extract") == 0,
+            str(jo),
+        )
+
+        # ---- O5: DRY_RUN=True 绝不调用 /extract ----
+        res_dry = ltx.download_by_fanhao("SNOS-284", dry_run=True, allow_extract=True)
+        check(
+            "O5 DRY_RUN 绝不调 extract",
+            res_dry.get("ok") is True and res_dry.get("dry_run") is True and FAKE.count("POST", "/extract") == 0,
+            f"{res_dry} / extract={FAKE.count('POST', '/extract')}",
+        )
+
+        # ---- O6: 即时提取（queued=False）→ 重查出链 → 提交下载成功 ----
+        extract_calls = []
+        search_seq = {"n": 0}
+
+        def _search_instant(u, k):
+            search_seq["n"] += 1
+            if search_seq["n"] == 1:
+                return Resp(200, {"code": 0, "data": [pending_row]})
+            return Resp(200, {"code": 0, "data": [{**pending_row, "link_pending": False, "tid": 2840, "title": "SNOS-284 已出链"}]})
+
+        def _extract_instant(u, k):
+            extract_calls.append({"url": u, "json": k.get("json")})
+            return Resp(200, {"code": 0, "data": {"queued": False}})
+
+        FAKE.reset()
+        FAKE.add("POST", "/api/v1/articles/search", _search_instant)
+        FAKE.add("POST", "/api/v1/telegram-monitor/articles/284/extract", _extract_instant)
+        FAKE.add("GET", "/api/v1/articles/download", lambda u, k: Resp(200, {"code": 0, "message": "ok"}))
+        res_inst = ltx.download_by_fanhao("SNOS-284", dry_run=False, allow_extract=True)
+        it_inst = ltx_store.get_item("SNOS-284")
+        check(
+            "O6 即时提取后出链并提交成功",
+            res_inst.get("ok") is True
+            and res_inst.get("extracted") is True
+            and res_inst.get("tid") == 2840
+            and it_inst.get("source_link_pending") is False
+            and it_inst.get("download_state") == "submitted"
+            and len(extract_calls) == 1
+            and extract_calls[0]["json"] == {"confirmed": True, "source_key": "src-284", "retry": False},
+            f"{res_inst} / {extract_calls}",
+        )
+
+        # ---- O7: 异步排队（queued=True）→ 轮询出链 → 提交下载成功 ----
+        search_q = {"n": 0}
+
+        def _search_queued(u, k):
+            search_q["n"] += 1
+            if search_q["n"] < 3:
+                return Resp(200, {"code": 0, "data": [{**pending_row, "link_status": "resolving" if search_q["n"] == 2 else ""}]})
+            return Resp(200, {"code": 0, "data": [{**pending_row, "link_pending": False, "tid": 2841}]})
+
+        FAKE.reset()
+        FAKE.add("POST", "/api/v1/articles/search", _search_queued)
+        FAKE.add("POST", "/api/v1/telegram-monitor/articles/284/extract", lambda u, k: Resp(200, {"code": 0, "data": {"queued": True}}))
+        FAKE.add("GET", "/api/v1/articles/download", lambda u, k: Resp(200, {"code": 0, "message": "ok"}))
+        res_q = ltx.download_by_fanhao("SNOS-284", dry_run=False, allow_extract=True)
+        check(
+            "O7 异步排队轮询出链并提交",
+            res_q.get("ok") is True and res_q.get("extracted") is True and res_q.get("tid") == 2841 and FAKE.count("POST", "/extract") == 1,
+            str(res_q),
+        )
+
+        # ---- O8: link_status=resolving 时不重复调用 /extract，超时返回 resolving ----
+        FAKE.reset()
+        FAKE.add("POST", "/api/v1/articles/search", lambda u, k: Resp(200, {"code": 0, "data": [{**pending_row, "link_status": "resolving"}]}))
+        FAKE.add("POST", "/api/v1/telegram-monitor/articles/", lambda u, k: Resp(200, {"code": 0, "data": {"queued": True}}))
+        res_rs = ltx.download_by_fanhao("SNOS-284", dry_run=False, allow_extract=True)
+        check(
+            "O8 resolving 不重复调 extract 且保留状态",
+            res_rs.get("ok") is False
+            and res_rs.get("link_pending") is True
+            and res_rs.get("link_status") == "resolving"
+            and FAKE.count("POST", "/extract") == 0,
+            f"{res_rs} / extract={FAKE.count('POST', '/extract')}",
+        )
+
+        # ---- O9: link_status=failed 时传 retry=True，轮询仍 failed 立即中止 ----
+        retry_payloads = []
+        FAKE.reset()
+        FAKE.add("POST", "/api/v1/articles/search", lambda u, k: Resp(200, {"code": 0, "data": [{**pending_row, "link_status": "failed", "link_error": "额度不足"}]}))
+        FAKE.add("POST", "/api/v1/telegram-monitor/articles/284/extract", lambda u, k: (retry_payloads.append(k.get("json")), Resp(200, {"code": 0, "data": {"queued": True}}))[1])
+        res_fl = ltx.download_by_fanhao("SNOS-284", dry_run=False, allow_extract=True)
+        check(
+            "O9 failed 传 retry=True 并中止返回错误",
+            res_fl.get("ok") is False
+            and res_fl.get("link_status") == "failed"
+            and "额度不足" in str(res_fl.get("error") or "")
+            and len(retry_payloads) == 1
+            and retry_payloads[0].get("retry") is True,
+            f"{res_fl} / {retry_payloads}",
+        )
+
+        # ---- O10: 配置开启 AVDB_AUTO_EXTRACT=True 后定时与 API 批量自动提取 ----
+        ltx_store.save_ltx_config(
+            base_cfg(DRY_RUN=False, AVDB_AUTO_EXTRACT=True, SECTIONS=["LTX破解"], LIBRARIES=[lib(sections=["LTX破解"])])
+        )
+        ltx_store.upsert_item("SNOS-284", title="SNOS-284", library_id="lib1", is_ltx=False, source_state="found", source_link_pending=True)
+        r_pre_on = client.post("/api/ltx/download_batch", json={"fanhaos": ["SNOS-284"], "preview": True})
+        jpo = r_pre_on.get_json() or {}
+        check(
+            "O10 开启自动提取后批量预检计入 pending_count",
+            r_pre_on.status_code == 200 and jpo.get("pending_count") == 1 and jpo.get("skipped_pending") == 0,
+            str(jpo),
+        )
+
+        # ---- O11: 前端静态结构断言 ----
+        html_path = os.path.join(BASE, "app", "templates", "index.html")
+        js_path = os.path.join(BASE, "app", "static", "js", "app.js")
+        with open(html_path, "r", encoding="utf-8") as f:
+            html_txt = f.read()
+        with open(js_path, "r", encoding="utf-8") as f:
+            js_txt = f.read()
+        check("O11a index.html 含自动提取开关", 'id="ltx-avdb-auto-extract"' in html_txt)
+        check("O11b app.js 含 AVDB_AUTO_EXTRACT", "AVDB_AUTO_EXTRACT" in js_txt)
+        check("O11c app.js 含 allow_extract 与 needs_extract_confirm", "allow_extract" in js_txt and "needs_extract_confirm" in js_txt)
+    finally:
+        ltx.AVDB_EXTRACT_POLL_INTERVALS = old_intervals
+
+
 def main():
     try:
         section_a()
@@ -1919,6 +2135,7 @@ def main():
         section_l()
         section_m()
         section_n()
+        section_pending_extract()
     finally:
         ltx.requests = _REAL_REQUESTS
         shutil.rmtree(TMP, ignore_errors=True)

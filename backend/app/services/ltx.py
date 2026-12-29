@@ -34,6 +34,8 @@ emby_logger = categorized("emby")
 TIMEOUT = 20
 # 两次 avdb 请求之间的间隔，避免把自建服务打满
 AVDB_GAP = 0.25
+# 触发 Avdb 异步取链后的轮询退避间隔（秒，与 Avdb 前端一致）
+AVDB_EXTRACT_POLL_INTERVALS = (2.0, 3.0, 5.0, 8.0, 12.0, 15.0, 20.0)
 # Emby 分页大小
 EMBY_PAGE = 200
 # 单个媒体库最多扫描多少个条目（防跑飞）
@@ -825,14 +827,62 @@ def _size_label_of(item: dict) -> str:
 
 
 def _sort_by_size_desc(items: list[dict]) -> list[dict]:
-    """稳定排序：体积从大到小，未知体积（-1.0）排在所有已知正体积之后。"""
+    """稳定排序：已有现成链接严格优先于待提取链接，同组内体积从大到小（未知体积排最后）。"""
     out = list(items)
-    out.sort(key=lambda it: -_size_bytes_of(it))
+    out.sort(key=lambda it: (1 if _is_link_pending(it) else 0, -_size_bytes_of(it)))
     return out
 
 
+def _is_link_pending(item: dict) -> bool:
+    """判断 avdb 搜索结果条目是否处于「待提取链接」状态（link_pending）。"""
+    if not isinstance(item, dict):
+        return False
+    val = _first(item, "link_pending", "linkPending", default=False)
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "1", "yes")
+    return bool(val)
+
+
+def _link_status_of(item: dict) -> str:
+    """读取待提取条目的状态：resolving / failed / 其它为空或待提取。"""
+    if not isinstance(item, dict):
+        return ""
+    val = _first(item, "link_status", "linkStatus", default="")
+    return str(val or "").strip().lower()
+
+
+def _link_source_key_of(item: dict) -> str:
+    """读取触发 Avdb 提取链接必填的校验键 link_source_key。"""
+    if not isinstance(item, dict):
+        return ""
+    val = _first(item, "link_source_key", "linkSourceKey", default="")
+    return str(val or "").strip()
+
+
+def _link_error_of(item: dict) -> str:
+    """读取待提取条目上次提取失败的错误信息 link_error。"""
+    if not isinstance(item, dict):
+        return ""
+    val = _first(item, "link_error", "linkError", default="")
+    return str(val or "").strip()
+
+
+def _pending_summary(item: dict) -> str:
+    """按待提取状态生成简洁中文提示（提及可能消耗 Jasna 额度）。"""
+    status = _link_status_of(item)
+    if status == "resolving":
+        return "Avdb 正在提取链接（TG 机器人处理中），请稍后刷新或重试，避免重复扣费"
+    if status == "failed":
+        err = _link_error_of(item)
+        head = f"Avdb 上次提取链接失败（{err}）" if err else "Avdb 上次提取链接失败"
+        return f"{head}；重新提取可能消耗 Jasna 额度"
+    return "该资源尚未提取链接，需先通过 Avdb 提取（可能消耗 Jasna 额度）"
+
+
 def filter_by_section(items: list[dict], sections: list[str]) -> tuple[list[dict], bool]:
-    """按已选资源板块过滤并按「板块优先级 → 同板块体积从大到小」稳定排序（精确相等，避免 LTX 误撞 LTX破解/LTXJAV）。
+    """按已选资源板块过滤并按「现成链接优先 → 板块优先级 → 同板块体积从大到小」稳定排序。
 
     返回 ``(命中条目, 是否识别到了板块字段)``。
     """
@@ -845,7 +895,13 @@ def filter_by_section(items: list[dict], sections: list[str]) -> tuple[list[dict
         return _sort_by_size_desc(items), False
     wanted_set = set(order_low)
     hits = [it for it in items if _section_of(it).lower() in wanted_set]
-    hits.sort(key=lambda it: (_section_rank(_section_of(it), order_low), -_size_bytes_of(it)))
+    hits.sort(
+        key=lambda it: (
+            1 if _is_link_pending(it) else 0,
+            _section_rank(_section_of(it), order_low),
+            -_size_bytes_of(it),
+        )
+    )
     return hits, True
 
 
@@ -895,15 +951,25 @@ def search_and_pick(
     if known:
         return filtered, (_section_of(filtered[0]) if filtered else ""), ""
 
+    first_pending_rows: list[dict] = []
+    first_pending_sec = ""
     for idx, sec in enumerate(wanted):
         if idx > 0 and AVDB_GAP > 0:
             time.sleep(AVDB_GAP)
         sub_rows, sub_err = avdb_search(cfg, token, number, lib, section=sec)
         if sub_err:
             return [], "", sub_err
-        if sub_rows:
-            sorted_sub = _sort_by_size_desc(sub_rows)
+        if not sub_rows:
+            continue
+        sorted_sub = _sort_by_size_desc(sub_rows)
+        has_ready = any(not _is_link_pending(r) for r in sorted_sub)
+        if has_ready:
             return sorted_sub, (_section_of(sorted_sub[0]) or sec), ""
+        if not first_pending_rows:
+            first_pending_rows = sorted_sub
+            first_pending_sec = _section_of(sorted_sub[0]) or sec
+    if first_pending_rows:
+        return first_pending_rows, first_pending_sec, ""
     return [], "", ""
 
 
@@ -1101,6 +1167,151 @@ def avdb_submit(cfg: dict, token: str, tid: int) -> tuple[bool, str]:
         return False, link_err
 
 
+def avdb_extract_link(
+    cfg: dict, token: str, tid: int, source_key: str, retry: bool = False
+) -> tuple[bool, bool, str]:
+    """触发 Avdb 为待提取条目取链（``POST /api/v1/telegram-monitor/articles/{tid}/extract``）。
+
+    返回 ``(ok, queued, error)``：``queued=False`` 表示即时出链，``queued=True`` 表示已入队等待 TG 机器人回复。
+    """
+    base = _avdb_base(cfg)
+    src_key = str(source_key or "").strip()
+    if not base:
+        return False, False, "未填写 avdb 地址"
+    if not tid or not src_key:
+        return False, False, "缺少 tid 或 link_source_key，无法触发提取"
+
+    can_relogin = bool(cfg.get("AVDB_USER") and cfg.get("AVDB_PASS"))
+    cur_token = token
+    r = None
+    for attempt in range(2):
+        try:
+            r = requests.post(
+                f"{base}/api/v1/telegram-monitor/articles/{tid}/extract",
+                json={"confirmed": True, "source_key": src_key, "retry": bool(retry)},
+                headers=_avdb_headers(cur_token),
+                timeout=TIMEOUT,
+            )
+        except Exception as e:  # noqa: BLE001
+            return False, False, f"触发提取链接异常: {e}"
+        if r.status_code in (401, 403) and attempt == 0 and can_relogin:
+            new_tok, _err = avdb_token(cfg, force_login=True)
+            if new_tok and new_tok != cur_token:
+                cur_token = new_tok
+                continue
+        break
+
+    if r is None:
+        return False, False, "触发提取链接失败"
+    if r.status_code in (401, 403):
+        if not looks_like_jwt(cur_token):
+            return False, False, (
+                "avdb 的提取链接接口只认 JWT，访问令牌不够："
+                "请填 avdb 账号密码（自动登录），或浏览器登录后把 JWT 粘到 Token 框"
+            )
+        return False, False, "avdb 凭据无效或已过期（JWT 会过期，请重新登录或填账号密码）"
+    if r.status_code != 200:
+        msg = ""
+        try:
+            msg = _avdb_extract_msg(r.json())
+        except Exception:  # noqa: BLE001
+            msg = ""
+        return False, False, (f"extract 返回 {r.status_code}: {msg}" if msg else f"extract 返回 {r.status_code}")
+
+    try:
+        payload = r.json()
+    except Exception:  # noqa: BLE001
+        return False, False, "avdb 提取链接接口返回的不是 JSON"
+    ok_biz, biz_err = _avdb_check_payload(payload)
+    if not ok_biz:
+        return False, False, biz_err
+
+    data = _first(payload, "data", default=payload)
+    queued = True
+    if isinstance(data, dict):
+        queued = bool(_first(data, "queued", default=True))
+    return True, queued, ""
+
+
+def avdb_extract_and_wait(
+    cfg: dict,
+    token: str,
+    key: str,
+    lib: dict | None,
+    pending_row: dict,
+) -> tuple[list[dict], str, str, dict]:
+    """为单个待提取条目触发取链并按退避策略轮询重查，直到出链、失败或超时。
+
+    返回 ``(ready_rows, picked_section, error, meta)``。
+    若原状态已是 ``resolving``，严禁重复调用 ``/extract``（防止重复扣费），直接进入轮询等待。
+    """
+    tid = _num(_first(pending_row, *_TID_KEYS))
+    source_key = _link_source_key_of(pending_row)
+    status = _link_status_of(pending_row)
+
+    if status == "resolving":
+        queued = True
+        extracted = False
+        intervals = tuple(AVDB_EXTRACT_POLL_INTERVALS)
+        logger.info(f"   [-] ⏳ [提取中] {key} (tid={tid}) Avdb 已在取链中，直接轮询等待回复（不重复触发）")
+    else:
+        ok, queued, err = avdb_extract_link(
+            cfg, token, tid, source_key, retry=(status == "failed")
+        )
+        if not ok:
+            return (
+                [],
+                "",
+                err,
+                {"extracted": False, "queued": False, "status": "error", "tid": tid},
+            )
+        extracted = True
+        if queued:
+            intervals = tuple(AVDB_EXTRACT_POLL_INTERVALS)
+            logger.info(f"   [-] ⏳ [提取排队] {key} (tid={tid}) 已加入 Avdb 提取队列，开始轮询等待出链")
+        else:
+            intervals = (0.0,) + tuple(AVDB_EXTRACT_POLL_INTERVALS[:2])
+            logger.info(f"   [-] 🔗 [即时提取] {key} (tid={tid}) Avdb 已取得链接，刷新检索结果")
+
+    for wait_s in intervals:
+        if wait_s > 0:
+            time.sleep(wait_s)
+        rows, picked_sec, s_err = search_and_pick(cfg, token, key, lib)
+        if s_err:
+            continue
+        ready_rows = [r for r in rows if not _is_link_pending(r)]
+        if ready_rows:
+            return (
+                ready_rows,
+                picked_sec,
+                "",
+                {"extracted": extracted, "queued": queued, "status": "ready", "tid": tid},
+            )
+        # 检查对应待提取条目是否已明确转为 failed
+        for r in rows:
+            if not _is_link_pending(r):
+                continue
+            r_src = _link_source_key_of(r)
+            r_tid = _num(_first(r, *_TID_KEYS))
+            if (source_key and r_src == source_key) or (tid and r_tid == tid):
+                if _link_status_of(r) == "failed":
+                    err_msg = _link_error_of(r) or "Avdb 提取链接失败"
+                    return (
+                        [],
+                        picked_sec,
+                        err_msg,
+                        {"extracted": extracted, "queued": queued, "status": "failed", "tid": tid},
+                    )
+                break
+
+    return (
+        [],
+        "",
+        "已触发 Avdb 提取链接，正在等待 TG 机器人回复，请稍后重试下载",
+        {"extracted": extracted, "queued": True, "status": "resolving", "tid": tid},
+    )
+
+
 def _cand_label(section: str, size_label: str, tid: int) -> str:
     head = "/".join(p for p in (section, size_label) if p)
     if tid:
@@ -1115,12 +1326,13 @@ def submit_with_fallback(
     lib: dict | None,
     rows: list[dict],
     picked_section: str = "",
+    allow_extract: bool = False,
 ) -> dict:
-    """按「板块优先级 → 同板块体积从大到小」逐个尝试提交下载，全部失败才算失败。
+    """按「现成链接优先 → 板块优先级 → 同板块体积从大到小」逐个尝试提交下载。
 
-    主路径：``rows`` 已由 ``search_and_pick()`` 按板块优先级与体积降序排好，按序去重提交。
-    兼容路径：若响应不含板块字段，首命中板块的全部候选均失败后，按 ``effective_sections()``
-    顺序懒加载查询后续板块并同样按体积降序依次提交。
+    若全部现成链接均失败或不存在，且存在 ``link_pending`` 候选：
+    - ``allow_extract=False``：绝不调 ``/extract`` 或 ``/download``，直接返回 ``needs_extract_confirm=True``；
+    - ``allow_extract=True``：优先对首个待提取候选调用 ``avdb_extract_and_wait()``，出链后再提交下载。
     """
     tried_tids: set[int] = set()
     tried: list[dict] = []
@@ -1128,10 +1340,14 @@ def submit_with_fallback(
     attempt_idx = 0
     total_seen = len(rows)
     rows_have_section = any(bool(_section_of(r)) for r in rows)
+    ready_rows = [r for r in rows if not _is_link_pending(r)]
+    pending_rows = [r for r in rows if _is_link_pending(r)]
 
-    def _try_rows(cand_rows: list[dict], fallback_sec: str) -> dict | None:
+    def _try_rows(cand_rows: list[dict], fallback_sec: str, extracted_flag: bool = False) -> dict | None:
         nonlocal attempt_idx
         for row in cand_rows:
+            if _is_link_pending(row):
+                continue
             tid = _num(_first(row, *_TID_KEYS))
             title = str(_first(row, "title", "name", default="") or "")
             sec = _section_of(row) or fallback_sec
@@ -1161,14 +1377,16 @@ def submit_with_fallback(
                 tried.append({"tid": tid, "section": sec, "size": size_label, "ok": True, "note": submit_note})
                 is_fallback = len(failures) > 0
                 note = submit_note
+                if extracted_flag:
+                    note = f"{note}（已提取链接）"
                 if is_fallback:
                     first_sec = failures[0]["section"]
                     if sec and first_sec and sec.lower() != first_sec.lower():
-                        note = f"{submit_note} [回退自 {first_sec} → {sec}]"
+                        note = f"{note} [回退自 {first_sec} → {sec}]"
                     elif sec != first_sec:
-                        note = f"{submit_note} [回退自 {first_sec or '首选项'} → {sec or label}]"
+                        note = f"{note} [回退自 {first_sec or '首选项'} → {sec or label}]"
                     else:
-                        note = f"{submit_note} [同板块回退至 {label}]"
+                        note = f"{note} [同板块回退至 {label}]"
                 return {
                     "ok": True,
                     "tid": tid,
@@ -1179,6 +1397,10 @@ def submit_with_fallback(
                     "note": note,
                     "error": "",
                     "fallback": is_fallback,
+                    "extracted": extracted_flag,
+                    "link_pending": False,
+                    "link_status": "",
+                    "needs_extract_confirm": False,
                     "tried": tried,
                     "count": total_seen,
                 }
@@ -1186,12 +1408,13 @@ def submit_with_fallback(
             tried.append({"tid": tid, "section": sec, "size": size_label, "ok": False, "error": submit_note})
         return None
 
-    # 第一阶段：按当前候选队列顺序尝试（已按板块优先级 → 体积从大到小排序）
-    hit = _try_rows(rows, "" if rows_have_section else picked_section)
-    if hit is not None:
-        return hit
+    # 第一阶段：按当前现成候选队列顺序尝试（已按板块优先级 → 体积从大到小排序）
+    if ready_rows:
+        hit = _try_rows(ready_rows, "" if rows_have_section else picked_section)
+        if hit is not None:
+            return hit
 
-    # 第二阶段：响应不含板块字段时，懒加载继续查询后续优先级板块
+    # 第二阶段：响应不含板块字段时，懒加载继续查询后续优先级板块的现成链接
     if not rows_have_section:
         wanted = effective_sections(cfg, lib)
         if len(wanted) > 1:
@@ -1217,9 +1440,84 @@ def submit_with_fallback(
                     continue
                 sorted_sub = _sort_by_size_desc(sub_rows)
                 total_seen += len(sorted_sub)
-                hit = _try_rows(sorted_sub, next_sec)
-                if hit is not None:
-                    return hit
+                sub_ready = [r for r in sorted_sub if not _is_link_pending(r)]
+                sub_pending = [r for r in sorted_sub if _is_link_pending(r)]
+                if sub_pending:
+                    pending_rows.extend(sub_pending)
+                if sub_ready:
+                    hit = _try_rows(sub_ready, next_sec)
+                    if hit is not None:
+                        return hit
+
+    # 第三阶段：无可用现成链接，若存在待提取候选则按 allow_extract 分流
+    if pending_rows:
+        target = pending_rows[0]
+        p_tid = _num(_first(target, *_TID_KEYS))
+        p_title = str(_first(target, "title", "name", default="") or "")
+        p_sec = _section_of(target) or picked_section
+        p_site = p_sec or _site_of(target)
+        p_status = _link_status_of(target)
+        if not allow_extract:
+            msg = _pending_summary(target)
+            return {
+                "ok": False,
+                "tid": p_tid,
+                "title": p_title,
+                "section": p_sec,
+                "site": p_site,
+                "note": msg,
+                "error": msg,
+                "fallback": False,
+                "extracted": False,
+                "link_pending": True,
+                "link_status": p_status,
+                "needs_extract_confirm": True,
+                "tried": tried,
+                "count": total_seen,
+            }
+
+        ext_rows, ext_sec, ext_err, ext_meta = avdb_extract_and_wait(cfg, token, key, lib, target)
+        if ext_rows:
+            hit = _try_rows(ext_rows, ext_sec or p_sec, extracted_flag=True)
+            if hit is not None:
+                return hit
+            if failures:
+                summary = failures[-1]["error"]
+            else:
+                summary = "提取链接成功，但未找到可提交的有效资源"
+            return {
+                "ok": False,
+                "tid": p_tid,
+                "title": p_title,
+                "section": ext_sec or p_sec,
+                "site": p_site,
+                "note": summary,
+                "error": summary,
+                "fallback": False,
+                "extracted": True,
+                "link_pending": False,
+                "link_status": "",
+                "needs_extract_confirm": False,
+                "tried": tried,
+                "count": total_seen,
+            }
+
+        return {
+            "ok": False,
+            "tid": p_tid,
+            "title": p_title,
+            "section": ext_sec or p_sec,
+            "site": p_site,
+            "note": ext_err,
+            "error": ext_err,
+            "fallback": False,
+            "extracted": bool(ext_meta.get("extracted")),
+            "link_pending": True,
+            "link_status": str(ext_meta.get("status") or p_status),
+            "needs_extract_confirm": False,
+            "tried": tried,
+            "count": total_seen,
+        }
 
     # 全部候选与板块均提交失败
     tid0 = _num(_first(rows[0], *_TID_KEYS)) if rows else 0
@@ -1243,6 +1541,10 @@ def submit_with_fallback(
         "note": summary,
         "error": summary,
         "fallback": False,
+        "extracted": False,
+        "link_pending": False,
+        "link_status": "",
+        "needs_extract_confirm": False,
         "tried": tried,
         "count": total_seen,
     }
@@ -1733,6 +2035,9 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
         tid = _num(_first(rows[0], *_TID_KEYS))
         title = str(_first(rows[0], "title", "name", default="") or "")
         site = picked_section or _site_of(rows[0])
+        all_pending = all(_is_link_pending(r) for r in rows)
+        pending_status = _link_status_of(rows[0]) if all_pending else ""
+        pending_note = _pending_summary(rows[0]) if all_pending else ""
         ltx_store.upsert_item(
             key,
             source_state="found",
@@ -1742,6 +2047,9 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
             source_title=title,
             source_site=site,
             source_section=picked_section,
+            source_link_pending=all_pending,
+            source_link_status=pending_status,
+            source_note=pending_note,
         )
         if len(rows) > 1:
             logger.info(
@@ -1750,7 +2058,8 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
             )
 
         if not auto:
-            details.append({"fanhao": key, "title": cand["title"], "state": "找到资源（仅扫描，不自动下载）", "note": title})
+            state_label = "找到待提取资源（仅扫描，不自动提取）" if all_pending else "找到资源（仅扫描，不自动下载）"
+            details.append({"fanhao": key, "title": cand["title"], "state": state_label, "note": pending_note or title})
             continue
         if not dry_run and (ltx_store.get_item(key).get("download_state") == "submitted"):
             details.append({"fanhao": key, "title": cand["title"], "state": "已提交过（跳过）", "note": title})
@@ -1758,17 +2067,33 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
         if submitted >= per_run:
             details.append({"fanhao": key, "title": cand["title"], "state": "找到资源（超出单次上限）", "note": title})
             continue
+        allow_extract = bool(cfg.get("AVDB_AUTO_EXTRACT", False))
+        if all_pending and not allow_extract:
+            logger.info(f"   [-] ⏭️ [跳过待提取] {key} {pending_note}")
+            details.append({"fanhao": key, "title": cand["title"], "state": "跳过待提取链接", "note": pending_note})
+            continue
         if dry_run:
-            logger.info(f"   [-] 🧪 [模拟] 将提交下载: {key} (tid={tid}) {title}")
-            details.append({"fanhao": key, "title": cand["title"], "state": "模拟提交", "note": title})
+            if all_pending:
+                logger.info(f"   [-] 🧪 [模拟] 将先通过 Avdb 提取链接再提交下载: {key} (tid={tid}) {title}")
+                details.append({"fanhao": key, "title": cand["title"], "state": "模拟提取并提交", "note": pending_note or title})
+            else:
+                logger.info(f"   [-] 🧪 [模拟] 将提交下载: {key} (tid={tid}) {title}")
+                details.append({"fanhao": key, "title": cand["title"], "state": "模拟提交", "note": title})
             ltx_store.upsert_item(key, download_state="dry_run")
             continue
 
-        sub = submit_with_fallback(cfg, search_token, key, lib, rows, picked_section)
+        sub = submit_with_fallback(
+            cfg, search_token, key, lib, rows, picked_section, allow_extract=allow_extract
+        )
         time.sleep(AVDB_GAP)
         if sub["ok"]:
             submitted += 1
-            if sub["fallback"]:
+            if sub.get("extracted"):
+                logger.info(
+                    f"   [-] ✅ [下载·已提取] {key} 已提交 (tid={sub['tid']}, 板块={sub['section'] or '未知'}) "
+                    f"{sub['note']} {sub['title']}"
+                )
+            elif sub["fallback"]:
                 logger.info(
                     f"   [-] ✅ [下载·回退] {key} 已提交 (tid={sub['tid']}, 板块={sub['section'] or '未知'}) "
                     f"{sub['note']} {sub['title']}"
@@ -1782,16 +2107,33 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
                 source_title=sub["title"],
                 source_site=sub["site"],
                 source_section=sub["section"],
+                source_link_pending=False,
+                source_link_status="",
+                source_note="",
                 download_state="submitted",
                 download_note=sub["note"],
                 submitted_at=time.time(),
             )
             details.append({"fanhao": key, "title": cand["title"], "state": "已提交下载", "note": sub["title"]})
+        elif sub.get("link_pending") and sub.get("link_status") == "resolving":
+            logger.info(f"   [-] ⏳ [等待取链] {key}: {sub['error']}")
+            ltx_store.upsert_item(
+                key,
+                source_count=sub["count"],
+                source_link_pending=True,
+                source_link_status="resolving",
+                source_note=sub["error"],
+                download_note=sub["error"],
+            )
+            details.append({"fanhao": key, "title": cand["title"], "state": "等待提取链接", "note": sub["error"]})
         else:
             logger.warning(f"   [-] ❌ [下载] {key} 提交失败: {sub['error']}")
             ltx_store.upsert_item(
                 key,
                 source_count=sub["count"],
+                source_link_pending=bool(sub.get("link_pending")),
+                source_link_status=str(sub.get("link_status") or ""),
+                source_note=sub["error"] if sub.get("link_pending") else "",
                 download_state="failed",
                 download_note=sub["error"],
             )
@@ -1869,8 +2211,14 @@ def _default_lib(cfg: dict) -> dict:
     }
 
 
-def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
-    """手动为单个番号找 LTX 资源并提交下载（严格优先 avdb，无资源时按开关走 LTXLib 兜底）。"""
+def download_by_fanhao(
+    fanhao: str, dry_run: bool | None = None, allow_extract: bool | None = None
+) -> dict:
+    """手动为单个番号找 LTX 资源并提交下载（严格优先 avdb，无资源时按开关走 LTXLib 兜底）。
+
+    ``allow_extract`` 为 None 时跟随 ``AVDB_AUTO_EXTRACT`` 配置；
+    显式传入 True 时允许为 ``link_pending`` 条目触发 Avdb 提取链接并轮询等待提交。
+    """
     key = str(fanhao or "").strip().upper()
     if not key:
         return {"ok": False, "error": "番号为空"}
@@ -1880,6 +2228,9 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
     lib = ltx_store.find_library(item.get("library_id") or "") or _default_lib(cfg)
     if dry_run is None:
         dry_run = bool(cfg.get("DRY_RUN", True))
+    eff_allow_extract = (
+        bool(cfg.get("AVDB_AUTO_EXTRACT", False)) if allow_extract is None else bool(allow_extract)
+    )
 
     token, tok_err = avdb_token(cfg)
     if not token:
@@ -1984,6 +2335,9 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
     tid = _num(_first(rows[0], *_TID_KEYS))
     title = str(_first(rows[0], "title", "name", default="") or "")
     site = picked_section or _site_of(rows[0])
+    all_pending = all(_is_link_pending(r) for r in rows)
+    pending_status = _link_status_of(rows[0]) if all_pending else ""
+    pending_note = _pending_summary(rows[0]) if all_pending else ""
 
     if dry_run:
         if not tid:
@@ -1997,10 +2351,16 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
             source_title=title,
             source_site=site,
             source_section=picked_section,
+            source_link_pending=all_pending,
+            source_link_status=pending_status,
+            source_note=pending_note,
             download_state="dry_run",
         )
         ltx_store.save_state()
-        logger.info(f"🧩 [LTX] 🧪 [模拟] 手动提交 {key} (tid={tid}) {title}")
+        if all_pending:
+            logger.info(f"🧩 [LTX] 🧪 [模拟] 手动提取并提交 {key} (tid={tid}) {title}")
+        else:
+            logger.info(f"🧩 [LTX] 🧪 [模拟] 手动提交 {key} (tid={tid}) {title}")
         return {
             "ok": True,
             "fanhao": key,
@@ -2010,10 +2370,52 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
             "title": title,
             "section": picked_section,
             "count": len(rows),
+            "link_pending": all_pending,
+            "link_status": pending_status,
         }
 
-    sub = submit_with_fallback(cfg, token, key, lib, rows, picked_section)
+    if all_pending and not eff_allow_extract:
+        ltx_store.upsert_item(
+            key,
+            source_state="found",
+            source_provider="avdb",
+            source_count=len(rows),
+            source_tid=tid,
+            source_title=title,
+            source_site=site,
+            source_section=picked_section,
+            source_link_pending=True,
+            source_link_status=pending_status,
+            source_note=pending_note,
+        )
+        ltx_store.save_state()
+        logger.info(f"🧩 [LTX] ⏸️ {key} 仅命中待提取链接，等待确认提取: {pending_note}")
+        return {
+            "ok": False,
+            "fanhao": key,
+            "tid": tid,
+            "title": title,
+            "section": picked_section,
+            "count": len(rows),
+            "link_pending": True,
+            "link_status": pending_status,
+            "needs_extract_confirm": True,
+            "error": pending_note,
+            "note": pending_note,
+        }
+
+    sub = submit_with_fallback(
+        cfg, token, key, lib, rows, picked_section, allow_extract=eff_allow_extract
+    )
     ok = bool(sub["ok"])
+    still_pending = bool(sub.get("link_pending"))
+    sub_status = str(sub.get("link_status") or "")
+    if ok:
+        dl_state = "submitted"
+    elif still_pending and sub_status == "resolving":
+        dl_state = None
+    else:
+        dl_state = "failed"
     ltx_store.upsert_item(
         key,
         source_state="found",
@@ -2023,19 +2425,29 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
         source_title=sub["title"],
         source_site=sub["site"],
         source_section=sub["section"],
-        download_state="submitted" if ok else "failed",
+        source_link_pending=False if ok else still_pending,
+        source_link_status="" if ok else sub_status,
+        source_note="" if ok else (sub["error"] if still_pending else ""),
+        download_state=dl_state,
         download_note=sub["note"] if ok else sub["error"],
         submitted_at=time.time() if ok else None,
     )
     ltx_store.save_state()
     if ok:
-        if sub["fallback"]:
+        if sub.get("extracted"):
+            logger.info(
+                f"🧩 [LTX] ✅ 手动提取并提交下载 {key} (tid={sub['tid']}, 板块={sub['section'] or '未知'}) "
+                f"{sub['note']} {sub['title']}"
+            )
+        elif sub["fallback"]:
             logger.info(
                 f"🧩 [LTX] ✅ 手动提交下载（回退）{key} (tid={sub['tid']}, 板块={sub['section'] or '未知'}) "
                 f"{sub['note']} {sub['title']}"
             )
         else:
             logger.info(f"🧩 [LTX] ✅ 手动提交下载 {key} (tid={sub['tid']}) {sub['title']}")
+    elif still_pending and sub_status == "resolving":
+        logger.info(f"🧩 [LTX] ⏳ 手动提取 {key} 已触发，等待 TG 机器人回复: {sub['error']}")
     else:
         logger.warning(f"🧩 [LTX] ❌ 手动提交下载 {key} 失败: {sub['error']}")
     return {
@@ -2048,6 +2460,10 @@ def download_by_fanhao(fanhao: str, dry_run: bool | None = None) -> dict:
         "note": sub["note"],
         "error": sub["error"],
         "fallback": sub["fallback"],
+        "extracted": bool(sub.get("extracted")),
+        "link_pending": still_pending,
+        "link_status": sub_status,
+        "needs_extract_confirm": bool(sub.get("needs_extract_confirm")),
         "tried": sub["tried"],
     }
 

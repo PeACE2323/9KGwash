@@ -59,6 +59,8 @@ DEFAULT_LTX_CONFIG = {
     "MAX_PER_RUN": 30,
     # 模拟运行：只扫描匹配、不真正提交下载
     "DRY_RUN": True,
+    # 默认跳过 Avdb 待提取链接（link_pending），开启后定时补全与批量下载自动调用 Avdb 提取链接
+    "AVDB_AUTO_EXTRACT": False,
     # Emby 定时刷新计划（cron，空 = 关闭）：同步媒体库条目 + 海报缓存，不查 avdb、不下载
     "EMBY_REFRESH_CRON": "",
     # LTXLib（ltxlib.dpdns.org）兜底来源（仅在 avdb 无资源时启用，默认关闭）
@@ -441,6 +443,7 @@ def normalize_ltx_config(raw: dict) -> dict:
     except (TypeError, ValueError):
         out["MAX_PER_RUN"] = 30
     out["DRY_RUN"] = bool(out.get("DRY_RUN", True))
+    out["AVDB_AUTO_EXTRACT"] = bool(out.get("AVDB_AUTO_EXTRACT", False))
     out["EMBY_REFRESH_CRON"] = str(out.get("EMBY_REFRESH_CRON") or "").strip()
 
     # LTXLib 兜底配置规范化

@@ -183,6 +183,7 @@ def save_config():
         "SITE_PRIORITY",
         "MAX_PER_RUN",
         "DRY_RUN",
+        "AVDB_AUTO_EXTRACT",
         "EMBY_REFRESH_CRON",
         "LIBRARIES",
         "LTXLIB_FALLBACK_ENABLED",
@@ -202,6 +203,7 @@ def save_config():
         f"🧩 [LTX] 配置已保存：媒体库 {len(libs)} 个，"
         f"模拟运行={'是' if res.get('DRY_RUN') else '否'}，"
         f"板块={'/'.join(res.get('SECTIONS') or []) or '不限'}，单次上限={res.get('MAX_PER_RUN')}，"
+        f"自动提取={'开' if res.get('AVDB_AUTO_EXTRACT') else '关'}，"
         f"LTXLib兜底={'开' if res.get('LTXLIB_FALLBACK_ENABLED') else '关'}。"
     )
     return jsonify(
@@ -444,6 +446,8 @@ def _row_of(key: str, it: dict) -> dict:
         "source_section": it.get("source_section", ""),
         "source_provider": it.get("source_provider", ""),
         "source_size": it.get("source_size", ""),
+        "source_link_pending": bool(it.get("source_link_pending")),
+        "source_link_status": it.get("source_link_status", ""),
         "source_note": it.get("source_note", ""),
         "download_state": it.get("download_state", ""),
         "download_note": it.get("download_note", ""),
@@ -489,7 +493,7 @@ def _filter_rows(only: str, q: str, library_id: str) -> list[dict]:
 
 
 def _counts(library_id: str = "") -> dict:
-    total = pending = already = found = submitted = none = failed = todo = dry_run = 0
+    total = pending = already = found = submitted = none = failed = todo = dry_run = link_pending = 0
     for _key, it in ltx_store.all_items().items():
         if library_id and it.get("library_id") != library_id:
             continue
@@ -505,6 +509,8 @@ def _counts(library_id: str = "") -> dict:
             # 「可补」= 有资源、还没真实提交过（模拟运行不算提交，关掉模拟后还能补）
             if it.get("download_state") != "submitted" and it.get("source_state") == "found":
                 todo += 1
+                if it.get("source_link_pending"):
+                    link_pending += 1
         if it.get("source_state") == "found":
             found += 1
         elif it.get("source_state") == "none":
@@ -522,6 +528,7 @@ def _counts(library_id: str = "") -> dict:
         "failed": failed,
         "todo": todo,
         "ready": todo,
+        "link_pending": link_pending,
     }
 
 
@@ -587,7 +594,10 @@ def download_one():
     dry_run = data.get("dry_run")
     if dry_run is not None:
         dry_run = bool(dry_run)
-    res = ltx.download_by_fanhao(fanhao, dry_run=dry_run)
+    allow_extract = data.get("allow_extract")
+    if allow_extract is not None:
+        allow_extract = bool(allow_extract)
+    res = ltx.download_by_fanhao(fanhao, dry_run=dry_run, allow_extract=allow_extract)
     return jsonify(res), (200 if res.get("ok") else 400)
 
 
@@ -611,7 +621,7 @@ _batch: dict = {
 }
 
 
-def _batch_worker(fanhaos: list[str], dry_run: bool | None) -> None:
+def _batch_worker(fanhaos: list[str], dry_run: bool | None, allow_extract: bool = False) -> None:
     for idx, fanhao in enumerate(fanhaos, 1):
         with _batch_lock:
             if not _batch.get("running"):
@@ -619,7 +629,7 @@ def _batch_worker(fanhaos: list[str], dry_run: bool | None) -> None:
             _batch["current"] = fanhao
             _batch["done"] = idx - 1
         try:
-            res = ltx.download_by_fanhao(fanhao, dry_run=dry_run)
+            res = ltx.download_by_fanhao(fanhao, dry_run=dry_run, allow_extract=allow_extract)
         except Exception as e:  # noqa: BLE001
             logger.error(f"   [-] ❌ [批量] {fanhao} 异常: {e}")
             res = {"ok": False, "error": str(e)}
@@ -650,17 +660,22 @@ def _batch_snapshot() -> dict:
     return snap
 
 
-def _eligible(row: dict) -> bool:
+def _eligible(row: dict, auto_extract: bool = False) -> bool:
     """是否还值得去补下载：已经是 LTX、已经**真实**提交过、或已明确无资源的跳过。
 
     模拟运行留下的 ``dry_run`` 状态不算提交过——关掉模拟之后应当还能补下，
     否则「模拟扫描一次」就会把这批番号永久标成已完成。
+    ``auto_extract=False`` 时，跳过 ``source_link_pending`` 条目防止误扣 Jasna 额度。
     """
     if row.get("is_ltx"):
         return False
     if row.get("source_state") == "none":
         return False
-    return row.get("download_state") != "submitted"
+    if row.get("download_state") == "submitted":
+        return False
+    if row.get("source_link_pending") and not auto_extract:
+        return False
+    return True
 
 
 @bp.route("/batch", methods=["GET"])
@@ -684,17 +699,22 @@ def download_batch():
         if _job.get("running"):
             return jsonify({"ok": False, "error": "扫描任务正在运行，请稍后再试"}), 409
 
+    cfg = ltx_store.current_ltx_config()
+    auto_extract = bool(cfg.get("AVDB_AUTO_EXTRACT", False))
     skipped = 0
     skipped_submitted = 0
     skipped_ltx = 0
     skipped_none = 0
+    skipped_pending = 0
+    pending_count = 0
     if isinstance(raw_list, list) and raw_list:
         wanted = list(dict.fromkeys(str(x or "").strip() for x in raw_list if str(x or "").strip()))[
             : MAX_BATCH * 4
         ]
         wanted_set = set(wanted)
         rows = {x["fanhao"]: x for x in _filter_rows("", "", "") if x["fanhao"] in wanted_set}
-        fanhaos = [x for x in wanted if rows.get(x) and _eligible(rows[x])][:MAX_BATCH]
+        fanhaos = [x for x in wanted if rows.get(x) and _eligible(rows[x], auto_extract=auto_extract)][:MAX_BATCH]
+        pending_count = sum(1 for x in fanhaos if rows.get(x, {}).get("source_link_pending"))
         skipped = len(wanted) - len(fanhaos)
         for x in wanted:
             row = rows.get(x)
@@ -706,8 +726,9 @@ def download_batch():
                 skipped_submitted += 1
             elif row.get("source_state") == "none":
                 skipped_none += 1
+            elif row.get("source_link_pending") and not auto_extract:
+                skipped_pending += 1
     else:
-        cfg = ltx_store.current_ltx_config()
         try:
             limit = int(data.get("limit") or cfg.get("MAX_PER_RUN") or 30)
         except (TypeError, ValueError):
@@ -718,8 +739,10 @@ def download_batch():
             str(data.get("q") or ""),
             str(data.get("library_id") or ""),
         )
-        pool = [r for r in rows if _eligible(r)]
-        fanhaos = [r["fanhao"] for r in pool[:limit]]
+        pool = [r for r in rows if _eligible(r, auto_extract=auto_extract)]
+        chosen = pool[:limit]
+        fanhaos = [r["fanhao"] for r in chosen]
+        pending_count = sum(1 for r in chosen if r.get("source_link_pending"))
         skipped = len(rows) - len(fanhaos)
         for r in rows:
             if r.get("is_ltx"):
@@ -728,6 +751,8 @@ def download_batch():
                 skipped_submitted += 1
             elif r.get("source_state") == "none":
                 skipped_none += 1
+            elif r.get("source_link_pending") and not auto_extract:
+                skipped_pending += 1
 
     if not fanhaos:
         why = []
@@ -737,6 +762,8 @@ def download_batch():
             why.append(f"{skipped_ltx} 个已是 LTX")
         if skipped_none:
             why.append(f"{skipped_none} 个无资源")
+        if skipped_pending:
+            why.append(f"{skipped_pending} 个待提取链接（未开启自动提取）")
         tail = f"（{'、'.join(why)}）" if why else ""
         return (
             jsonify(
@@ -747,13 +774,14 @@ def download_batch():
                     "skipped_submitted": skipped_submitted,
                     "skipped_ltx": skipped_ltx,
                     "skipped_none": skipped_none,
+                    "skipped_pending": skipped_pending,
+                    "pending_count": pending_count,
                 }
             ),
             400,
         )
 
     if preview:
-        cfg = ltx_store.current_ltx_config()
         eff_dry = bool(cfg.get("DRY_RUN", True)) if dry_run is None else bool(dry_run)
         return jsonify(
             {
@@ -764,6 +792,9 @@ def download_batch():
                 "skipped_submitted": skipped_submitted,
                 "skipped_ltx": skipped_ltx,
                 "skipped_none": skipped_none,
+                "skipped_pending": skipped_pending,
+                "pending_count": pending_count,
+                "auto_extract": auto_extract,
                 "dry_run": eff_dry,
             }
         )
@@ -791,9 +822,15 @@ def download_batch():
 
     logger.info(
         f"🧩 [LTX] 批量下载开始：共 {len(fanhaos)} 个番号"
-        f"（跳过 {skipped} 个：已提交 {skipped_submitted}、已是 LTX {skipped_ltx}、无资源 {skipped_none}）。"
+        f"（待提取 {pending_count} 个；跳过 {skipped} 个："
+        f"已提交 {skipped_submitted}、已是 LTX {skipped_ltx}、无资源 {skipped_none}、待提取 {skipped_pending}）。"
     )
-    t = threading.Thread(target=_batch_worker, args=(fanhaos, dry_run), name="ltx-batch", daemon=True)
+    t = threading.Thread(
+        target=_batch_worker,
+        args=(fanhaos, dry_run, auto_extract),
+        name="ltx-batch",
+        daemon=True,
+    )
     t.start()
     return jsonify(
         {
@@ -803,6 +840,8 @@ def download_batch():
             "skipped_submitted": skipped_submitted,
             "skipped_ltx": skipped_ltx,
             "skipped_none": skipped_none,
+            "skipped_pending": skipped_pending,
+            "pending_count": pending_count,
         }
     )
 
