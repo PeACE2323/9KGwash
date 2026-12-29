@@ -987,10 +987,12 @@
                   </span>
                   <span class="ltx-field-tools">
                     <span class="status-msg" id="ltx-sections-msg"></span>
-                    <button type="button" class="btn btn-ghost btn-xs ms-head-btn" id="ltx-sections-refresh-btn">↻ 读取板块</button>
                   </span>
                 </div>
-                <div id="ltx-sections-picker"></div>
+                <div class="ltx-sections-row">
+                  <div id="ltx-sections-picker"></div>
+                  <button type="button" class="btn btn-ghost btn-sm ms-head-btn" id="ltx-sections-refresh-btn">↻ 读取板块</button>
+                </div>
               </div>
             </div>
 
@@ -1215,7 +1217,10 @@
 
   <div id="modal" class="modal" hidden>
     <div class="modal-card">
-      <h3 id="modal-title">确认操作</h3>
+      <div class="modal-head">
+        <h3 id="modal-title">确认操作</h3>
+        <button type="button" class="btn btn-ghost btn-icon modal-close" id="modal-close" aria-label="关闭">✕</button>
+      </div>
       <p id="modal-body"></p>
       <div class="modal-actions">
         <button class="btn btn-ghost" id="modal-cancel">取消</button>
@@ -1227,7 +1232,10 @@
   <!-- 目录选择器 -->
   <div id="browser" class="modal" hidden>
     <div class="modal-card browser-card">
-      <h3>选择目录</h3>
+      <div class="modal-head">
+        <h3>选择目录</h3>
+        <button type="button" class="btn btn-ghost btn-icon modal-close" id="browser-close" aria-label="关闭">✕</button>
+      </div>
       <div class="browser-quick" id="browser-quick"></div>
       <div class="browser-path" id="browser-path">/</div>
       <div class="browser-list" id="browser-list"></div>
@@ -1256,7 +1264,10 @@
   <!-- 自定义版本标签编辑弹窗 -->
   <div id="weight-modal" class="modal" hidden>
     <div class="modal-card">
-      <h3 id="weight-modal-title">添加自定义标签</h3>
+      <div class="modal-head">
+        <h3 id="weight-modal-title">添加自定义标签</h3>
+        <button type="button" class="btn btn-ghost btn-icon modal-close" id="weight-modal-close" aria-label="关闭">✕</button>
+      </div>
       <div class="path-form">
         <label class="field">
           <span>标签名称</span>
@@ -1388,7 +1399,7 @@
     <div class="modal-card modal-card-sm">
       <div class="modal-head">
         <h3>➕ 手动补录 JavDB 链接</h3>
-        <button type="button" class="btn btn-ghost btn-xs" id="ltxs-import-close">✕</button>
+        <button type="button" class="btn btn-ghost btn-icon modal-close" id="ltxs-import-close" aria-label="关闭">✕</button>
       </div>
       <div class="modal-body">
         <p class="view-tip">粘贴 JavDB 影片详情页链接（例如 <code>https://javdb.com/v/D29DZa</code>），系统会自动抓取其中带 <code>LTX</code> 的 ED2K 并送入查重队列。</p>
@@ -1407,7 +1418,7 @@
     <div class="modal-card modal-card-sm">
       <div class="modal-head">
         <h3>🗑️ 清空投稿记录</h3>
-        <button type="button" class="btn btn-ghost btn-xs" id="ltxs-clear-close">✕</button>
+        <button type="button" class="btn btn-ghost btn-icon modal-close" id="ltxs-clear-close" aria-label="关闭">✕</button>
       </div>
       <div class="modal-body">
         <p class="view-tip" id="ltxs-clear-desc">确认清空当前筛选下的记录吗？</p>
@@ -1429,7 +1440,7 @@
     <div class="modal-card ltx-fh-modal-card">
       <div class="modal-head">
         <h3>📋 已记录番号管理</h3>
-        <button type="button" class="btn btn-ghost btn-xs" id="ltxs-fh-close">✕</button>
+        <button type="button" class="btn btn-ghost btn-icon modal-close" id="ltxs-fh-close" aria-label="关闭">✕</button>
       </div>
       <div class="modal-body ltx-fh-modal-body">
         <p class="view-tip">仅记录<strong>投稿成功</strong>、<strong>已存在资源</strong>与<strong>手动标记</strong>的番号，巡检时自动跳过。可在此搜索、批量新增或手动剔除。</p>
@@ -1459,7 +1470,7 @@
     <div class="modal-card ltx-submit-lightbox-card">
       <div class="modal-head">
         <h3 id="ltxs-lightbox-title">抽帧预览</h3>
-        <button type="button" class="btn btn-ghost btn-xs" id="ltxs-lightbox-close">✕</button>
+        <button type="button" class="btn btn-ghost btn-icon modal-close" id="ltxs-lightbox-close" aria-label="关闭">✕</button>
       </div>
       <div class="modal-body ltx-submit-lightbox-body">
         <img id="ltxs-lightbox-img" alt="抽帧原图预览">

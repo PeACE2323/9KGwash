@@ -221,7 +221,7 @@ check("/api/weight 200", r_weight.status_code == 200 and (r_weight.get_json() or
 
 # ===========================================================================
 print("\n=== F. 防缓存响应头与构建日期时区 ===")
-check("版本号已升至 9.43.0", BASE_VERSION == "9.43.0", BASE_VERSION)
+check("版本号已升至 9.43.1", BASE_VERSION == "9.43.1", BASE_VERSION)
 
 cc_home = r_home.headers.get("Cache-Control", "")
 check("首页响应含 no-store 与 no-cache", "no-store" in cc_home and "no-cache" in cc_home, cc_home)
@@ -456,6 +456,19 @@ if os.path.exists(node) or shutil.which(node):
     check("ltx_submit.js 语法无错误", r_sub.returncode == 0, r_sub.stderr.decode(errors="ignore")[:200])
 else:
     check("node 可用（跳过 ltx_submit.js 语法检查）", True)
+
+# ===========================================================================
+print("\n=== J. 9.43.1 资源板块齐平与弹窗右上角关闭按钮 ===")
+check("HTML 含 .ltx-sections-row 并包裹 picker 与读取板块按钮",
+      'class="ltx-sections-row"' in HTML
+      and HTML.find('class="ltx-sections-row"') < HTML.find('id="ltx-sections-picker"') < HTML.find('id="ltx-sections-refresh-btn"'))
+check("CSS 定义 .ltx-sections-row / .modal-head / .modal-close",
+      ".ltx-sections-row {" in CSS and ".modal-head {" in CSS and ".modal-head .modal-close {" in CSS)
+check("全部 7 个弹窗均含右上角 .modal-close 关闭按钮",
+      HTML.count('class="btn btn-ghost btn-icon modal-close"') == 7,
+      HTML.count('class="btn btn-ghost btn-icon modal-close"'))
+check("app.js 绑定 modal-close / browser-close / weight-modal-close",
+      all(tok in JS for tok in ('"modal-close"', '"browser-close"', '"weight-modal-close"')))
 
 print("\n" + "=" * 50)
 print(f"结果: {PASS} 通过, {FAIL} 失败")

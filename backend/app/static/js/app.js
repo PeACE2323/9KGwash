@@ -2673,6 +2673,9 @@
     $("combo-add").addEventListener("click", addCombo);
     $("tag-add").addEventListener("click", openTagModal);
     $("weight-modal-cancel").addEventListener("click", closeTagModal);
+    if ($("weight-modal-close")) $("weight-modal-close").addEventListener("click", closeTagModal);
+    if ($("modal-close")) $("modal-close").addEventListener("click", () => $("modal-cancel").click());
+    if ($("browser-close")) $("browser-close").addEventListener("click", () => $("browser-cancel").click());
     $("weight-modal-ok").addEventListener("click", confirmTagModal);
     $("weight-modal").addEventListener("click", (e) => {
       if (e.target.id === "weight-modal") closeTagModal();
