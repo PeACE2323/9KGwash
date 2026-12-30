@@ -975,14 +975,53 @@ try:
         and wk_lim.get("daily_limit_reached") is True,
         (tick_res, called_order, wk_lim),
     )
-    # 定时巡检在达上限时也不应触发
+    # 定时巡检防刷屏测试：未命中 cron 不打日志；命中 cron 同分钟多次 tick 仅打印 1 次跳过日志
+    import logging as _logging
+    import time as _time_lim
+
+    class _CapHandler(_logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.messages = []
+
+        def emit(self, record):
+            self.messages.append(record.getMessage())
+
     _orig_trig = ltx_submit_pipeline.trigger_crawl_async
     sched_triggered = []
+    _cap = _CapHandler()
+    _sub_logger = _logging.getLogger(ltx_submit_store.logger._logger.name)
+    _orig_sub_lvl = _sub_logger.level
+    _sub_logger.setLevel(_logging.INFO)
+    _sub_logger.addHandler(_cap)
+    _now_tm = _time_lim.localtime()
+    _miss_cron = f"{(_now_tm.tm_min + 30) % 60} {(_now_tm.tm_hour + 12) % 24} * * *"
     try:
         ltx_submit_pipeline.trigger_crawl_async = lambda **kw: (sched_triggered.append(kw), (True, ""))[1]
+        # 未命中 cron 时达投稿上限连续 tick 2 次不打日志、不触发巡检
+        ltx_submit_store.save_submit_config({
+            **ltx_submit_store.current_submit_config(),
+            "JAVDB_CRON": _miss_cron,
+        })
         ltx_submit_store._sched_tick()
-        check("全自动达上限时定时巡检自动跳过", len(sched_triggered) == 0, sched_triggered)
+        ltx_submit_store._sched_tick()
+        _miss_logs = [m for m in _cap.messages if "跳过本轮定时巡检" in m]
+        check("未命中 cron 时达投稿上限不打跳过日志且不触发", len(_miss_logs) == 0 and len(sched_triggered) == 0, (_miss_logs, sched_triggered))
+
+        # 命中 cron 时达投稿上限连续 tick 3 次仅打印 1 次跳过日志、不触发巡检
+        _cap.messages.clear()
+        ltx_submit_store.save_submit_config({
+            **ltx_submit_store.current_submit_config(),
+            "JAVDB_CRON": "* * * * *",
+        })
+        ltx_submit_store._sched_tick()
+        ltx_submit_store._sched_tick()
+        ltx_submit_store._sched_tick()
+        _hit_logs = [m for m in _cap.messages if "已达今日投稿上限" in m and "跳过本轮定时巡检" in m]
+        check("全自动达上限时定时巡检自动跳过且同分钟仅打 1 次日志", len(_hit_logs) == 1 and len(sched_triggered) == 0, (_hit_logs, sched_triggered))
     finally:
+        _sub_logger.removeHandler(_cap)
+        _sub_logger.setLevel(_orig_sub_lvl)
         ltx_submit_pipeline.trigger_crawl_async = _orig_trig
     # 调高上限后自动恢复推进
     ltx_submit_store.save_submit_config({
@@ -2014,13 +2053,51 @@ try:
         wk_off,
     )
 
-    # 达离线上限后：手动 trigger_crawl_async 与定时 _sched_tick 均被阻止
+    # 达离线上限后：手动 trigger_crawl_async 与定时 _sched_tick 均被阻止，且防刷屏
     ok_blocked, err_blocked = ltx_submit_pipeline.trigger_crawl_async(session=_off_sess)
     check("达离线上限后手动启动巡检返回拒绝", not ok_blocked and "离线上限" in err_blocked, (ok_blocked, err_blocked))
     _sched_calls = []
     ltx_submit_pipeline.trigger_crawl_async = lambda **kw: (_sched_calls.append(kw), (True, ""))[1]
-    ltx_submit_store._sched_tick()
-    check("达离线上限后定时巡检自动跳过", len(_sched_calls) == 0, _sched_calls)
+    import logging as _logging_off
+    import time as _time_off
+
+    class _CapOffHandler(_logging_off.Handler):
+        def __init__(self):
+            super().__init__()
+            self.messages = []
+
+        def emit(self, record):
+            self.messages.append(record.getMessage())
+
+    _cap_off = _CapOffHandler()
+    _sub_logger_off = _logging_off.getLogger(ltx_submit_store.logger._logger.name)
+    _sub_logger_off.addHandler(_cap_off)
+    _now_off = _time_off.localtime()
+    _miss_cron_off = f"{(_now_off.tm_min + 30) % 60} {(_now_off.tm_hour + 12) % 24} * * *"
+    try:
+        # 未命中 cron 不打日志
+        ltx_submit_store.save_submit_config({
+            **ltx_submit_store.current_submit_config(),
+            "JAVDB_CRON": _miss_cron_off,
+        })
+        ltx_submit_store._sched_tick()
+        ltx_submit_store._sched_tick()
+        _off_miss_logs = [m for m in _cap_off.messages if "跳过本轮定时巡检" in m]
+        check("达离线上限但未命中 cron 时不打跳过日志", len(_off_miss_logs) == 0 and len(_sched_calls) == 0, (_off_miss_logs, _sched_calls))
+
+        # 命中 cron 同分钟多次 tick 仅打印 1 次跳过日志
+        _cap_off.messages.clear()
+        ltx_submit_store.save_submit_config({
+            **ltx_submit_store.current_submit_config(),
+            "JAVDB_CRON": "* * * * *",
+        })
+        ltx_submit_store._sched_tick()
+        ltx_submit_store._sched_tick()
+        ltx_submit_store._sched_tick()
+        _off_hit_logs = [m for m in _cap_off.messages if "已达今日离线上限" in m and "跳过本轮定时巡检" in m]
+        check("达离线上限后定时巡检自动跳过且同分钟仅打 1 次日志", len(_off_hit_logs) == 1 and len(_sched_calls) == 0, (_off_hit_logs, _sched_calls))
+    finally:
+        _sub_logger_off.removeHandler(_cap_off)
 
     # 达离线上限后：need_preview 与 collected 暂停，但已入队的 queued_submit 仍允许完成
     ltx_submit_store.upsert_item("D" * 31 + "3", fanhao="OFF-2", status="need_preview", ed2k="ed2k://|file|OFF-2.mp4|1000|" + "D" * 31 + "3|/")
@@ -2739,7 +2816,7 @@ js_main = open(os.path.join(BASE, "app", "static", "js", "app.js"), "r", encodin
 js_sub = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), "r", encoding="utf-8").read()
 css = open(os.path.join(BASE, "app", "static", "css", "app.css"), "r", encoding="utf-8").read()
 
-check("版本号已升至 9.45.0", BASE_VERSION == "9.45.0", BASE_VERSION)
+check("版本号已升至 9.45.1", BASE_VERSION == "9.45.1", BASE_VERSION)
 check("HTML 含 Bot 超时、最大获取链接数与色花堂配置", 'id="ltxs-bot-timeout"' in html and 'id="ltxs-javdb-max-links"' in html and 'id="ltxs-sht-base"' in html and 'id="ltxs-sht-cookie"' in html and 'id="ltxs-sht-test-btn"' in html and 'id="ltxs-javdb-pages"' not in html)
 check("ltx_submit.js 含新配置与色花堂审图控件", "BOT_REPLY_TIMEOUT" in js_sub and "JAVDB_MAX_LINKS" in js_sub and "SEHUATANG_COOKIE" in js_sub and "submit_98t" in js_sub and "js-copy-ed2k" in js_sub and "js-sub-type" in js_sub and "js-sht-url" in js_sub)
 check("HTML 含每日离线上限输入框与徽章", 'id="ltxs-daily-offline-limit"' in html and 'id="ltxs-offline-daily-badge"' in html)

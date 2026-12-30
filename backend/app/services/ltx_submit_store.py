@@ -1362,19 +1362,6 @@ def _sched_tick() -> None:
     paused, _ = is_paused()
     if paused:
         return
-    offline_hit, offlined_cnt, offline_limit = is_daily_offline_limit_reached(cfg)
-    if offline_hit:
-        logger.info(
-            f"📮 [投稿] 已达今日离线上限（{offlined_cnt}/{offline_limit}），跳过本轮定时巡检。"
-        )
-        return
-    if str(cfg.get("SUBMIT_MODE") or "manual").strip().lower() == "auto":
-        limit_hit, submitted_cnt, daily_limit = is_daily_limit_reached(cfg)
-        if limit_hit:
-            logger.info(
-                f"📮 [投稿] 已达今日投稿上限（{submitted_cnt}/{daily_limit}），跳过本轮定时巡检。"
-            )
-            return
     expr = str(cfg.get("JAVDB_CRON") or "").strip()
     if not expr:
         return
@@ -1397,6 +1384,22 @@ def _sched_tick() -> None:
             return
         sched[slot] = day
         _save_state_locked()
+
+    offline_hit, offlined_cnt, offline_limit = is_daily_offline_limit_reached(cfg)
+    if offline_hit:
+        logger.info(
+            f"📮 [投稿] 命中 cron「{expr}」，但已达今日离线上限（{offlined_cnt}/{offline_limit}），跳过本轮定时巡检。"
+        )
+        return
+    if str(cfg.get("SUBMIT_MODE") or "manual").strip().lower() == "auto":
+        limit_hit, submitted_cnt, daily_limit = is_daily_limit_reached(cfg)
+        if limit_hit:
+            logger.info(
+                f"📮 [投稿] 命中 cron「{expr}」，但已达今日投稿上限（{submitted_cnt}/{daily_limit}），跳过本轮定时巡检。"
+            )
+            return
+
+    with _lock:
         _sched_state["last_fire"] = f"JavDB 巡检 @ {minute_key}"
 
     logger.info(f"📮 [投稿] 命中 cron「{expr}」，开始执行 JavDB 自动巡检。")
