@@ -107,8 +107,7 @@ with open(os.path.join(CFG_DIR, "ltx.json"), "w", encoding="utf-8") as f:
                     "sites": ["ltx"],
                     "section": "LTX破解",
                     "max_per_run": 10,
-                    "cron_full": "0 3 * * *",
-                    "cron_incr": "*/30 * * * *",
+                    "cron_none": "0 3 * * *",
                     "auto_download": True,
                 }
             ],
@@ -214,14 +213,14 @@ lx = (r_ltx.get_json() or {}).get("config", {})
 check("/api/ltx/config 200", r_ltx.status_code == 200)
 check("LTX EMBY_BASE 无损保留", lx.get("EMBY_BASE") == "http://192.168.6.2:8096", lx)
 check("LTX SITE_PRIORITY 无损保留", lx.get("SITE_PRIORITY") == ["ftav", "ltx"], lx)
-check("LTX LIBRARIES 策略无损保留", len(lx.get("LIBRARIES") or []) == 1 and lx["LIBRARIES"][0]["cron_full"] == "0 3 * * *", lx)
+check("LTX LIBRARIES 策略无损保留", len(lx.get("LIBRARIES") or []) == 1 and lx["LIBRARIES"][0]["cron_none"] == "0 3 * * *", lx)
 
 r_weight = client.get("/api/weight")
 check("/api/weight 200", r_weight.status_code == 200 and (r_weight.get_json() or {}).get("success") is True)
 
 # ===========================================================================
 print("\n=== F. 防缓存响应头与构建日期时区 ===")
-check("版本号已升至 9.44.2", BASE_VERSION == "9.44.2", BASE_VERSION)
+check("版本号已升至 9.45.0", BASE_VERSION == "9.45.0", BASE_VERSION)
 
 cc_home = r_home.headers.get("Cache-Control", "")
 check("首页响应含 no-store 与 no-cache", "no-store" in cc_home and "no-cache" in cc_home, cc_home)

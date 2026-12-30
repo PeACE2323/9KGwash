@@ -305,24 +305,84 @@ def scan():
 
 @bp.route("/scan_all", methods=["POST"])
 def scan_all():
-    """把所有启用的媒体库依次排进任务（全量或增量），只扫描、不自动下载。"""
+    """按当前选中的标签与媒体库执行扫描，只扫描、不自动下载。
+
+    - ``only=""``（全部）：从 Emby 拉取影片并执行判定 + 查源（若指定 ``library_id`` 则只扫该库，否则扫所有启用库）。
+    - ``only`` 为 ``todo`` / ``none`` / ``submitted`` / ``failed`` / ``already``：
+      仅对该标签（及可选 ``library_id``）下的影片重新查询 LTX 资源并更新状态。
+    """
     data = request.get_json(silent=True) or {}
-    mode = _norm_mode(data.get("mode"))
-    mode_label = "全量" if mode == "full" else "增量"
-    cfg = ltx_store.current_ltx_config()
-    targets = [lib for lib in cfg.get("LIBRARIES") or [] if lib.get("enabled")]
-    if not targets:
-        return jsonify({"ok": False, "error": "没有启用的媒体库"}), 400
+    only = str(data.get("only") or "").strip().lower()
+    if only not in ltx.TAB_LABELS:
+        return jsonify({"ok": False, "error": f"不支持的筛选标签：{only}"}), 400
+    library_id = str(data.get("library_id") or "").strip()
     dry_run = data.get("dry_run")
     if dry_run is not None:
         dry_run = bool(dry_run)
+
+    cfg = ltx_store.current_ltx_config()
+    tab_label = ltx.TAB_LABELS[only]
+
+    if only:
+        lib_meta = ltx_store.find_library(library_id) if library_id else None
+        scope_name = (lib_meta.get("name") or library_id) if library_id else "全部媒体库"
+
+        def tab_worker():
+            try:
+                res = ltx.run_tab_scan(
+                    only=only, library_id=library_id, trigger="manual", dry_run=dry_run
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"🧩 [LTX] 「{tab_label}」扫描异常: {e}")
+                res = {"ok": False, "error": str(e), "scan_scope": "tab", "only": only, "tab_label": tab_label}
+                progress.finish("ltx", ok=False, message=str(e))
+            if progress.is_running("ltx"):
+                progress.finish(
+                    "ltx",
+                    ok=bool(res.get("ok")),
+                    message=(res.get("error") or "") if res.get("ok") is False else "",
+                )
+            with _job_lock:
+                _job.update({"running": False, "result": res, "finished_at": time.time()})
+
+        with _job_lock:
+            if _job.get("running"):
+                return jsonify({"ok": False, "error": "已有扫描任务正在运行"}), 409
+            _job.update(
+                {
+                    "running": True,
+                    "library_id": library_id,
+                    "library_name": f"{tab_label} · {scope_name}",
+                    "started_at": time.time(),
+                    "finished_at": 0,
+                    "trigger": "manual",
+                    "mode": f"tab:{only}",
+                    "only": only,
+                    "tab_label": tab_label,
+                    "result": None,
+                }
+            )
+        threading.Thread(target=tab_worker, name="ltx-scan-tab", daemon=True).start()
+        return jsonify({"ok": True, "job": _job_snapshot()})
+
+    if library_id:
+        lib = ltx_store.find_library(library_id)
+        if not lib:
+            return jsonify({"ok": False, "error": f"媒体库 {library_id} 不存在"}), 409
+        targets = [lib]
+        job_name = lib.get("name") or library_id
+    else:
+        targets = [lib for lib in cfg.get("LIBRARIES") or [] if lib.get("enabled")]
+        if not targets:
+            return jsonify({"ok": False, "error": "没有启用的媒体库"}), 400
+        job_name = f"全部（{len(targets)} 个库）"
 
     def worker():
         last_res = None
         for lib in targets:
             try:
                 last_res = ltx.run_library_task(
-                    lib["id"], trigger="manual", dry_run=dry_run, mode=mode, auto_submit=False
+                    lib["id"], trigger="manual", dry_run=dry_run, mode="full", auto_submit=False
                 )
             except Exception as e:  # noqa: BLE001
                 logger.error(f"🧩 [LTX] 媒体库「{lib.get('name') or lib['id']}」失败: {e}")
@@ -335,12 +395,14 @@ def scan_all():
         _job.update(
             {
                 "running": True,
-                "library_id": "",
-                "library_name": f"{mode_label}·全部（{len(targets)} 个库）",
+                "library_id": library_id,
+                "library_name": job_name,
                 "started_at": time.time(),
                 "finished_at": 0,
                 "trigger": "manual",
-                "mode": mode,
+                "mode": "full",
+                "only": "",
+                "tab_label": "全部",
                 "result": None,
             }
         )
@@ -465,23 +527,7 @@ def _filter_rows(only: str, q: str, library_id: str) -> list[dict]:
     for key, it in ltx_store.all_items().items():
         if library_id and it.get("library_id") != library_id:
             continue
-        if only == "pending" and it.get("is_ltx"):
-            continue
-        if only == "already" and not it.get("is_ltx"):
-            continue
-        if only == "todo" and (
-            it.get("is_ltx")
-            or it.get("download_state") == "submitted"
-            or it.get("source_state") != "found"
-        ):
-            continue
-        if only == "found" and it.get("source_state") != "found":
-            continue
-        if only == "none" and it.get("source_state") != "none":
-            continue
-        if only == "failed" and it.get("download_state") != "failed":
-            continue
-        if only == "submitted" and it.get("download_state") not in ("submitted", "dry_run"):
+        if not ltx_store.item_matches_tab(it, only):
             continue
         if needle:
             hay = f"{key} {it.get('title', '')}".lower()
@@ -511,10 +557,11 @@ def _counts(library_id: str = "") -> dict:
                 todo += 1
                 if it.get("source_link_pending"):
                     link_pending += 1
+            # 「暂无资源」= 非 LTX、未真实提交且扫描后未找到任何资源
+            if it.get("download_state") != "submitted" and it.get("source_state") == "none":
+                none += 1
         if it.get("source_state") == "found":
             found += 1
-        elif it.get("source_state") == "none":
-            none += 1
         if it.get("download_state") == "failed":
             failed += 1
     return {
@@ -761,7 +808,7 @@ def download_batch():
         if skipped_ltx:
             why.append(f"{skipped_ltx} 个已是 LTX")
         if skipped_none:
-            why.append(f"{skipped_none} 个无资源")
+            why.append(f"{skipped_none} 个暂无资源")
         if skipped_pending:
             why.append(f"{skipped_pending} 个待提取链接（未开启自动提取）")
         tail = f"（{'、'.join(why)}）" if why else ""
@@ -823,7 +870,7 @@ def download_batch():
     logger.info(
         f"🧩 [LTX] 批量下载开始：共 {len(fanhaos)} 个番号"
         f"（待提取 {pending_count} 个；跳过 {skipped} 个："
-        f"已提交 {skipped_submitted}、已是 LTX {skipped_ltx}、无资源 {skipped_none}、待提取 {skipped_pending}）。"
+        f"已提交 {skipped_submitted}、已是 LTX {skipped_ltx}、暂无资源 {skipped_none}、待提取 {skipped_pending}）。"
     )
     t = threading.Thread(
         target=_batch_worker,

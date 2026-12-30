@@ -2269,6 +2269,343 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
     }
 
 
+TAB_LABELS = {
+    "": "全部",
+    "todo": "可补",
+    "none": "暂无资源",
+    "submitted": "已提交",
+    "failed": "提交失败",
+    "already": "已是 LTX",
+}
+
+
+def run_tab_scan(
+    only: str,
+    library_id: str = "",
+    trigger: str = "manual",
+    dry_run: bool | None = None,
+) -> dict:
+    """对指定筛选标签（及可选媒体库）下的影片执行一次 LTX 资源扫描。
+
+    仅查询 avdb（及按开关启用的 LTXLib 兜底）并更新资源状态，不自动提交下载；
+    不修改 ``is_ltx`` 与 ``download_state``（原处于「暂无资源」的影片新命中资源后会进入「可补」）。
+    """
+    with _task_lock:
+        return _run_tab_scan(only, library_id=library_id, trigger=trigger, dry_run=dry_run)
+
+
+def _run_tab_scan(
+    only: str,
+    library_id: str = "",
+    trigger: str = "manual",
+    dry_run: bool | None = None,
+) -> dict:
+    started = time.time()
+    only_norm = str(only or "").strip().lower()
+    tab_label = TAB_LABELS.get(only_norm, only_norm or "全部")
+    lib_id = str(library_id or "").strip()
+    lib_meta = ltx_store.find_library(lib_id) if lib_id else None
+    scope_name = (lib_meta.get("name") or lib_id) if lib_id else "全部媒体库"
+    tag = "定时" if trigger == "schedule" else "手动"
+
+    cfg = ltx_store.current_ltx_config()
+    targets: list[tuple[str, dict]] = []
+    for key, it in ltx_store.all_items().items():
+        if lib_id and it.get("library_id") != lib_id:
+            continue
+        if ltx_store.item_matches_tab(it, only_norm):
+            targets.append((key, it))
+    targets.sort(key=lambda kv: (kv[1].get("updated_at") or 0), reverse=True)
+
+    logger.info(
+        f"🧩 [LTX] [{tag}·{tab_label}扫描] 开始扫描「{scope_name}」"
+        f"的「{tab_label}」标签影片（共 {len(targets)} 部）..."
+    )
+
+    if not targets:
+        logger.info(f"🧩 [LTX] [{tag}·{tab_label}扫描] 「{scope_name}」在「{tab_label}」标签下没有可扫描的影片，本次结束。")
+        progress.begin("ltx", 0, phase=f"扫描「{tab_label}」资源")
+        progress.finish(
+            "ltx",
+            ok=True,
+            message=f"「{scope_name}」的「{tab_label}」标签下没有可扫描的影片",
+            current=0,
+            total=0,
+        )
+        if lib_id:
+            ltx_store.set_scan_result(
+                lib_id,
+                ok=True,
+                error="",
+                trigger=trigger,
+                mode=f"tab:{only_norm}",
+                scanned=0,
+                candidates=0,
+                found=0,
+                still_none=0,
+                submitted=0,
+                elapsed=0.0,
+                details=[],
+            )
+            ltx_store.save_state()
+        return {
+            "ok": True,
+            "scan_scope": "tab",
+            "only": only_norm,
+            "tab_label": tab_label,
+            "library_id": lib_id,
+            "library_name": scope_name,
+            "scanned": 0,
+            "candidates": 0,
+            "already": 0,
+            "found": 0,
+            "still_none": 0,
+            "errors": 0,
+            "submitted": 0,
+            "elapsed": 0.0,
+            "details": [],
+        }
+
+    search_token, tok_err = avdb_token(cfg)
+    if not search_token:
+        search_token, tok_err = avdb_token(cfg, force_login=True)
+    if not search_token:
+        logger.error(f"🧩 [LTX] [{tag}·{tab_label}扫描] avdb 不可用: {tok_err}")
+        if lib_id:
+            ltx_store.set_scan_result(
+                lib_id,
+                ok=False,
+                error=tok_err,
+                trigger=trigger,
+                mode=f"tab:{only_norm}",
+                scanned=0,
+                candidates=len(targets),
+                submitted=0,
+            )
+            ltx_store.save_state()
+        progress.begin("ltx", len(targets), phase=f"扫描「{tab_label}」资源")
+        progress.finish("ltx", ok=False, message=f"avdb 不可用：{tok_err}")
+        return {
+            "ok": False,
+            "error": tok_err,
+            "scan_scope": "tab",
+            "only": only_norm,
+            "tab_label": tab_label,
+            "library_id": lib_id,
+            "library_name": scope_name,
+            "scanned": 0,
+            "candidates": len(targets),
+            "already": 0,
+            "found": 0,
+            "still_none": 0,
+            "errors": 0,
+            "submitted": 0,
+        }
+
+    progress.begin(
+        "ltx",
+        len(targets),
+        phase=f"扫描「{tab_label}」资源",
+        detail=f"「{scope_name}」共 {len(targets)} 部影片待查 LTX 资源",
+    )
+
+    found = 0
+    still_none = 0
+    errors = 0
+    details: list[dict] = []
+    ltxlib_circuit_err = ""
+    ltxlib_queried = 0
+    ltxlib_gap = float(cfg.get("LTXLIB_GAP") if cfg.get("LTXLIB_GAP") is not None else 1.0)
+
+    for idx, (key, it) in enumerate(targets, 1):
+        title_hint = str(it.get("title") or "")
+        progress.update(
+            "ltx",
+            current=idx - 1,
+            detail=(
+                f"正在查「{key}」（{idx}/{len(targets)}）"
+                f" · 找到资源 {found} · 暂无资源 {still_none}"
+            ),
+        )
+        lib = ltx_store.find_library(it.get("library_id") or "") or _default_lib(cfg)
+        ltxlib_on = is_ltxlib_enabled(cfg, lib)
+
+        rows, picked_section, err = search_and_pick(cfg, search_token, key, lib)
+        time.sleep(AVDB_GAP)
+        if err:
+            errors += 1
+            logger.warning(f"🧩 [LTX] 搜索「{key}」失败: {err}")
+            details.append({"fanhao": key, "title": title_hint, "state": "搜索失败", "note": err})
+            ltx_store.upsert_item(key, source_state="error", source_note=err)
+            continue
+
+        if not rows:
+            if not ltxlib_on:
+                still_none += 1
+                details.append({"fanhao": key, "title": title_hint, "state": "暂无资源", "note": ""})
+                ltx_store.upsert_item(
+                    key,
+                    source_state="none",
+                    source_provider="",
+                    source_count=0,
+                    source_link_pending=False,
+                    source_link_status="",
+                    source_note="",
+                )
+                continue
+
+            if ltxlib_circuit_err:
+                still_none += 1
+                note = f"LTXLib 已熔断跳过：{ltxlib_circuit_err}"
+                details.append({"fanhao": key, "title": title_hint, "state": "暂无资源", "note": note})
+                ltx_store.upsert_item(
+                    key,
+                    source_state="none",
+                    source_provider="",
+                    source_count=0,
+                    source_link_pending=False,
+                    source_link_status="",
+                    source_note=note,
+                )
+                continue
+
+            if ltxlib_queried > 0 and ltxlib_gap > 0:
+                time.sleep(ltxlib_gap)
+            ltxlib_queried += 1
+            probe = ltxlib_client.lookup_fanhao(cfg, key)
+            if not probe.get("ok"):
+                still_none += 1
+                p_err = str(probe.get("error") or "LTXLib 查询失败")
+                p_kind = str(probe.get("error_kind") or "")
+                logger.warning(f"🧩 [LTX] [LTXLib] 探测「{key}」失败: {p_err}")
+                if p_kind in ltxlib_client.CIRCUIT_BREAK_KINDS:
+                    ltxlib_circuit_err = p_err
+                    logger.warning(f"🧩 [LTX] [LTXLib] 触发本轮熔断，后续番号跳过兜底查询：{p_err}")
+                details.append({"fanhao": key, "title": title_hint, "state": "暂无资源", "note": p_err})
+                ltx_store.upsert_item(
+                    key,
+                    source_state="none",
+                    source_provider="",
+                    source_count=0,
+                    source_link_pending=False,
+                    source_link_status="",
+                    source_note=p_err,
+                )
+                continue
+
+            if not probe.get("found"):
+                still_none += 1
+                details.append({"fanhao": key, "title": title_hint, "state": "暂无资源", "note": ""})
+                ltx_store.upsert_item(
+                    key,
+                    source_state="none",
+                    source_provider="",
+                    source_count=0,
+                    source_link_pending=False,
+                    source_link_status="",
+                    source_note="",
+                )
+                continue
+
+            found += 1
+            lb_title = str(probe.get("title") or "")
+            lb_size = str(probe.get("size_label") or "")
+            lb_note = _ltxlib_note(probe)
+            ltx_store.upsert_item(
+                key,
+                source_state="found",
+                source_provider="ltxlib",
+                source_count=1,
+                source_tid=0,
+                source_title=lb_title,
+                source_site="ltxlib",
+                source_section="LTXLib",
+                source_size=lb_size,
+                source_link_pending=False,
+                source_link_status="",
+                source_note=lb_note,
+            )
+            logger.info(f"   [-] 🛟 [LTXLib 兜底] {key} 命中资源（{lb_note}）{lb_title}")
+            details.append({"fanhao": key, "title": title_hint, "state": "找到资源（LTXLib 兜底，仅扫描）", "note": lb_title})
+            continue
+
+        found += 1
+        tid = _num(_first(rows[0], *_TID_KEYS))
+        title = str(_first(rows[0], "title", "name", default="") or "")
+        site = picked_section or _site_of(rows[0])
+        all_pending = all(_is_link_pending(r) for r in rows)
+        pending_status = _link_status_of(rows[0]) if all_pending else ""
+        pending_note = _pending_summary(rows[0]) if all_pending else ""
+        ltx_store.upsert_item(
+            key,
+            source_state="found",
+            source_provider="avdb",
+            source_count=len(rows),
+            source_tid=tid,
+            source_title=title,
+            source_site=site,
+            source_section=picked_section,
+            source_link_pending=all_pending,
+            source_link_status=pending_status,
+            source_note=pending_note,
+        )
+        state_label = "找到待提取资源（仅扫描，不自动提取）" if all_pending else "找到资源（仅扫描，不自动下载）"
+        details.append({"fanhao": key, "title": title_hint, "state": state_label, "note": pending_note or title})
+
+    elapsed = round(time.time() - started, 1)
+    progress.update("ltx", current=len(targets), detail=f"已查完 {len(targets)} 部影片")
+    err_tail = f"，失败 {errors} 部" if errors else ""
+    logger.info(
+        f"🧩 [LTX] [{tag}·{tab_label}扫描] 「{scope_name}」结束："
+        f"共 {len(targets)} 部，找到资源 {found} 部，暂无资源 {still_none} 部{err_tail}，用时 {elapsed}s。"
+    )
+    if lib_id:
+        ltx_store.set_scan_result(
+            lib_id,
+            ok=True,
+            error="",
+            trigger=trigger,
+            mode=f"tab:{only_norm}",
+            auto_submit=False,
+            scanned=len(targets),
+            candidates=len(targets),
+            found=found,
+            still_none=still_none,
+            errors=errors,
+            submitted=0,
+            elapsed=elapsed,
+            details=details[:200],
+        )
+    ltx_store.save_state()
+    progress.finish(
+        "ltx",
+        ok=True,
+        message=(
+            f"「{scope_name}」·「{tab_label}」扫描完成："
+            f"共 {len(targets)} 部，找到资源 {found} 部，暂无资源 {still_none} 部{err_tail}"
+        ),
+        current=len(targets),
+        total=len(targets),
+    )
+    return {
+        "ok": True,
+        "scan_scope": "tab",
+        "only": only_norm,
+        "tab_label": tab_label,
+        "library_id": lib_id,
+        "library_name": scope_name,
+        "scanned": len(targets),
+        "candidates": len(targets),
+        "already": 0,
+        "found": found,
+        "still_none": still_none,
+        "errors": errors,
+        "submitted": 0,
+        "elapsed": elapsed,
+        "details": details[:200],
+    }
+
+
 def _default_lib(cfg: dict) -> dict:
     """手动下载时若找不到所属媒体库，用一个中性策略兜底。"""
     return {
@@ -2280,8 +2617,7 @@ def _default_lib(cfg: dict) -> dict:
         "sections": list(cfg.get("SECTIONS") or []),
         "section": "",
         "max_per_run": 0,
-        "cron_full": "",
-        "cron_incr": "",
+        "cron_none": "",
         "ltxlib_fallback": True,
     }
 

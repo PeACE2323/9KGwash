@@ -155,7 +155,7 @@ docker start 9KGwash
 - **欧美番号**：`naming.find_western()` / `complete_western_date()` / `western_date_forms()`；日期两种写法 `YYYY.MM.DD` 与 `YY.MM.DD`（删除通知要两种都发）。
 - **文件投递** `deliver.py`：`GROUPS[*].children[*]`，跨组链式改名（`resolve_matches_by_group`），组级开关 `keep_fanhao_only` / `strip_before_fanhao`，`WESTERN_DATE_COMPLETE`，兜底组。日志必须给出完整落地路径。
 - **元数据备份** `meta_backup.py`：洗板后还原海报；备份目录嵌在元数据根里时，扫描会跳过它。
-- **LTX 洗版** `ltx.py` + `ltx_store.py`：Emby 判据（path / tags / avdb 三级）→ avdb 搜资源（`website` 枚举 `ltx`/`ltxjav`/`ftav`，`section` 是板块名）→ 提交下载；cron 5 段，每个媒体库两条（全量 / 增量）；`dry_run` 不算已提交。
+- **LTX 洗版** `ltx.py` + `ltx_store.py`：Emby 判据（path / tags / avdb 三级）→ avdb 搜资源（`website` 枚举 `ltx`/`ltxjav`/`ftav`，`section` 是板块名）→ 手动下载 / 批量下载；页面筛选简化为 6 个标签（`全部`/`可补`/`暂无资源`/`已提交`/`提交失败`/`已是 LTX`），单个「扫描」按钮按当前选中标签扫描；每个媒体库一条 `cron_none`（暂无资源扫描，到点仅扫「暂无资源」更新状态不自动下载）；`dry_run` 不算已提交。
 - **进度条** `progress.py`：内存登记表，`/api/progress`，前端 800ms 轮询，运行中最多显示 99%。
 
 ## 7. 已知坑

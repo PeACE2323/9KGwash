@@ -40,15 +40,11 @@ def _print_banner() -> None:
 
     lcfg = ltx_store.current_ltx_config()
     libs = lcfg.get("LIBRARIES") or []
-    scheduled = sum(
-        1
-        for lib in libs
-        if (lib.get("cron_full") or "").strip() or (lib.get("cron_incr") or "").strip()
-    )
+    scheduled = sum(1 for lib in libs if (lib.get("cron_none") or "").strip())
     logger.info(
         f"🧩 LTX 洗版: Emby={'已配置' if lcfg.get('EMBY_KEY') else '未配置'} | "
         f"avdb={'已配置' if (lcfg.get('AVDB_TOKEN') or lcfg.get('AVDB_USER')) else '未配置'} | "
-        f"媒体库={len(libs)} 个 | 补全定时={scheduled} 个 | "
+        f"媒体库={len(libs)} 个 | 暂无资源定时={scheduled} 个 | "
         f"Emby 刷新={lcfg.get('EMBY_REFRESH_CRON') or '关闭'} | "
         f"模拟运行={'是' if lcfg.get('DRY_RUN') else '否'}"
     )

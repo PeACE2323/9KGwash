@@ -30,10 +30,35 @@ LTX_STATE_FILE = os.path.join(app_config.CONFIG_DIR, "ltx_state.json")
 MAX_STATE_ITEMS = 200000
 
 MODE_LABELS = {
-    "full": "全量补全",
-    "incr": "增量补全",
+    "none": "暂无资源扫描",
     "refresh": "Emby 刷新",
 }
+
+
+def item_matches_tab(it: dict, only: str) -> bool:
+    """统一判定候选条目是否属于指定筛选标签（供列表、计数与按标签扫描共用）。"""
+    tab = str(only or "").strip().lower()
+    if not tab:
+        return True
+    is_ltx = bool(it.get("is_ltx"))
+    dl_state = it.get("download_state")
+    src_state = it.get("source_state")
+    if tab == "todo":
+        return (not is_ltx) and dl_state != "submitted" and src_state == "found"
+    if tab == "none":
+        return (not is_ltx) and dl_state != "submitted" and src_state == "none"
+    if tab == "submitted":
+        return dl_state in ("submitted", "dry_run")
+    if tab == "failed":
+        return dl_state == "failed"
+    if tab == "already":
+        return is_ltx
+    # 兼容旧查询参数
+    if tab == "pending":
+        return not is_ltx
+    if tab == "found":
+        return src_state == "found"
+    return True
 
 # 判定策略（决定「这个条目已经是 LTX 版了吗」用哪几级判据）
 JUDGE_MODES = ("path", "path+tags", "path+avdb", "all")
@@ -387,14 +412,7 @@ def normalize_library(raw: dict, idx: int = 0) -> dict | None:
     except (TypeError, ValueError):
         max_per_run = 0
 
-    cron_full = str(raw.get("cron_full") or "").strip()
-    cron_incr = str(raw.get("cron_incr") or "").strip()
-    # 兼容旧版「启用定时 + 定时时间列表」：取第一个时间点转成 cron（全量）
-    if not cron_full and not cron_incr and raw.get("schedule_enabled"):
-        times = _norm_times(raw.get("schedule_times"))
-        if times:
-            hh, mm = times[0].split(":")
-            cron_full = f"{int(mm)} {int(hh)} * * *"
+    cron_none = str(raw.get("cron_none") or "").strip()
 
     if "sections" in raw and raw.get("sections") is not None:
         sections = _norm_sections(raw.get("sections"))
@@ -412,11 +430,9 @@ def normalize_library(raw: dict, idx: int = 0) -> dict | None:
         "sections": sections,
         "section": sections[0] if len(sections) == 1 else "",
         "max_per_run": max_per_run,
-        # 全量补全 / 增量补全 各自的 cron（空 = 关闭该补全任务）。
-        # 字段名沿用旧的 cron_full / cron_incr，老配置原样迁移；
-        # 旧的 auto_download 开关已移除：手动扫描只扫不下，补全任务到点自动下载。
-        "cron_full": cron_full,
-        "cron_incr": cron_incr,
+        # 暂无资源扫描 cron（空 = 关闭）。
+        # 老配置里的 cron_full / cron_incr 不自动迁入，避免升级后按旧高频 cron 误扫整批暂无资源影片。
+        "cron_none": cron_none,
         # 单媒体库 LTXLib 兜底开关（默认 True，需与全局总开关同时开启才生效）
         "ltxlib_fallback": bool(raw.get("ltxlib_fallback", True)),
     }
@@ -506,16 +522,15 @@ def save_ltx_config(raw: dict) -> tuple[bool, dict | str]:
                     f"（写法示例：0 4 * * * 表示每天 04:00）"
                 )
         for lib in cfg.get("LIBRARIES") or []:
-            for field, label in (("cron_full", "全量补全"), ("cron_incr", "增量补全")):
-                expr = lib.get(field) or ""
-                if not expr:
-                    continue
-                ok, err = cron_valid(expr)
-                if not ok:
-                    return False, (
-                        f"媒体库「{lib.get('name') or lib['id']}」{label} cron 无效：{err}"
-                        f"（写法示例：0 3 * * * 表示每天 03:00）"
-                    )
+            expr = lib.get("cron_none") or ""
+            if not expr:
+                continue
+            ok, err = cron_valid(expr)
+            if not ok:
+                return False, (
+                    f"媒体库「{lib.get('name') or lib['id']}」暂无资源扫描 cron 无效：{err}"
+                    f"（写法示例：0 3 * * * 表示每天 03:00）"
+                )
         try:
             _atomic_write_json(LTX_CONFIG_FILE, cfg)
         except Exception as e:  # noqa: BLE001
@@ -701,17 +716,16 @@ def _sched_loop() -> None:
     logger.info("🧩 [LTX 定时] 调度线程已停止。")
 
 
-def _sched_fire(lib: dict, mode: str, expr: str) -> None:
+def _sched_fire(lib: dict, expr: str) -> None:
     """到点后在独立线程里跑，避免一个库跑十几分钟把调度线程堵死。"""
     name = lib.get("name") or lib.get("id")
-    label = "全量" if mode == "full" else "增量"
-    logger.info(f"🧩 [LTX 定时] 命中 cron「{expr}」，对媒体库「{name}」执行{label}扫描。")
+    logger.info(f"🧩 [LTX 定时] 命中 cron「{expr}」，对媒体库「{name}」执行暂无资源扫描。")
     try:
         from . import ltx  # 惰性导入，避免循环依赖
 
-        ltx.run_library_task(lib["id"], trigger="schedule", mode=mode)
+        ltx.run_tab_scan(only="none", library_id=lib["id"], trigger="schedule")
     except Exception as e:  # noqa: BLE001
-        logger.error(f"🧩 [LTX 定时] 媒体库「{name}」{label}扫描失败: {e}")
+        logger.error(f"🧩 [LTX 定时] 媒体库「{name}」暂无资源扫描失败: {e}")
 
 
 def _sched_fire_refresh(expr: str) -> None:
@@ -761,26 +775,25 @@ def _sched_tick() -> None:
     enabled_libs = [lib for lib in libs if lib.get("enabled")]
 
     for lib in enabled_libs:
-        for mode, field in (("full", "cron_full"), ("incr", "cron_incr")):
-            expr = str(lib.get(field) or "").strip()
-            if not expr:
-                continue
-            spec, _err = cron_parse(expr)
-            if not spec or not _spec_match(spec, now):
-                continue
-            slot = f"{lib['id']}|{mode}|{minute_key}"
-            if sched.get(slot):
-                continue
-            # 先占位再起线程，避免同一分钟被 tick 重复触发
-            sched[slot] = day
-            dirty = True
-            _sched_state["last_fire"] = f"{lib.get('name') or lib['id']} {mode} @ {minute_key}"
-            threading.Thread(
-                target=_sched_fire,
-                args=(dict(lib), mode, expr),
-                name=f"ltx-cron-{mode}",
-                daemon=True,
-            ).start()
+        expr = str(lib.get("cron_none") or "").strip()
+        if not expr:
+            continue
+        spec, _err = cron_parse(expr)
+        if not spec or not _spec_match(spec, now):
+            continue
+        slot = f"{lib['id']}|none|{minute_key}"
+        if sched.get(slot):
+            continue
+        # 先占位再起线程，避免同一分钟被 tick 重复触发
+        sched[slot] = day
+        dirty = True
+        _sched_state["last_fire"] = f"{lib.get('name') or lib['id']} none @ {minute_key}"
+        threading.Thread(
+            target=_sched_fire,
+            args=(dict(lib), expr),
+            name="ltx-cron-none",
+            daemon=True,
+        ).start()
 
     if dirty:
         save_state()
@@ -810,10 +823,9 @@ def scheduler_status() -> dict:
     for lib in cfg.get("LIBRARIES") or []:
         if not lib.get("enabled"):
             continue
-        for mode, field in (("full", "cron_full"), ("incr", "cron_incr")):
-            expr = str(lib.get(field) or "").strip()
-            if expr:
-                plans.append((lib["id"], lib.get("name") or lib["id"], mode, expr))
+        expr = str(lib.get("cron_none") or "").strip()
+        if expr:
+            plans.append((lib["id"], lib.get("name") or lib["id"], "none", expr))
 
     nexts = []
     now = time.time()

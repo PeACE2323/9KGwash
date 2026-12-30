@@ -3045,6 +3045,14 @@
     "path+avdb": "文件名 + avdb 来源（推荐）",
     all: "全部三级（最严）",
   };
+  const LTX_TAB_LABELS = {
+    "": "全部",
+    todo: "可补",
+    none: "暂无资源",
+    submitted: "已提交",
+    failed: "提交失败",
+    already: "已是 LTX",
+  };
 
   function syncLtxStatusStrip() {
     const strip = $("ltx-status-strip");
@@ -3609,7 +3617,7 @@
   function updateLtxNavDot(cfg) {
     const dot = $("nav-ltx-dot");
     if (!dot) return;
-    const anyLib = (cfg.LIBRARIES || []).some((l) => l.enabled && ((l.cron_full || "").trim() || (l.cron_incr || "").trim()));
+    const anyLib = (cfg.LIBRARIES || []).some((l) => l.enabled && (l.cron_none || "").trim());
     dot.style.display = anyLib ? "" : "none";
   }
 
@@ -3709,8 +3717,7 @@
             judge: "path+avdb",
             sections: [],
             max_per_run: 0,
-            cron_full: "",
-            cron_incr: "",
+            cron_none: "",
             ltxlib_fallback: true,
           });
         }
@@ -3810,31 +3817,19 @@
           <label class="field"><span>判据</span><select class="l-judge ctl">${opts}</select></label>
           <label class="field"><span>单次上限</span><input type="text" class="l-max ctl" value="${lib.max_per_run || ""}" placeholder="0 = 用全局值"></label>
           <label class="field">
-            <span>全量补全（cron）
-              <span class="help-dot" tabindex="0" role="note" aria-label="cron 表达式说明"
-                    data-tip="cron 5 段（分 时 日 月 周），留空 = 关闭。例：0 3 * * * 每天 03:00、0 4 * * 1 每周一 04:00。">?</span>
+            <span>暂无资源扫描（cron）
+              <span class="help-dot" tabindex="0" role="note" aria-label="暂无资源扫描 cron 说明"
+                    data-tip="cron 5 段（分 时 日 月 周），留空 = 关闭。到点后对该媒体库「暂无资源」标签下的影片执行一次扫描，更新是否有 LTX 资源（不自动下载）。例：0 3 * * * 每天 03:00、0 */6 * * * 每 6 小时。">?</span>
             </span>
-            <input type="text" class="l-cron-full" value="${escapeHtml(lib.cron_full || "")}" placeholder="0 3 * * *">
-            <small class="field-hint ltx-cron-human ltx-cron-hint l-cron-full-human"></small>
-          </label>
-          <label class="field">
-            <span>增量补全（cron）
-              <span class="help-dot" tabindex="0" role="note" aria-label="cron 表达式说明"
-                    data-tip="cron 5 段（分 时 日 月 周），留空 = 关闭。例：*/30 * * * * 每 30 分钟。">?</span>
-            </span>
-            <input type="text" class="l-cron-incr" value="${escapeHtml(lib.cron_incr || "")}" placeholder="*/30 * * * *">
-            <small class="field-hint ltx-cron-human ltx-cron-hint l-cron-incr-human"></small>
+            <input type="text" class="l-cron-none" value="${escapeHtml(lib.cron_none || "")}" placeholder="0 3 * * *">
+            <small class="field-hint ltx-cron-human ltx-cron-hint l-cron-none-human"></small>
           </label>
           <div class="field span-2 field-span-2"><span>资源板块与优先级（留空 = 继承全局）</span><div class="l-sections-host"></div></div>
         </div>`;
-      const fullIn = row.querySelector(".l-cron-full");
-      const incrIn = row.querySelector(".l-cron-incr");
-      const fullHint = row.querySelector(".l-cron-full-human");
-      const incrHint = row.querySelector(".l-cron-incr-human");
-      updateCronHuman(fullIn, fullHint);
-      updateCronHuman(incrIn, incrHint);
-      fullIn.addEventListener("input", () => updateCronHuman(fullIn, fullHint));
-      incrIn.addEventListener("input", () => updateCronHuman(incrIn, incrHint));
+      const noneIn = row.querySelector(".l-cron-none");
+      const noneHint = row.querySelector(".l-cron-none-human");
+      updateCronHuman(noneIn, noneHint);
+      noneIn.addEventListener("input", () => updateCronHuman(noneIn, noneHint));
       mountSectionPicker(row.querySelector(".l-sections-host"), {
         values: initSecs,
         placeholder: "留空 = 继承全局板块优先级",
@@ -3868,8 +3863,7 @@
         judge: row.querySelector(".l-judge").value,
         sections: secs,
         max_per_run: row.querySelector(".l-max").value.trim(),
-        cron_full: row.querySelector(".l-cron-full").value.trim(),
-        cron_incr: row.querySelector(".l-cron-incr").value.trim(),
+        cron_none: row.querySelector(".l-cron-none").value.trim(),
         ltxlib_fallback: row.querySelector(".l-ltxlib-fallback")
           ? row.querySelector(".l-ltxlib-fallback").checked
           : true,
@@ -3898,11 +3892,10 @@
     }
   }
 
-  async function startLtxScan(libId, mode) {
-    const m = mode === "incr" ? "incr" : "full";
-    ltxSetMsg("ltx-scan-msg", m === "incr" ? "启动增量扫描…" : "启动全量扫描…");
+  async function startLtxScan(libId) {
+    ltxSetMsg("ltx-scan-msg", "启动扫描…");
     try {
-      const payload = { library_id: libId, mode: m };
+      const payload = { library_id: libId };
       const res = await apiPost("/api/ltx/scan", payload);
       if (!res.ok) {
         ltxSetMsg("ltx-scan-msg", res.error || "启动失败", "bad");
@@ -3916,18 +3909,20 @@
     }
   }
 
-  async function scanAllLtx(mode) {
-    const m = mode === "incr" ? "incr" : "full";
-    // 先把页面上的策略存下来，避免「改了没保存就扫描」的困惑
-    await saveLtxLibs();
-    ltxSetMsg("ltx-scan-msg", m === "incr" ? "启动增量扫描…" : "启动全量扫描…");
+  async function scanSelectedLtx() {
+    const only = state.ltxOnly || "";
+    const tabLabel = LTX_TAB_LABELS[only] || "全部";
+    ltxSetMsg("ltx-scan-msg", `启动「${tabLabel}」扫描…`);
     try {
-      const res = await apiPost("/api/ltx/scan_all", { mode: m });
+      const res = await apiPost("/api/ltx/scan_all", {
+        only,
+        library_id: state.ltxLibId || "",
+      });
       if (!res.ok) {
         ltxSetMsg("ltx-scan-msg", res.error || "启动失败", "bad");
         return;
       }
-      ltxSetMsg("ltx-scan-msg", m === "incr" ? "增量扫描中…" : "全量扫描中…");
+      ltxSetMsg("ltx-scan-msg", `「${tabLabel}」扫描中…`);
       beginProgressWatch("ltx");
       startLtxPoll();
     } catch (e) {
@@ -4000,12 +3995,20 @@
         if (r && r.ok === false) {
           ltxSetMsg("ltx-scan-msg", "扫描失败：" + (r.error || ""), "bad");
         } else if (r && r.ok) {
-          const tail = r.auto_submit ? ` · 提交 ${r.submitted}` : "";
-          ltxSetMsg(
-            "ltx-scan-msg",
-            `扫描完成：处理 ${r.scanned} · 已是 ${r.already} · 待补 ${r.candidates} · 找到 ${r.found}${tail}`,
-            "ok"
-          );
+          if (r.scan_scope === "tab") {
+            const errTail = r.errors ? ` · 失败 ${r.errors}` : "";
+            ltxSetMsg(
+              "ltx-scan-msg",
+              `「${r.tab_label || "标签"}」扫描完成：共 ${r.scanned || 0} 部 · 找到资源 ${r.found || 0} · 暂无资源 ${r.still_none || 0}${errTail}`,
+              "ok"
+            );
+          } else {
+            ltxSetMsg(
+              "ltx-scan-msg",
+              `扫描完成：处理 ${r.scanned || 0} · 已是 LTX ${r.already || 0} · 找到资源 ${r.found || 0}`,
+              "ok"
+            );
+          }
         } else {
           ltxSetMsg("ltx-scan-msg", "");
         }
@@ -4168,7 +4171,7 @@
     const why = [];
     if (obj.skipped_submitted) why.push(`已提交 ${obj.skipped_submitted}`);
     if (obj.skipped_ltx) why.push(`已是 LTX ${obj.skipped_ltx}`);
-    if (obj.skipped_none) why.push(`无资源 ${obj.skipped_none}`);
+    if (obj.skipped_none) why.push(`暂无资源 ${obj.skipped_none}`);
     if (obj.skipped_pending) why.push(`待提取 ${obj.skipped_pending}`);
     return obj.skipped ? `跳过 ${obj.skipped} 个${why.length ? `（${why.join("、")}）` : ""}` : "";
   }
@@ -4283,7 +4286,7 @@
       return `<span class="ltx-badge warn" title="${escapeHtml(item.source_note || "需先通过 Avdb 提取链接（可能消耗 Jasna 额度）")}">待提取</span>`;
     }
     if (item.source_state === "found") return `<span class="ltx-badge warn">可补 · ${item.source_count || 1}源</span>`;
-    if (item.source_state === "none") return '<span class="ltx-badge">无资源</span>';
+    if (item.source_state === "none") return '<span class="ltx-badge">暂无资源</span>';
     if (item.source_state === "error") return `<span class="ltx-badge bad" title="${escapeHtml(item.source_note || "搜索失败")}">搜索失败</span>`;
     return '<span class="ltx-badge">待查</span>';
   }
@@ -4356,10 +4359,8 @@
       const pills = [
         { key: "", label: `全部 <b>${c.total || 0}</b>`, title: "全部番号" },
         { key: "todo", label: `<span class="ltx-pill-ico">↻</span>可补 <b>${c.ready || 0}</b>`, title: "可补（有资源未提交）" },
-        { key: "pending", label: `待补 <b>${c.pending || 0}</b>`, title: "待补（全部非 LTX）" },
-        { key: "found", label: `找到资源 <b>${c.found || 0}</b>`, title: "avdb 已找到资源" },
+        { key: "none", label: `暂无资源 <b>${c.none || 0}</b>`, title: "扫描后未找到任何 LTX 资源" },
         { key: "submitted", label: `<span class="ltx-pill-ico">✓</span>已提交 <b>${c.submitted || 0}</b>${dry}`, title: "已提交下载" },
-        { key: "none", label: `无资源 <b>${c.none || 0}</b>`, title: "avdb 无 LTX 资源" },
         { key: "failed", label: `提交失败 <b>${c.failed || 0}</b>`, title: "提交失败" },
         { key: "already", label: `<span class="ltx-pill-ico">✓</span>已是 LTX <b>${c.already || 0}</b>`, title: "已是 LTX" },
       ];
@@ -4410,7 +4411,7 @@
 
         const metaParts = [libName];
         if (srcLabel) metaParts.push(srcLabel);
-        else if (it.source_state === "none") metaParts.push("无源");
+        else if (it.source_state === "none") metaParts.push("暂无资源");
         else if (it.source_state === "error") metaParts.push("搜索失败");
         else if ((it.judge_hits || []).length) metaParts.push(it.judge_hits[0]);
         const dstr = ltxShortDate(it.updated_at);
@@ -4603,8 +4604,7 @@
     if ($("ltx-refresh-emby-btn")) $("ltx-refresh-emby-btn").addEventListener("click", triggerEmbyRefresh);
     if ($("ltx-fetch-libs-btn")) $("ltx-fetch-libs-btn").addEventListener("click", fetchLtxLibs);
     if ($("ltx-save-libs-btn")) $("ltx-save-libs-btn").addEventListener("click", saveLtxLibs);
-    if ($("ltx-scan-full-btn")) $("ltx-scan-full-btn").addEventListener("click", () => scanAllLtx("full"));
-    if ($("ltx-scan-incr-btn")) $("ltx-scan-incr-btn").addEventListener("click", () => scanAllLtx("incr"));
+    if ($("ltx-scan-btn")) $("ltx-scan-btn").addEventListener("click", scanSelectedLtx);
     if ($("ltx-refresh-btn")) $("ltx-refresh-btn").addEventListener("click", () => refreshLtxItems(1));
     if ($("ltx-filter")) {
       $("ltx-filter").addEventListener("change", () => {

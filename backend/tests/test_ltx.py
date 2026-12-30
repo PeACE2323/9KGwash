@@ -119,8 +119,7 @@ def lib(**over):
         "section": "",
         "auto_download": True,
         "max_per_run": 0,
-        "cron_full": "",
-        "cron_incr": "",
+        "cron_none": "",
     }
     raw.update(over)
     return ltx_store.normalize_library(raw)
@@ -746,7 +745,7 @@ def section_g():
     jn = r_none.get_json() or {}
     check(
         "G41 无资源单独提交被拦截并返回 skipped_none",
-        r_none.status_code == 400 and jn.get("skipped_none") == 1 and "无资源" in (jn.get("error") or ""),
+        r_none.status_code == 400 and jn.get("skipped_none") == 1 and "暂无资源" in (jn.get("error") or ""),
         str(jn),
     )
 
@@ -768,8 +767,13 @@ def section_h():
     check("H5 avdb Token 输入", 'id="ltx-avdb-token"' in html)
     check("H6 库列表容器", 'id="ltx-lib-list"' in html)
     check("H7 候选容器", 'id="ltx-items-box"' in html)
-    check("H8 全量/增量两个扫描按钮", 'id="ltx-scan-full-btn"' in html and 'id="ltx-scan-incr-btn"' in html)
-    check("H8b 旧的合并扫描按钮已移除", 'id="ltx-scan-all-btn"' not in html)
+    check("H8 单个扫描按钮", 'id="ltx-scan-btn"' in html)
+    check(
+        "H8b 旧的全量/增量/合并扫描按钮已移除",
+        'id="ltx-scan-all-btn"' not in html
+        and 'id="ltx-scan-full-btn"' not in html
+        and 'id="ltx-scan-incr-btn"' not in html,
+    )
     check("H9 自检按钮", 'id="ltx-test-btn"' in html)
     check("H10 问号说明", "模拟运行" in html and 'class="help-dot"' in html)
 
@@ -844,7 +848,7 @@ def section_h():
     check("H39b 连接设置已移到运行配置页", 'id="ltx-emby-base"' in cfg_block and 'id="ltx-emby-key"' in cfg_block)
     check("H39c Emby 定时刷新计划与 Emby 配置在一起", 'id="ltx-emby-refresh-cron"' in cfg_block and 'id="ltx-refresh-emby-btn"' in cfg_block)
     check("H39d LTX 视图不再包含连接设置凭据输入框", 'id="ltx-emby-base"' not in ltx_block and 'id="ltx-avdb-base"' not in ltx_block)
-    check("H39e 移除自动下载复选框，改为全量补全/增量补全", 'class="l-auto"' not in js and "全量补全" in js and "增量补全" in js)
+    check("H39e 移除自动下载复选框，改为暂无资源扫描", 'class="l-auto"' not in js and "暂无资源扫描" in js and "全量补全" not in js and "增量补全" not in js)
     check("H39f 进入运行配置页时联动加载 LTX 连接设置", 'if (name === "config") {' in js and "loadLtxConfig();" in js)
     check("H40 二级目录容器", 'id="ltx-subnav"' in html and 'nav-sub' in html)
     i_nav = html.find('id="nav"')
@@ -863,17 +867,26 @@ def section_h():
                 'id="ltx-search"',
                 'id="ltx-counts"',
                 'id="ltx-refresh-btn"',
-                'id="ltx-scan-full-btn"',
-                'id="ltx-scan-incr-btn"',
+                'id="ltx-scan-btn"',
                 'id="ltx-select-page-btn"',
                 'id="ltx-batch-btn"',
             )
         ),
     )
-    p_incr = tb_block.find('id="ltx-scan-incr-btn"')
+    p_scan = tb_block.find('id="ltx-scan-btn"')
     p_sel = tb_block.find('id="ltx-select-page-btn"')
     p_batch = tb_block.find('id="ltx-batch-btn"')
-    check("H40d 全选本页按钮位于增量扫描与批量下载之间", 0 <= p_incr < p_sel < p_batch, (p_incr, p_sel, p_batch))
+    check("H40d 全选本页按钮位于扫描与批量下载之间", 0 <= p_scan < p_sel < p_batch, (p_scan, p_sel, p_batch))
+    check(
+        "H40g 胶囊筛选栏简化为 6 个标签且暂无资源位于可补之后",
+        'key: "todo"' in js
+        and 'key: "none"' in js
+        and 'key: "pending"' not in js
+        and 'key: "found"' not in js
+        and "暂无资源" in js
+        and js.find('key: "todo"') < js.find('key: "none"') < js.find('key: "submitted"')
+        and "暂无资源扫描" in html,
+    )
     check("H40e LTX 页面不再写入 Emby 刷新完成消息", "Emby 刷新完成" not in js.split("function pollEmbyRefresh")[0] and 'ltxSetMsg("ltx-scan-msg", `Emby' not in js and 'ltxSetMsg(\n              "ltx-scan-msg",\n              `Emby' not in js)
     check(
         "H40f 前端包含全选本页与批量下载预览确认弹窗",
@@ -1115,11 +1128,11 @@ def section_k():
 
     # ---- 归一化与旧数据迁移 ----
     lib_new = ltx_store.normalize_library(
-        {"id": "L1", "name": "有码", "cron_full": "0 3 * * *", "cron_incr": "*/30 * * * *"}
+        {"id": "L1", "name": "有码", "cron_none": "0 3 * * *"}
     )
     check(
-        "K24 cron 字段保留",
-        lib_new["cron_full"] == "0 3 * * *" and lib_new["cron_incr"] == "*/30 * * * *",
+        "K24 cron_none 字段保留",
+        lib_new["cron_none"] == "0 3 * * *" and "cron_full" not in lib_new and "cron_incr" not in lib_new,
     )
     check(
         "K25 旧的定时字段已移除",
@@ -1127,31 +1140,30 @@ def section_k():
     )
 
     lib_old = ltx_store.normalize_library(
-        {"id": "L2", "name": "旧配置", "schedule_enabled": True, "schedule_times": ["03:00", "15:30"]}
+        {"id": "L2", "name": "旧配置", "cron_full": "0 3 * * *", "cron_incr": "*/30 * * * *", "schedule_enabled": True, "schedule_times": ["03:00", "15:30"]}
     )
-    check("K26 旧时间点迁移成全量 cron", lib_old["cron_full"] == "0 3 * * *", lib_old["cron_full"])
-    check("K27 迁移后增量留空", lib_old["cron_incr"] == "")
+    check("K26 旧 cron_full/cron_incr 不自动迁入 cron_none", lib_old["cron_none"] == "", lib_old["cron_none"])
 
     lib_empty = ltx_store.normalize_library({"id": "L3"})
-    check("K28 默认不启用定时", lib_empty["cron_full"] == "" and lib_empty["cron_incr"] == "")
+    check("K28 默认不启用定时", lib_empty["cron_none"] == "")
 
     # ---- 保存时校验 ----
     reset_store()
     ok, msg = ltx_store.save_ltx_config(
-        base_cfg(LIBRARIES=[lib(id="L1", name="有码", cron_full="0 3 * *")])
+        base_cfg(LIBRARIES=[lib(id="L1", name="有码", cron_none="0 3 * *")])
     )
     check("K29 非法 cron 拒绝保存", ok is False and "cron 无效" in str(msg), str(msg))
     check("K30 拒绝时给出写法示例", "0 3 * * *" in str(msg))
 
     ok, saved = ltx_store.save_ltx_config(
-        base_cfg(LIBRARIES=[lib(id="L1", name="有码", cron_full="0 3 * * *")])
+        base_cfg(LIBRARIES=[lib(id="L1", name="有码", cron_none="0 3 * * *")])
     )
     check("K31 合法 cron 保存成功", ok is True and isinstance(saved, dict))
 
     client = create_app().test_client()
     res = client.post(
         "/api/ltx/config",
-        json={"LIBRARIES": [{"id": "L9", "name": "写错", "cron_full": "0 25 * * *"}]},
+        json={"LIBRARIES": [{"id": "L9", "name": "写错", "cron_none": "0 25 * * *"}]},
     )
     check("K32 接口返回 400", res.status_code == 400, str(res.status_code))
     check("K33 接口说明原因", "cron 无效" in (res.get_json() or {}).get("error", ""))
@@ -1162,9 +1174,9 @@ def section_k():
     ltx_store._cfg = ltx_store.normalize_ltx_config(
         base_cfg(
             LIBRARIES=[
-                lib(id="L1", name="有码", cron_full="0 3 * * *", cron_incr="0 3 * * *"),
-                lib(id="L2", name="停用", enabled=False, cron_full="0 3 * * *"),
-                lib(id="L3", name="别的点", cron_full="0 4 * * *"),
+                lib(id="L1", name="有码", cron_none="0 3 * * *"),
+                lib(id="L2", name="停用", enabled=False, cron_none="0 3 * * *"),
+                lib(id="L3", name="别的点", cron_none="0 4 * * *"),
             ]
         )
     )
@@ -1172,8 +1184,8 @@ def section_k():
 
     fired = []
 
-    def _rec(lib, mode, expr):
-        fired.append((lib["id"], mode, expr))
+    def _rec(lib, expr):
+        fired.append((lib["id"], expr))
 
     real_time = ltx_store.time
     real_fire = ltx_store._sched_fire
@@ -1183,17 +1195,17 @@ def section_k():
         ltx_store._sched_tick()
         time.sleep(0.1)
         check(
-            "K34 命中的库按两种模式触发",
-            [f[:2] for f in fired] == [("L1", "full"), ("L1", "incr")],
+            "K34 命中的启用库触发暂无资源扫描",
+            fired == [("L1", "0 3 * * *")],
             str(fired),
         )
         ltx_store._sched_tick()
         time.sleep(0.1)
-        check("K35 同一分钟只触发一次", len(fired) == 2, str(len(fired)))
+        check("K35 同一分钟只触发一次", len(fired) == 1, str(len(fired)))
         slots = [k for k in (ltx_store.load_state().get("sched") or {}) if k.startswith("L1|")]
         check(
             "K36 触发记录已落盘",
-            len(slots) == 2 and all(k.endswith("2026-01-05T03:00") for k in slots),
+            len(slots) == 1 and slots[0] == "L1|none|2026-01-05T03:00",
             str(slots),
         )
     finally:
@@ -1208,15 +1220,15 @@ def section_k():
         and status["next"][0]["next_at"] > 0,
         str(status["next"][:1]),
     )
-    check("K38 状态标明补全/刷新", status["next"][0]["mode_label"] in ("全量补全", "增量补全", "Emby 刷新"))
+    check("K38 状态标明暂无资源扫描/刷新", status["next"][0]["mode_label"] in ("暂无资源扫描", "Emby 刷新"))
     check("K39 状态含可读时间", bool(status["next"][0]["time"]))
 
     reset_store()
     ltx_store._cfg = ltx_store.normalize_ltx_config(
         base_cfg(
             LIBRARIES=[
-                lib(id="L1", name="正常", cron_full="0 3 * * *"),
-                lib(id="L2", name="写错", cron_full="0 99 * * *"),
+                lib(id="L1", name="正常", cron_none="0 3 * * *"),
+                lib(id="L2", name="写错", cron_none="0 99 * * *"),
             ]
         )
     )
@@ -1231,7 +1243,7 @@ def section_k():
         bool(status["next"]) and status["next"][0]["valid"] is False and status["next"][0]["error"],
     )
 
-    # ---- 全量 / 增量 ----
+    # ---- 按标签扫描（暂无资源扫描） ----
     check(
         "K42 模式归一（增量）",
         ltx_api._norm_mode("增量") == "incr" and ltx_api._norm_mode("INCR") == "incr",
@@ -1244,36 +1256,53 @@ def section_k():
     reset_store()
     ltx_store._cfg = ltx_store.normalize_ltx_config(base_cfg(LIBRARIES=[lib(id="L1", name="有码")]))
     ltx_store._state = None
-    # 前面的段落已经往状态文件里写过条目，这里必须先清空再验增量
     ltx_store.clear_state()
     FAKE.reset()
     FAKE.add(
-        "GET",
-        "/Library/MediaFolders",
-        lambda u, kw: Resp(200, {"Items": [{"Id": "L1", "Name": "有码"}]}),
+        "POST",
+        "/api/v1/articles/search",
+        lambda u, kw: Resp(200, {"data": [{"tid": 88, "title": "新出 LTX", "website": "ltx"}]})
+        if (kw.get("json") or {}).get("number") == "ABP-N1"
+        else Resp(200, {"data": []}),
     )
-    FAKE.add(
-        "GET",
-        "/Items",
-        lambda u, kw: Resp(
-            200,
-            {
-                "Items": [
-                    {"Id": "a", "Name": "ABP-001", "Path": "/m/ABP-001.mp4"},
-                    {"Id": "b", "Name": "ABP-002", "Path": "/m/ABP-002.mp4"},
-                ]
-            },
-        ),
+    ltx_store.upsert_item("ABP-N1", title="暂无转可补", library_id="L1", is_ltx=False, source_state="none")
+    ltx_store.upsert_item("ABP-N2", title="依然暂无", library_id="L1", is_ltx=False, source_state="none")
+    ltx_store.upsert_item("ABP-SUB", title="已提交不纳入暂无", library_id="L1", is_ltx=False, source_state="none", download_state="submitted")
+    ltx_store.upsert_item("ABP-LTX", title="已是LTX不纳入暂无", library_id="L1", is_ltx=True, source_state="none")
+
+    b_none_check = client.get("/api/ltx/items?only=none").get_json() or {}
+    check(
+        "K44 暂无资源标签排除已提交与已是LTX",
+        b_none_check.get("total") == 2 and (b_none_check.get("counts") or {}).get("none") == 2,
+        str(b_none_check.get("counts")),
     )
-    FAKE.add("POST", "/api/v1/articles/search", lambda u, kw: Resp(200, {"data": []}))
-    ltx_store.upsert_item("ABP-001", fanhao="ABP-001", is_ltx=True)
 
-    res = ltx.run_library_task("L1", trigger="manual", dry_run=True, mode="incr")
-    check("K44 增量跳过已记录", res.get("mode") == "incr" and res.get("skipped") == 1, str(res.get("skipped")))
-    check("K45 增量只处理新条目", res.get("scanned") == 1, str(res.get("scanned")))
+    r_tab = ltx.run_tab_scan(only="none", library_id="L1", trigger="schedule")
+    check(
+        "K45 run_tab_scan 扫暂无资源命中转可补且不自动下载",
+        r_tab.get("ok") is True
+        and r_tab.get("scanned") == 2
+        and r_tab.get("found") == 1
+        and r_tab.get("still_none") == 1
+        and r_tab.get("submitted") == 0
+        and ltx_store.get_item("ABP-N1").get("source_state") == "found"
+        and ltx_store.get_item("ABP-N1").get("download_state", "") != "submitted"
+        and ltx_store.get_item("ABP-N2").get("source_state") == "none",
+        str(r_tab),
+    )
 
-    res = ltx.run_library_task("L1", trigger="manual", dry_run=True, mode="full")
-    check("K46 全量重扫整库", res.get("mode") == "full" and res.get("scanned") == 2, str(res.get("scanned")))
+    r_api_tab = client.post("/api/ltx/scan_all", json={"only": "none", "library_id": "L1"})
+    check("K46 POST /api/ltx/scan_all 支持按标签扫描", r_api_tab.status_code == 200)
+    for _ in range(100):
+        jb = client.get("/api/ltx/job").get_json()["job"]
+        if not jb.get("running"):
+            break
+        time.sleep(0.02)
+    check(
+        "K46b 按标签扫描任务完成且只扫剩余 1 部暂无资源",
+        (jb.get("result") or {}).get("scanned") == 1 and (jb.get("result") or {}).get("only") == "none",
+        str(jb),
+    )
 
     # ---- 前端与启动横幅 ----
     html = open(os.path.join(BASE, "app", "templates", "index.html"), encoding="utf-8").read()
@@ -1281,15 +1310,12 @@ def section_k():
     css = open(os.path.join(BASE, "app", "static", "css", "app.css"), encoding="utf-8").read()
     fac = open(os.path.join(BASE, "app", "factory.py"), encoding="utf-8").read()
 
-    check(
-        "K47 两个扫描按钮",
-        'id="ltx-scan-full-btn"' in html and 'id="ltx-scan-incr-btn"' in html,
-    )
-    check("K48 cron 输入框", 'class="l-cron-full"' in js and 'class="l-cron-incr"' in js)
+    check("K47 单个扫描按钮", 'id="ltx-scan-btn"' in html and 'id="ltx-scan-full-btn"' not in html)
+    check("K48 cron_none 输入框", 'class="l-cron-none"' in js and 'class="l-cron-full"' not in js)
     check("K49 cron 写法提示", "ltx-cron-hint" in js and "cron 5 段" in js)
     check("K50 提示样式", ".ltx-cron-hint" in css)
-    check("K51 按钮绑定模式", 'scanAllLtx("full")' in js and 'scanAllLtx("incr")' in js)
-    check("K52 收集 cron 字段", "cron_full:" in js and "cron_incr:" in js)
+    check("K51 按钮绑定按标签扫描", "scanSelectedLtx" in js and '"/api/ltx/scan_all"' in js)
+    check("K52 收集 cron_none 字段", "cron_none:" in js and "cron_full:" not in js)
     check("K53 横幅按规则组统计", "规则组=" in fac and "dcfg.get('RULES', [])" not in fac)
     check("K54 横幅统计子规则", "child_total" in fac)
 
@@ -1321,7 +1347,7 @@ def section_l():
     check("L5 合法 Emby 刷新 cron 保存成功", r_conn.status_code == 200)
     cfg_after_conn = ltx_store.current_ltx_config()
     check("L6 只保存连接设置时保留 LIBRARIES", len(cfg_after_conn.get("LIBRARIES") or []) == 1 and cfg_after_conn["LIBRARIES"][0]["id"] == "L1")
-    r_libs = client.post("/api/ltx/config", json={"LIBRARIES": [lib(id="L1", name="有码", cron_full="0 3 * * *"), lib(id="L2", name="欧美")]})
+    r_libs = client.post("/api/ltx/config", json={"LIBRARIES": [lib(id="L1", name="有码", cron_none="0 3 * * *"), lib(id="L2", name="欧美")]})
     check("L7 只保存策略成功", r_libs.status_code == 200)
     cfg_after_libs = ltx_store.current_ltx_config()
     check("L8 只保存策略时保留连接与刷新 cron", cfg_after_libs["EMBY_BASE"] == "http://emby2.test" and cfg_after_libs["EMBY_REFRESH_CRON"] == "0 4 * * *")

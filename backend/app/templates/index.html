@@ -431,11 +431,9 @@
               <select id="ltx-filter" class="ltx-filter" aria-label="筛选候选" hidden>
                 <option value="">全部番号</option>
                 <option value="todo">可补（有资源未提交）</option>
-                <option value="pending">待补（全部非 LTX）</option>
-                <option value="found">找到资源</option>
-                <option value="none">无资源</option>
-                <option value="failed">提交失败</option>
+                <option value="none">暂无资源</option>
                 <option value="submitted">已提交下载</option>
+                <option value="failed">提交失败</option>
                 <option value="already">已是 LTX</option>
               </select>
               <div class="ltx-search-wrap">
@@ -449,8 +447,7 @@
               <span class="ltx-toolbar-spacer"></span>
               <div class="ltx-actions">
                 <button class="btn btn-ghost btn-sm" id="ltx-refresh-btn">🔄 刷新</button>
-                <button class="btn btn-ghost btn-sm" id="ltx-scan-full-btn">🔍 全量扫描</button>
-                <button class="btn btn-ghost btn-sm" id="ltx-scan-incr-btn">⚡ 增量扫描</button>
+                <button class="btn btn-ghost btn-sm" id="ltx-scan-btn" title="扫描当前选中标签下的影片是否有 LTX 资源">🔍 扫描</button>
                 <button type="button" class="btn btn-ghost btn-sm" id="ltx-select-page-btn">☑️ 全选本页</button>
                 <button class="btn btn-primary btn-sm" id="ltx-batch-btn">⬇️ 批量下载</button>
               </div>
@@ -469,7 +466,7 @@
               <div class="head-title">
                 <h2>📚 媒体库策略</h2>
                 <span class="help-dot" tabindex="0" role="note" aria-label="媒体库策略说明"
-                      data-tip="每个媒体库一套独立策略：用哪几级判据、去哪些资源站找、什么时候定时补全。所有手动扫描都只扫描、不自动下载（手动下载请点卡片「下载」或顶栏「批量下载」）。全量/增量补全使用标准 cron 表达式（5 段：分 时 日 月 周），填写则按计划自动扫描并提交下载，留空 = 关闭。">?</span>
+                      data-tip="每个媒体库一套独立策略：用哪几级判据、去哪些资源板块找、什么时候定时对「暂无资源」影片执行扫描。手动扫描（按当前选中标签扫描）与定时「暂无资源扫描」都只扫描更新资源状态、不自动下载（下载请点卡片「下载」或顶栏「批量下载」）。暂无资源扫描使用标准 cron 表达式（5 段：分 时 日 月 周），到点后对该库「暂无资源」标签下的影片执行一次扫描，留空 = 关闭。">?</span>
               </div>
               <div class="head-tools">
                 <span class="status-msg" id="ltx-lib-msg"></span>
@@ -1000,13 +997,13 @@
                 <input type="checkbox" class="switch" id="ltx-dry-run">
                 <span>模拟运行</span>
                 <span class="help-dot" tabindex="0" role="note" aria-label="模拟运行说明"
-                      data-tip="勾选后，定时补全与下载只会做匹配和写日志，不会向 avdb 或 CD2 提交任何下载指令。确认判据和资源站都对了再关掉。">?</span>
+                      data-tip="勾选后，单条下载与批量下载只会做匹配和写日志，不会向 avdb 或 CD2 提交任何下载指令。确认判据和资源板块都对了再关掉。">?</span>
               </label>
               <label class="switch-item">
                 <input type="checkbox" class="switch" id="ltx-avdb-auto-extract">
                 <span>自动提取待取链资源</span>
                 <span class="help-dot" tabindex="0" role="note" aria-label="自动提取待取链资源说明"
-                      data-tip="默认关闭：定时补全与批量下载自动跳过 Avdb 中尚未提取链接（link_pending）的帖子，防止误扣 Jasna 额度；手动点击单条时弹窗确认后提取。开启后，优先自动调用 Avdb 提取链接并轮询出链再下载。">?</span>
+                      data-tip="默认关闭：批量下载自动跳过 Avdb 中尚未提取链接（link_pending）的帖子，防止误扣 Jasna 额度；手动点击单条时弹窗确认后提取。开启后，优先自动调用 Avdb 提取链接并轮询出链再下载。">?</span>
               </label>
             </div>
 
