@@ -26,7 +26,7 @@ from flask import Blueprint, jsonify, render_template, request
 
 from .. import __version__, cache_key, config, version_full
 from ..logging_setup import logger
-from ..services import history, library, meta_backup, progress, webhooks
+from ..services import history, library, ltx_store, ltxlib_client, meta_backup, progress, webhooks
 from ..services.fanhao import main_fanhao
 
 bp = Blueprint("main", __name__)
@@ -840,6 +840,8 @@ def api_status():
             # 空间猎犬的内容后缀白名单（生效值 + 默认值，供界面「恢复默认」用）
             "hound_content_exts": config.hound_content_exts(),
             "default_hound_content_exts": list(config.DEFAULT_HOUND_CONTENT_EXTS),
+            # LTXLib Cookie 过期 / 即将过期提醒（仅在开启 LTXLib 兜底时展示）
+            "ltxlib_cookie_alert": ltxlib_client.cookie_alert_status(ltx_store.current_ltx_config()),
         }
     )
 

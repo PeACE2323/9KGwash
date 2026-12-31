@@ -24,12 +24,13 @@ import hashlib
 import json
 import os
 import re
+import ssl
 import struct
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 from http.cookiejar import Cookie
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlparse, urlunparse
 
 import requests
 from cryptography.hazmat.primitives import hashes, serialization
@@ -50,6 +51,9 @@ DEFAULT_UA = (
 )
 
 HTTP_TIMEOUT = 20
+# 瞬时网络/SSL 异常自动重试退避（秒）：最多重试 2 次（共 3 次尝试）
+NETWORK_RETRY_DELAYS = (0.8, 2.0)
+_DIRECT_PROXY_VALUES = frozenset({"direct", "none", "off", "no"})
 # 仅保留 LTXLib 业务需要的 Cookie（忽略 cf_clearance 等与 IP/UA 强绑定的字段）
 _COOKIE_WHITELIST = ("ltx_c", "ltx_pass", "ltx_u")
 _LTX_EXTRA_COOKIE_RE = re.compile(r"^(?:__Host-|__Secure-)?ltx_[A-Za-z0-9_-]+$")
@@ -86,7 +90,9 @@ CIRCUIT_BREAK_KINDS = frozenset(
 )
 
 _crypto_lock = threading.Lock()
-_crypto_sessions: dict[tuple[str, str], dict] = {}
+_crypto_sessions: dict[tuple[str, str, str, bool], dict] = {}
+_probe_lock = threading.Lock()
+_probe_sessions: dict[tuple[str, str, bool], dict] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +139,107 @@ def _safe_json(resp) -> dict | None:
         return data if isinstance(data, dict) else None
     except Exception:  # noqa: BLE001
         return None
+
+
+def resolve_proxy_config(cfg: dict) -> tuple[str, str]:
+    """解析 LTXLib 生效代理配置，返回 ``(proxy_url, source_label)``。
+
+    优先使用 ``LTXLIB_PROXY`` 独立配置：
+    - 值为 ``direct`` / ``none`` / ``off`` / ``no`` 时强制直连（忽略环境变量代理）；
+    - 其他非空值视为独立代理 URL；
+    - 留空时自动复用「频道投稿」模块配置的 ``PROXY_URL``。
+    """
+    own = str((cfg or {}).get("LTXLIB_PROXY") or "").strip()
+    if own.lower() in _DIRECT_PROXY_VALUES:
+        return "", "强制直连"
+    if own:
+        return own, "独立代理"
+
+    try:
+        from . import ltx_submit_store  # 惰性导入避免循环依赖
+
+        sub_cfg = ltx_submit_store.current_submit_config()
+    except Exception:  # noqa: BLE001
+        sub_cfg = {}
+
+    sub_proxy = str(sub_cfg.get("PROXY_URL") or "").strip()
+    if sub_proxy:
+        return sub_proxy, "复用频道投稿代理"
+    return "", "直连"
+
+
+def _mask_proxy_url(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+        if parsed.username is not None or parsed.password is not None:
+            host = parsed.hostname or ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            netloc = f"***@{host}" + (f":{parsed.port}" if parsed.port else "")
+            return urlunparse(parsed._replace(netloc=netloc))
+    except Exception:  # noqa: BLE001
+        pass
+    return raw
+
+
+def _is_retryable_transport_error(exc: Exception) -> bool:
+    """判定是否为可恢复的瞬时 TCP/TLS 传输异常（证书校验失败不重试）。"""
+    msg = str(exc or "").lower()
+    if "certificate verify failed" in msg:
+        return False
+    if isinstance(exc, (ConnectionResetError, BrokenPipeError, TimeoutError, ssl.SSLError)):
+        return True
+    req_exc = getattr(requests, "exceptions", None)
+    if req_exc is not None:
+        retryable_types = tuple(
+            t
+            for t in (
+                getattr(req_exc, "SSLError", None),
+                getattr(req_exc, "ConnectionError", None),
+                getattr(req_exc, "Timeout", None),
+                getattr(req_exc, "ChunkedEncodingError", None),
+            )
+            if isinstance(t, type)
+        )
+        if retryable_types and isinstance(exc, retryable_types):
+            return True
+    return any(
+        tok in msg
+        for tok in (
+            "connection reset",
+            "unexpected_eof_while_reading",
+            "eof occurred in violation of protocol",
+            "connection aborted",
+            "remote end closed connection",
+            "remotedisconnected",
+            "timed out",
+            "read timeout",
+            "broken pipe",
+            "ssl",
+        )
+    )
+
+
+def _sleep_interruptible(seconds: float, stop_event: threading.Event | None = None) -> bool:
+    """可中断休眠：返回 True 表示收到停止信号。"""
+    if stop_event is not None and stop_event.is_set():
+        return True
+    rem = float(seconds or 0.0)
+    if rem <= 0:
+        return False
+    if stop_event is None:
+        time.sleep(rem)
+        return False
+    while rem > 0:
+        if stop_event.is_set():
+            return True
+        step = min(rem, 0.2)
+        time.sleep(step)
+        rem -= step
+    return stop_event.is_set()
 
 
 # ---------------------------------------------------------------------------
@@ -182,6 +289,109 @@ def cookie_header(raw_cookie: str) -> str:
     return _format_cookie_dict(parse_cookie_dict(raw_cookie))
 
 
+def cookie_digest(raw_cookie: str) -> str:
+    """计算规范化 Cookie 摘要（sha256 前 16 位），空串返回空。"""
+    hdr = cookie_header(raw_cookie)
+    if not hdr:
+        return ""
+    return hashlib.sha256(hdr.encode("utf-8")).hexdigest()[:16]
+
+
+def cookie_skip_reason(cfg: dict) -> str:
+    """若当前 LTXLib Cookie 已过期或运行期被判定失效，返回跳过原因文案；否则返回空串。"""
+    raw_cookie = str((cfg or {}).get("LTXLIB_COOKIE") or "")
+    ck_info = parse_cookie_info(raw_cookie)
+    if ck_info["status"] == "expired":
+        return f"LTXLib {ck_info['summary']}，已跳过兜底查询，请更新 Cookie"
+    digest = cookie_digest(raw_cookie)
+    if digest:
+        try:
+            from . import ltx_store  # 惰性导入避免循环依赖
+
+            inv = ltx_store.get_ltxlib_cookie_invalid(digest)
+        except Exception:  # noqa: BLE001
+            inv = {}
+        if inv:
+            err = str(inv.get("error") or "请重新获取").strip()
+            return f"LTXLib Cookie 已失效（{err}），已跳过兜底查询，请更新 Cookie"
+    return ""
+
+
+def cookie_alert_status(cfg: dict) -> dict:
+    """返回供容器首页 ``/api/status`` 展示的 LTXLib Cookie 提醒状态。"""
+    if not bool((cfg or {}).get("LTXLIB_FALLBACK_ENABLED", False)):
+        return {
+            "show": False,
+            "expired": False,
+            "level": "",
+            "status": "disabled",
+            "summary": "",
+            "expires_text": "",
+            "message": "",
+        }
+    raw_cookie = str((cfg or {}).get("LTXLIB_COOKIE") or "")
+    ck_info = parse_cookie_info(raw_cookie)
+    digest = cookie_digest(raw_cookie)
+    inv = {}
+    if digest:
+        try:
+            from . import ltx_store  # 惰性导入避免循环依赖
+
+            inv = ltx_store.get_ltxlib_cookie_invalid(digest)
+        except Exception:  # noqa: BLE001
+            inv = {}
+
+    if ck_info["status"] == "expired":
+        return {
+            "show": True,
+            "expired": True,
+            "level": "danger",
+            "status": "expired",
+            "summary": ck_info["summary"],
+            "expires_text": ck_info.get("expires_text") or "",
+            "message": (
+                f"LTXLib {ck_info['summary']}，LTX 洗版已自动跳过 LTXLib 兜底查询，"
+                "请前往「运行配置 → 连接设置」更新 Cookie。"
+            ),
+        }
+    if inv:
+        err = str(inv.get("error") or "服务端拒绝").strip()
+        return {
+            "show": True,
+            "expired": True,
+            "level": "danger",
+            "status": "invalid",
+            "summary": "Cookie 已失效",
+            "expires_text": ck_info.get("expires_text") or "",
+            "message": (
+                f"LTXLib Cookie 已失效（{err}），LTX 洗版已自动跳过 LTXLib 兜底查询，"
+                "请前往「运行配置 → 连接设置」更新 Cookie。"
+            ),
+        }
+    if ck_info["status"] == "expiring":
+        return {
+            "show": True,
+            "expired": False,
+            "level": "warn",
+            "status": "expiring",
+            "summary": ck_info["summary"],
+            "expires_text": ck_info.get("expires_text") or "",
+            "message": (
+                f"LTXLib {ck_info['summary']}，请尽快前往「运行配置 → 连接设置」更新 Cookie，"
+                "避免到期后跳过兜底查询。"
+            ),
+        }
+    return {
+        "show": False,
+        "expired": False,
+        "level": "",
+        "status": ck_info["status"],
+        "summary": ck_info["summary"],
+        "expires_text": ck_info.get("expires_text") or "",
+        "message": "",
+    }
+
+
 def _extract_response_cookies(resp) -> dict[str, str]:
     """从响应 cookies 或 Set-Cookie 头提取 {name: value}（兼容测试 Mock）。"""
     out: dict[str, str] = {}
@@ -224,12 +434,22 @@ def _extract_response_cookies(resp) -> dict[str, str]:
     return out
 
 
-def _build_http_session(base: str, initial_cookies: dict[str, str]):
+def _build_http_session(
+    base: str,
+    initial_cookies: dict[str, str],
+    *,
+    proxy_url: str = "",
+    force_direct: bool = False,
+):
     """创建带主机级 CookieJar 的持久化 requests.Session（Mock 无 Session 时返回 None）。"""
     session_cls = getattr(requests, "Session", None)
     if session_cls is None:
         return None
     sess = session_cls()
+    if force_direct:
+        sess.trust_env = False
+    if proxy_url:
+        sess.proxies = {"http": proxy_url, "https": proxy_url}
     parsed = urlparse(base)
     host = parsed.hostname or ""
     secure = parsed.scheme.lower() == "https"
@@ -259,6 +479,51 @@ def _build_http_session(base: str, initial_cookies: dict[str, str]):
                 )
             )
     return sess
+
+
+def _get_probe_session(base: str, proxy_url: str, force_direct: bool) -> dict | None:
+    """获取或创建阶段 A 持久化探测 Session（Keep-Alive 复用 TCP/TLS 连接）。"""
+    session_cls = getattr(requests, "Session", None)
+    if session_cls is None:
+        return None
+    key = (base, proxy_url, bool(force_direct))
+    with _probe_lock:
+        entry = _probe_sessions.get(key)
+        if entry is not None:
+            return entry
+        sess = session_cls()
+        if force_direct:
+            sess.trust_env = False
+        if proxy_url:
+            sess.proxies = {"http": proxy_url, "https": proxy_url}
+        sess.headers.update(
+            {
+                "User-Agent": DEFAULT_UA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                "Connection": "keep-alive",
+            }
+        )
+        entry = {"http": sess, "lock": threading.Lock()}
+        _probe_sessions[key] = entry
+        return entry
+
+
+def _reset_probe_session(base: str, proxy_url: str, force_direct: bool) -> None:
+    key = (base, proxy_url, bool(force_direct))
+    with _probe_lock:
+        old = _probe_sessions.pop(key, None)
+    if old is not None:
+        _close_http_session(old)
+
+
+def clear_probe_sessions() -> None:
+    """清空并关闭全部阶段 A 探测 Session。"""
+    with _probe_lock:
+        old_sessions = list(_probe_sessions.values())
+        _probe_sessions.clear()
+    for sess in old_sessions:
+        _close_http_session(sess)
 
 
 def _close_http_session(sess: dict | None) -> None:
@@ -361,7 +626,12 @@ def _normalize_size(raw) -> int:
         return 0
 
 
-def lookup_fanhao(cfg: dict, fanhao: str) -> dict:
+def lookup_fanhao(
+    cfg: dict,
+    fanhao: str,
+    *,
+    stop_event: threading.Event | None = None,
+) -> dict:
     """阶段 A：访问 ``/movie/{FANHAO}`` 解析 ``__LTX_INIT__`` 判断是否有**已确认**的 LTX 资源。
 
     此接口只读元数据，**不触发** ``/api/resources/claim``，不消耗每日配额。
@@ -391,23 +661,56 @@ def lookup_fanhao(cfg: dict, fanhao: str) -> dict:
             "error_kind": "cookie_expired",
         }
 
+    proxy_url, proxy_source = resolve_proxy_config(cfg)
+    force_direct = proxy_source == "强制直连"
     detail_url = f"{base}/movie/{quote(code, safe='-_.')}"
     headers = {
         "User-Agent": DEFAULT_UA,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         "Cookie": cookie_header(raw_cookie),
     }
-    try:
-        r = requests.get(detail_url, headers=headers, timeout=HTTP_TIMEOUT)
-    except Exception as e:  # noqa: BLE001
-        return {
-            "ok": False,
-            "found": False,
-            "code": code,
-            "detail_url": detail_url,
-            "error": f"LTXLib 连接失败: {e}",
-            "error_kind": "network",
-        }
+
+    r = None
+    for attempt in range(len(NETWORK_RETRY_DELAYS) + 1):
+        if stop_event is not None and stop_event.is_set():
+            return {
+                "ok": False,
+                "found": False,
+                "code": code,
+                "detail_url": detail_url,
+                "error": "用户已停止扫描",
+                "error_kind": "stopped",
+            }
+        try:
+            probe_entry = _get_probe_session(base, proxy_url, force_direct)
+            if probe_entry is not None:
+                with probe_entry["lock"]:
+                    r = probe_entry["http"].get(detail_url, headers=headers, timeout=HTTP_TIMEOUT)
+            else:
+                r = requests.get(detail_url, headers=headers, timeout=HTTP_TIMEOUT)
+            break
+        except Exception as e:  # noqa: BLE001
+            _reset_probe_session(base, proxy_url, force_direct)
+            if attempt < len(NETWORK_RETRY_DELAYS) and _is_retryable_transport_error(e):
+                if _sleep_interruptible(NETWORK_RETRY_DELAYS[attempt], stop_event):
+                    return {
+                        "ok": False,
+                        "found": False,
+                        "code": code,
+                        "detail_url": detail_url,
+                        "error": "用户已停止扫描",
+                        "error_kind": "stopped",
+                    }
+                continue
+            return {
+                "ok": False,
+                "found": False,
+                "code": code,
+                "detail_url": detail_url,
+                "error": f"LTXLib 连接失败: {e}",
+                "error_kind": "network",
+            }
 
     if r.status_code == 429:
         return {
@@ -603,17 +906,23 @@ def lookup_fanhao(cfg: dict, fanhao: str) -> dict:
 # 阶段 B：ECDH P-256 + HKDF-SHA256 会话协商与 AES-256-GCM 领链
 # ---------------------------------------------------------------------------
 def clear_crypto_sessions() -> None:
-    """清空内存中的加密会话缓存（供测试或 Cookie 变更时使用）。"""
+    """清空内存中的加密会话与探测连接池缓存（供测试或 Cookie/代理变更时使用）。"""
     with _crypto_lock:
         old_sessions = list(_crypto_sessions.values())
         _crypto_sessions.clear()
     for sess in old_sessions:
         _close_http_session(sess)
+    clear_probe_sessions()
 
 
-def _session_cache_key(base: str, ck_hdr: str) -> tuple[str, str]:
+def _session_cache_key(
+    base: str,
+    ck_hdr: str,
+    proxy_url: str = "",
+    force_direct: bool = False,
+) -> tuple[str, str, str, bool]:
     digest = hashlib.sha256(ck_hdr.encode("utf-8")).hexdigest()[:16]
-    return (base, digest)
+    return (base, digest, proxy_url, bool(force_direct))
 
 
 def _classify_http_error(resp, default_msg: str) -> tuple[str, str]:
@@ -729,7 +1038,9 @@ def _negotiate_crypto_session(cfg: dict, *, force_refresh: bool = False) -> dict
 
     initial_cookies = parse_cookie_dict(raw_cookie)
     ck_hdr = _format_cookie_dict(initial_cookies)
-    cache_key = _session_cache_key(base, ck_hdr)
+    proxy_url, proxy_source = resolve_proxy_config(cfg)
+    force_direct = proxy_source == "强制直连"
+    cache_key = _session_cache_key(base, ck_hdr, proxy_url, force_direct)
     now_ms = int(time.time() * 1000)
 
     if not force_refresh:
@@ -743,37 +1054,50 @@ def _negotiate_crypto_session(cfg: dict, *, force_refresh: bool = False) -> dict
         serialization.Encoding.X962,
         serialization.PublicFormat.UncompressedPoint,
     )
-    http_sess = _build_http_session(base, initial_cookies)
-    headers = {
-        "User-Agent": DEFAULT_UA,
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "Origin": base,
-        "Referer": f"{base}/",
-        **_SAME_ORIGIN_FETCH_HEADERS,
-    }
-    # 使用 requests.Session 时严禁传 Cookie 头，否则会跳过 CookieJar 导致 Set-Cookie 失效
-    if http_sess is None:
-        headers["Cookie"] = ck_hdr
+    http_sess = None
+    r = None
+    for attempt in range(len(NETWORK_RETRY_DELAYS) + 1):
+        http_sess = _build_http_session(
+            base,
+            initial_cookies,
+            proxy_url=proxy_url,
+            force_direct=force_direct,
+        )
+        headers = {
+            "User-Agent": DEFAULT_UA,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Origin": base,
+            "Referer": f"{base}/",
+            **_SAME_ORIGIN_FETCH_HEADERS,
+        }
+        # 使用 requests.Session 时严禁传 Cookie 头，否则会跳过 CookieJar 导致 Set-Cookie 失效
+        if http_sess is None:
+            headers["Cookie"] = ck_hdr
 
-    try:
-        if http_sess is not None:
-            r = http_sess.post(
-                f"{base}{_CRYPTO_SESSION_PATH}",
-                json={"v": 1, "publicKey": _b64u_encode(pub_bytes)},
-                headers=headers,
-                timeout=HTTP_TIMEOUT,
-            )
-        else:
-            r = requests.post(
-                f"{base}{_CRYPTO_SESSION_PATH}",
-                json={"v": 1, "publicKey": _b64u_encode(pub_bytes)},
-                headers=headers,
-                timeout=HTTP_TIMEOUT,
-            )
-    except Exception as e:  # noqa: BLE001
-        _close_http_session({"http": http_sess})
-        return {"ok": False, "error": f"LTXLib 加密会话连接失败: {e}", "error_kind": "network"}
+        try:
+            if http_sess is not None:
+                r = http_sess.post(
+                    f"{base}{_CRYPTO_SESSION_PATH}",
+                    json={"v": 1, "publicKey": _b64u_encode(pub_bytes)},
+                    headers=headers,
+                    timeout=HTTP_TIMEOUT,
+                )
+            else:
+                r = requests.post(
+                    f"{base}{_CRYPTO_SESSION_PATH}",
+                    json={"v": 1, "publicKey": _b64u_encode(pub_bytes)},
+                    headers=headers,
+                    timeout=HTTP_TIMEOUT,
+                )
+            break
+        except Exception as e:  # noqa: BLE001
+            _close_http_session({"http": http_sess})
+            http_sess = None
+            if attempt < len(NETWORK_RETRY_DELAYS) and _is_retryable_transport_error(e):
+                _sleep_interruptible(NETWORK_RETRY_DELAYS[attempt])
+                continue
+            return {"ok": False, "error": f"LTXLib 加密会话连接失败: {e}", "error_kind": "network"}
 
     if r.status_code != 200:
         _close_http_session({"http": http_sess})
@@ -935,7 +1259,9 @@ def claim_link(cfg: dict, fanhao: str, resource_id: str = "", direct_link: str =
     base = _ltxlib_base(cfg)
     raw_cookie = str(cfg.get("LTXLIB_COOKIE") or "")
     ck_hdr = cookie_header(raw_cookie)
-    cache_key = _session_cache_key(base, ck_hdr)
+    proxy_url, proxy_source = resolve_proxy_config(cfg)
+    force_direct = proxy_source == "强制直连"
+    cache_key = _session_cache_key(base, ck_hdr, proxy_url, force_direct)
     res_id = str(resource_id or "").strip()
 
     item_req = {"code": code}
@@ -957,6 +1283,10 @@ def claim_link(cfg: dict, fanhao: str, resource_id: str = "", direct_link: str =
         try:
             r, rid = _encrypted_request(sess, "POST", _CLAIM_PATH, json_body={"items": [item_req]})
         except Exception as e:  # noqa: BLE001
+            _evict_crypto_session(cache_key, sess)
+            if attempt == 0 and _is_retryable_transport_error(e):
+                _sleep_interruptible(NETWORK_RETRY_DELAYS[0])
+                continue
             return {
                 "ok": False,
                 "link": "",
@@ -1140,12 +1470,18 @@ def selftest(cfg: dict) -> dict:
     """自检 Cookie 有效期、LTXLib 元数据连通性、加密会话握手（零配额消耗）与 CD2 离线目录。"""
     ck_info = parse_cookie_info(str(cfg.get("LTXLIB_COOKIE") or ""))
     cd2_cfg, cd2_source = resolve_cd2_config(cfg)
+    proxy_url, proxy_source = resolve_proxy_config(cfg)
+    force_direct = proxy_source == "强制直连"
 
     out: dict = {
         "enabled": bool(cfg.get("LTXLIB_FALLBACK_ENABLED")),
         "skipped": False,
         "ok": False,
         "cookie": ck_info,
+        "proxy": {
+            "source": proxy_source,
+            "url": _mask_proxy_url(proxy_url) if proxy_url else "",
+        },
         "site": {"ok": False, "error": "", "found": False},
         "session": {"ok": False, "error": ""},
         "cd2": {
@@ -1177,7 +1513,7 @@ def selftest(cfg: dict) -> dict:
         sess = sess_res["session"]
         base = _ltxlib_base(cfg)
         ck_hdr = cookie_header(str(cfg.get("LTXLIB_COOKIE") or ""))
-        cache_key = _session_cache_key(base, ck_hdr)
+        cache_key = _session_cache_key(base, ck_hdr, proxy_url, force_direct)
         try:
             r_me, rid_me = _encrypted_request(sess, "GET", _AUTH_ME_PATH)
             if r_me.status_code != 200:
@@ -1215,4 +1551,12 @@ def selftest(cfg: dict) -> dict:
             out["cd2"]["error"] = f"CD2 连接失败: {e}"
 
     out["ok"] = bool(out["site"]["ok"] and out["session"]["ok"] and out["cd2"]["ok"])
+    if out["site"]["ok"] and out["session"]["ok"]:
+        try:
+            from . import ltx_store  # 惰性导入避免循环依赖
+
+            if ltx_store.clear_ltxlib_cookie_invalid():
+                ltx_store.save_state()
+        except Exception:  # noqa: BLE001
+            pass
     return out

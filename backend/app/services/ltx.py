@@ -40,6 +40,39 @@ AVDB_EXTRACT_POLL_INTERVALS = (2.0, 3.0, 5.0, 8.0, 12.0, 15.0, 20.0)
 EMBY_PAGE = 200
 # 单个媒体库最多扫描多少个条目（防跑飞）
 MAX_SCAN_ITEMS = 100000
+# LTXLib 连续连接失败熔断阈值
+LTXLIB_NET_FAIL_THRESHOLD = 8
+
+# 协作式扫描停止信号（供手动「停止扫描」按钮即时中止）
+_scan_stop_event = threading.Event()
+
+
+def request_scan_stop() -> None:
+    _scan_stop_event.set()
+
+
+def clear_scan_stop() -> None:
+    _scan_stop_event.clear()
+
+
+def is_scan_stop_requested() -> bool:
+    return _scan_stop_event.is_set()
+
+
+def _sleep_or_stop(seconds: float) -> bool:
+    """可中断休眠：返回 True 表示收到停止信号。"""
+    if _scan_stop_event.is_set():
+        return True
+    rem = float(seconds or 0.0)
+    if rem <= 0:
+        return False
+    while rem > 0:
+        if _scan_stop_event.is_set():
+            return True
+        step = min(rem, 0.2)
+        time.sleep(step)
+        rem -= step
+    return _scan_stop_event.is_set()
 
 # Emby 条目里代表「文件路径」的字段
 _PATH_KEYS = ("Path", "path")
@@ -284,6 +317,8 @@ def emby_items(cfg: dict, lib_id: str) -> tuple[list[dict], str]:
     items: list[dict] = []
     start = 0
     while start < MAX_SCAN_ITEMS:
+        if _scan_stop_event.is_set():
+            break
         params = {
             "ParentId": lib_id,
             "Recursive": "true",
@@ -1801,6 +1836,49 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
         ltx_store.save_state()
         return {"ok": False, "error": err, "library_id": lib_id, "library_name": lib_name}
 
+    if _scan_stop_event.is_set():
+        elapsed = round(time.time() - started, 1)
+        logger.info(f"🧩 [LTX] [{tag}·{mode_label}{action_label}] 媒体库「{lib_name}」扫描已手动停止（读取阶段），用时 {elapsed}s。")
+        ltx_store.set_scan_result(
+            lib_id,
+            ok=True,
+            stopped=True,
+            error="",
+            trigger=trigger,
+            mode=mode,
+            auto_submit=auto,
+            scanned=0,
+            total=len(items),
+            skipped=0,
+            already=0,
+            candidates=0,
+            unrecognized=0,
+            found=0,
+            submitted=0,
+            elapsed=elapsed,
+            details=[],
+        )
+        ltx_store.save_state()
+        progress.finish("ltx", ok=True, message=f"「{lib_name}」扫描已手动停止", current=0, total=len(items))
+        return {
+            "ok": True,
+            "stopped": True,
+            "library_id": lib_id,
+            "library_name": lib_name,
+            "mode": mode,
+            "auto_submit": auto,
+            "scanned": 0,
+            "total": len(items),
+            "skipped": 0,
+            "already": 0,
+            "candidates": 0,
+            "unrecognized": 0,
+            "found": 0,
+            "submitted": 0,
+            "elapsed": elapsed,
+            "details": [],
+        }
+
     # 增量：只处理状态里还没出现过的番号，已记录的一律跳过
     total_items = len(items)
     progress.update(
@@ -1880,46 +1958,105 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
                 keys.append(k.upper())
         # 分批反查，每批 100 个
         for i in range(0, len(keys), 100):
+            if _scan_stop_event.is_set():
+                break
             chunk = keys[i : i + 100]
             got, st_err = avdb_library_status(cfg, token, chunk)
             if st_err:
                 logger.warning(f"🧩 [LTX] avdb 来源反查失败（已降级为只靠路径/标签）: {st_err}")
                 break
             status_map.update(got)
-            time.sleep(AVDB_GAP)
+            if _sleep_or_stop(AVDB_GAP):
+                break
         logger.info(f"🧩 [LTX] avdb 来源反查完成：{len(status_map)} 个番号有结果。")
     elif lib.get("judge") in ("path+avdb", "all") and tok_err:
         logger.warning(f"🧩 [LTX] avdb 未就绪（{tok_err}），本次只用路径/标签判定。")
 
     judged: list[dict] = []
-    for idx, it in enumerate(items, 1):
-        info = judge_item(cfg, lib, it, status_map)
-        judged.append(info)
-        if info["key"]:
-            ltx_store.upsert_item(
-                info["key"],
-                title=info["title"],
-                path=info["path"],
-                kind=info["kind"],
-                emby_id=info["emby_id"],
-                library_id=lib_id,
-                library_name=lib_name,
-                is_ltx=info["is_ltx"],
-                judge_hits=info["hits"],
-                tags=info["tags"][:12],
-                cover_sig=_cover_sig(it),
-            )
-        if idx % 25 == 0 or idx == len(items):
-            already_n = sum(1 for j in judged if j["is_ltx"])
-            progress.update(
-                "ltx",
-                current=idx,
-                detail=f"已判定 {idx}/{len(items)} 个条目 · 已是 LTX {already_n} 个",
-            )
+    stopped = _scan_stop_event.is_set()
+    if not stopped:
+        for idx, it in enumerate(items, 1):
+            if _scan_stop_event.is_set():
+                stopped = True
+                break
+            info = judge_item(cfg, lib, it, status_map)
+            judged.append(info)
+            if info["key"]:
+                ltx_store.upsert_item(
+                    info["key"],
+                    title=info["title"],
+                    path=info["path"],
+                    kind=info["kind"],
+                    emby_id=info["emby_id"],
+                    library_id=lib_id,
+                    library_name=lib_name,
+                    is_ltx=info["is_ltx"],
+                    judge_hits=info["hits"],
+                    tags=info["tags"][:12],
+                    cover_sig=_cover_sig(it),
+                )
+            if idx % 25 == 0 or idx == len(items):
+                already_n = sum(1 for j in judged if j["is_ltx"])
+                progress.update(
+                    "ltx",
+                    current=idx,
+                    detail=f"已判定 {idx}/{len(items)} 个条目 · 已是 LTX {already_n} 个",
+                )
 
     already = [j for j in judged if j["is_ltx"]]
     candidates = [j for j in judged if j["key"] and not j["is_ltx"]]
     unrecognized = [j for j in judged if not j["key"]]
+    if stopped:
+        elapsed = round(time.time() - started, 1)
+        logger.info(
+            f"🧩 [LTX] [{tag}·{mode_label}{action_label}] 媒体库「{lib_name}」扫描已手动停止"
+            f"（已判定 {len(judged)}/{len(items)}），用时 {elapsed}s。"
+        )
+        ltx_store.set_scan_result(
+            lib_id,
+            ok=True,
+            stopped=True,
+            error="",
+            trigger=trigger,
+            mode=mode,
+            auto_submit=auto,
+            scanned=len(judged),
+            total=total_items,
+            skipped=skipped_known,
+            already=len(already),
+            candidates=len(candidates),
+            unrecognized=len(unrecognized),
+            found=0,
+            submitted=0,
+            elapsed=elapsed,
+            details=[],
+        )
+        ltx_store.save_state()
+        progress.finish(
+            "ltx",
+            ok=True,
+            message=f"「{lib_name}」扫描已手动停止（已判定 {len(judged)}/{len(items)}）",
+            current=len(judged),
+            total=len(items),
+        )
+        return {
+            "ok": True,
+            "stopped": True,
+            "library_id": lib_id,
+            "library_name": lib_name,
+            "mode": mode,
+            "auto_submit": auto,
+            "scanned": len(judged),
+            "total": total_items,
+            "skipped": skipped_known,
+            "already": len(already),
+            "candidates": len(candidates),
+            "unrecognized": len(unrecognized),
+            "found": 0,
+            "submitted": 0,
+            "elapsed": elapsed,
+            "details": [],
+        }
     logger.info(
         f"🧩 [LTX] 媒体库「{lib_name}」共 {len(items)} 个条目："
         f"已是 LTX {len(already)} 个，待补 {len(candidates)} 个，认不出番号 {len(unrecognized)} 个。"
@@ -1931,9 +2068,17 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
     found = 0
     details: list[dict] = []
     ltxlib_on = is_ltxlib_enabled(cfg, lib)
+    if ltxlib_on:
+        ck_skip = ltxlib_client.cookie_skip_reason(cfg)
+        if ck_skip:
+            logger.warning(f"🧩 [LTX] [LTXLib] {ck_skip}")
+            ltxlib_on = False
     ltxlib_circuit_err = ""
+    ltxlib_net_fails = 0
     ltxlib_queried = 0
     ltxlib_gap = float(cfg.get("LTXLIB_GAP") if cfg.get("LTXLIB_GAP") is not None else 1.0)
+    checked = 0
+    stopped = False
     search_token = token
     if candidates and not search_token:
         search_token, tok_err = avdb_token(cfg, force_login=True)
@@ -1968,6 +2113,9 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
     )
 
     for idx, cand in enumerate(candidates, 1):
+        if _scan_stop_event.is_set():
+            stopped = True
+            break
         key = cand["key"]
         progress.update(
             "ltx",
@@ -1978,7 +2126,10 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
             ),
         )
         rows, picked_section, err = search_and_pick(cfg, search_token, key, lib)
-        time.sleep(AVDB_GAP)
+        checked = idx
+        if _sleep_or_stop(AVDB_GAP):
+            stopped = True
+            break
         if err:
             logger.warning(f"🧩 [LTX] 搜索「{key}」失败: {err}")
             details.append({"fanhao": key, "title": cand["title"], "state": "搜索失败", "note": err})
@@ -2000,36 +2151,64 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
             if ltxlib_circuit_err:
                 note = f"LTXLib 已熔断跳过：{ltxlib_circuit_err}"
                 details.append({"fanhao": key, "title": cand["title"], "state": "无匹配资源", "note": note})
-                ltx_store.upsert_item(
-                    key,
-                    source_state="none",
-                    source_provider="",
-                    source_count=0,
-                    source_note=note,
-                )
+                prev_it = ltx_store.get_item(key)
+                if prev_it.get("source_state") == "found":
+                    ltx_store.upsert_item(key, source_note=note)
+                else:
+                    ltx_store.upsert_item(
+                        key,
+                        source_state="none",
+                        source_provider="",
+                        source_count=0,
+                        source_note=note,
+                    )
                 continue
 
             if ltxlib_queried > 0 and ltxlib_gap > 0:
-                time.sleep(ltxlib_gap)
+                if _sleep_or_stop(ltxlib_gap):
+                    stopped = True
+                    break
             ltxlib_queried += 1
-            probe = ltxlib_client.lookup_fanhao(cfg, key)
+            probe = ltxlib_client.lookup_fanhao(cfg, key, stop_event=_scan_stop_event)
             if not probe.get("ok"):
-                p_err = str(probe.get("error") or "LTXLib 查询失败")
                 p_kind = str(probe.get("error_kind") or "")
+                if p_kind == "stopped" or _scan_stop_event.is_set():
+                    stopped = True
+                    break
+                p_err = str(probe.get("error") or "LTXLib 查询失败")
                 logger.warning(f"🧩 [LTX] [LTXLib] 探测「{key}」失败: {p_err}")
-                if p_kind in ltxlib_client.CIRCUIT_BREAK_KINDS:
+                if p_kind == "network":
+                    ltxlib_net_fails += 1
+                    if ltxlib_net_fails >= LTXLIB_NET_FAIL_THRESHOLD:
+                        ltxlib_circuit_err = (
+                            f"连续 {ltxlib_net_fails} 次连接失败，已熔断暂停兜底（最近错误：{p_err}）"
+                        )
+                        logger.warning(f"🧩 [LTX] [LTXLib] {ltxlib_circuit_err}")
+                elif p_kind in ltxlib_client.CIRCUIT_BREAK_KINDS:
                     ltxlib_circuit_err = p_err
+                    if p_kind == "cookie_expired":
+                        ltx_store.set_ltxlib_cookie_invalid(
+                            ltxlib_client.cookie_digest(str(cfg.get("LTXLIB_COOKIE") or "")),
+                            p_err,
+                        )
                     logger.warning(f"🧩 [LTX] [LTXLib] 触发本轮熔断，后续番号跳过兜底查询：{p_err}")
                 details.append({"fanhao": key, "title": cand["title"], "state": "无匹配资源", "note": p_err})
-                ltx_store.upsert_item(
-                    key,
-                    source_state="none",
-                    source_provider="",
-                    source_count=0,
-                    source_note=p_err,
-                )
+                prev_it = ltx_store.get_item(key)
+                if prev_it.get("source_state") == "found":
+                    ltx_store.upsert_item(key, source_note=p_err)
+                else:
+                    ltx_store.upsert_item(
+                        key,
+                        source_state="none",
+                        source_provider="",
+                        source_count=0,
+                        source_note=p_err,
+                    )
                 continue
 
+            ltxlib_net_fails = 0
+            if ltx_store.clear_ltxlib_cookie_invalid():
+                ltx_store.save_state()
             if not probe.get("found"):
                 details.append({"fanhao": key, "title": cand["title"], "state": "无匹配资源", "note": ""})
                 ltx_store.upsert_item(
@@ -2097,6 +2276,11 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
                 logger.warning(f"   [-] ❌ [下载·LTXLib] {key} 提交失败: {sub['error']}")
                 if sub.get("error_kind") in ltxlib_client.CIRCUIT_BREAK_KINDS:
                     ltxlib_circuit_err = sub["error"]
+                    if sub.get("error_kind") == "cookie_expired":
+                        ltx_store.set_ltxlib_cookie_invalid(
+                            ltxlib_client.cookie_digest(str(cfg.get("LTXLIB_COOKIE") or "")),
+                            sub["error"],
+                        )
                     logger.warning(f"🧩 [LTX] [LTXLib] 触发本轮熔断，后续番号跳过兜底提交：{sub['error']}")
                 ltx_store.upsert_item(
                     key,
@@ -2215,14 +2399,22 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
             details.append({"fanhao": key, "title": cand["title"], "state": "提交失败", "note": sub["error"]})
 
     elapsed = round(time.time() - started, 1)
-    progress.update("ltx", current=len(candidates), detail=f"已查完 {len(candidates)} 个番号")
-    logger.info(
-        f"🧩 [LTX] [{tag}·{mode_label}{action_label}] 媒体库「{lib_name}」结束："
-        f"处理 {len(items)} 个条目，找到资源 {found} 个，提交下载 {submitted} 个，用时 {elapsed}s。"
-    )
+    if stopped:
+        progress.update("ltx", current=checked, detail=f"已停止（已查 {checked}/{len(candidates)}）")
+        logger.info(
+            f"🧩 [LTX] [{tag}·{mode_label}{action_label}] 媒体库「{lib_name}」已手动停止："
+            f"已查 {checked}/{len(candidates)} 个候选，找到资源 {found} 个，提交下载 {submitted} 个，用时 {elapsed}s。"
+        )
+    else:
+        progress.update("ltx", current=len(candidates), detail=f"已查完 {len(candidates)} 个番号")
+        logger.info(
+            f"🧩 [LTX] [{tag}·{mode_label}{action_label}] 媒体库「{lib_name}」结束："
+            f"处理 {len(items)} 个条目，找到资源 {found} 个，提交下载 {submitted} 个，用时 {elapsed}s。"
+        )
     ltx_store.set_scan_result(
         lib_id,
         ok=True,
+        stopped=stopped,
         error="",
         trigger=trigger,
         mode=mode,
@@ -2239,19 +2431,29 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
         details=details[:200],
     )
     ltx_store.save_state()
-    tail_msg = f"，提交 {submitted} 个" if auto else ""
-    progress.finish(
-        "ltx",
-        ok=True,
-        message=(
-            f"「{lib_name}」处理 {len(items)} 个条目：已是 LTX {len(already)} 个，"
-            f"待补 {len(candidates)} 个，找到资源 {found} 个{tail_msg}"
-        ),
-        current=len(candidates),
-        total=len(candidates),
-    )
+    if stopped:
+        progress.finish(
+            "ltx",
+            ok=True,
+            message=f"「{lib_name}」扫描已手动停止（已查 {checked}/{len(candidates)}，找到资源 {found} 个）",
+            current=checked,
+            total=len(candidates),
+        )
+    else:
+        tail_msg = f"，提交 {submitted} 个" if auto else ""
+        progress.finish(
+            "ltx",
+            ok=True,
+            message=(
+                f"「{lib_name}」处理 {len(items)} 个条目：已是 LTX {len(already)} 个，"
+                f"待补 {len(candidates)} 个，找到资源 {found} 个{tail_msg}"
+            ),
+            current=len(candidates),
+            total=len(candidates),
+        )
     return {
         "ok": True,
+        "stopped": stopped,
         "library_id": lib_id,
         "library_name": lib_name,
         "mode": mode,
@@ -2413,11 +2615,24 @@ def _run_tab_scan(
     still_none = 0
     errors = 0
     details: list[dict] = []
+    ltxlib_cookie_skip = (
+        ltxlib_client.cookie_skip_reason(cfg)
+        if bool(cfg.get("LTXLIB_FALLBACK_ENABLED", False))
+        else ""
+    )
+    if ltxlib_cookie_skip:
+        logger.warning(f"🧩 [LTX] [LTXLib] {ltxlib_cookie_skip}")
     ltxlib_circuit_err = ""
+    ltxlib_net_fails = 0
     ltxlib_queried = 0
     ltxlib_gap = float(cfg.get("LTXLIB_GAP") if cfg.get("LTXLIB_GAP") is not None else 1.0)
+    processed = 0
+    stopped = False
 
     for idx, (key, it) in enumerate(targets, 1):
+        if _scan_stop_event.is_set():
+            stopped = True
+            break
         title_hint = str(it.get("title") or "")
         progress.update(
             "ltx",
@@ -2428,10 +2643,13 @@ def _run_tab_scan(
             ),
         )
         lib = ltx_store.find_library(it.get("library_id") or "") or _default_lib(cfg)
-        ltxlib_on = is_ltxlib_enabled(cfg, lib)
+        ltxlib_on = is_ltxlib_enabled(cfg, lib) and not bool(ltxlib_cookie_skip)
 
         rows, picked_section, err = search_and_pick(cfg, search_token, key, lib)
-        time.sleep(AVDB_GAP)
+        processed = idx
+        if _sleep_or_stop(AVDB_GAP):
+            stopped = True
+            break
         if err:
             errors += 1
             logger.warning(f"🧩 [LTX] 搜索「{key}」失败: {err}")
@@ -2458,41 +2676,69 @@ def _run_tab_scan(
                 still_none += 1
                 note = f"LTXLib 已熔断跳过：{ltxlib_circuit_err}"
                 details.append({"fanhao": key, "title": title_hint, "state": "暂无资源", "note": note})
-                ltx_store.upsert_item(
-                    key,
-                    source_state="none",
-                    source_provider="",
-                    source_count=0,
-                    source_link_pending=False,
-                    source_link_status="",
-                    source_note=note,
-                )
+                prev_it = ltx_store.get_item(key)
+                if prev_it.get("source_state") == "found":
+                    ltx_store.upsert_item(key, source_note=note)
+                else:
+                    ltx_store.upsert_item(
+                        key,
+                        source_state="none",
+                        source_provider="",
+                        source_count=0,
+                        source_link_pending=False,
+                        source_link_status="",
+                        source_note=note,
+                    )
                 continue
 
             if ltxlib_queried > 0 and ltxlib_gap > 0:
-                time.sleep(ltxlib_gap)
+                if _sleep_or_stop(ltxlib_gap):
+                    stopped = True
+                    break
             ltxlib_queried += 1
-            probe = ltxlib_client.lookup_fanhao(cfg, key)
+            probe = ltxlib_client.lookup_fanhao(cfg, key, stop_event=_scan_stop_event)
             if not probe.get("ok"):
+                p_kind = str(probe.get("error_kind") or "")
+                if p_kind == "stopped" or _scan_stop_event.is_set():
+                    stopped = True
+                    break
                 still_none += 1
                 p_err = str(probe.get("error") or "LTXLib 查询失败")
-                p_kind = str(probe.get("error_kind") or "")
                 logger.warning(f"🧩 [LTX] [LTXLib] 探测「{key}」失败: {p_err}")
-                if p_kind in ltxlib_client.CIRCUIT_BREAK_KINDS:
+                if p_kind == "network":
+                    ltxlib_net_fails += 1
+                    if ltxlib_net_fails >= LTXLIB_NET_FAIL_THRESHOLD:
+                        ltxlib_circuit_err = (
+                            f"连续 {ltxlib_net_fails} 次连接失败，已熔断暂停兜底（最近错误：{p_err}）"
+                        )
+                        logger.warning(f"🧩 [LTX] [LTXLib] {ltxlib_circuit_err}")
+                elif p_kind in ltxlib_client.CIRCUIT_BREAK_KINDS:
                     ltxlib_circuit_err = p_err
+                    if p_kind == "cookie_expired":
+                        ltx_store.set_ltxlib_cookie_invalid(
+                            ltxlib_client.cookie_digest(str(cfg.get("LTXLIB_COOKIE") or "")),
+                            p_err,
+                        )
                     logger.warning(f"🧩 [LTX] [LTXLib] 触发本轮熔断，后续番号跳过兜底查询：{p_err}")
                 details.append({"fanhao": key, "title": title_hint, "state": "暂无资源", "note": p_err})
-                ltx_store.upsert_item(
-                    key,
-                    source_state="none",
-                    source_provider="",
-                    source_count=0,
-                    source_link_pending=False,
-                    source_link_status="",
-                    source_note=p_err,
-                )
+                prev_it = ltx_store.get_item(key)
+                if prev_it.get("source_state") == "found":
+                    ltx_store.upsert_item(key, source_note=p_err)
+                else:
+                    ltx_store.upsert_item(
+                        key,
+                        source_state="none",
+                        source_provider="",
+                        source_count=0,
+                        source_link_pending=False,
+                        source_link_status="",
+                        source_note=p_err,
+                    )
                 continue
 
+            ltxlib_net_fails = 0
+            if ltx_store.clear_ltxlib_cookie_invalid():
+                ltx_store.save_state()
             if not probe.get("found"):
                 still_none += 1
                 details.append({"fanhao": key, "title": title_hint, "state": "暂无资源", "note": ""})
@@ -2553,21 +2799,29 @@ def _run_tab_scan(
         details.append({"fanhao": key, "title": title_hint, "state": state_label, "note": pending_note or title})
 
     elapsed = round(time.time() - started, 1)
-    progress.update("ltx", current=len(targets), detail=f"已查完 {len(targets)} 部影片")
     err_tail = f"，失败 {errors} 部" if errors else ""
-    logger.info(
-        f"🧩 [LTX] [{tag}·{tab_label}扫描] 「{scope_name}」结束："
-        f"共 {len(targets)} 部，找到资源 {found} 部，暂无资源 {still_none} 部{err_tail}，用时 {elapsed}s。"
-    )
+    if stopped:
+        progress.update("ltx", current=processed, detail=f"已停止（已查 {processed}/{len(targets)}）")
+        logger.info(
+            f"🧩 [LTX] [{tag}·{tab_label}扫描] 「{scope_name}」已手动停止："
+            f"已查 {processed}/{len(targets)} 部，找到资源 {found} 部，暂无资源 {still_none} 部{err_tail}，用时 {elapsed}s。"
+        )
+    else:
+        progress.update("ltx", current=len(targets), detail=f"已查完 {len(targets)} 部影片")
+        logger.info(
+            f"🧩 [LTX] [{tag}·{tab_label}扫描] 「{scope_name}」结束："
+            f"共 {len(targets)} 部，找到资源 {found} 部，暂无资源 {still_none} 部{err_tail}，用时 {elapsed}s。"
+        )
     if lib_id:
         ltx_store.set_scan_result(
             lib_id,
             ok=True,
+            stopped=stopped,
             error="",
             trigger=trigger,
             mode=f"tab:{only_norm}",
             auto_submit=False,
-            scanned=len(targets),
+            scanned=processed,
             candidates=len(targets),
             found=found,
             still_none=still_none,
@@ -2577,24 +2831,37 @@ def _run_tab_scan(
             details=details[:200],
         )
     ltx_store.save_state()
-    progress.finish(
-        "ltx",
-        ok=True,
-        message=(
-            f"「{scope_name}」·「{tab_label}」扫描完成："
-            f"共 {len(targets)} 部，找到资源 {found} 部，暂无资源 {still_none} 部{err_tail}"
-        ),
-        current=len(targets),
-        total=len(targets),
-    )
+    if stopped:
+        progress.finish(
+            "ltx",
+            ok=True,
+            message=(
+                f"「{scope_name}」·「{tab_label}」扫描已手动停止："
+                f"已查 {processed}/{len(targets)} 部，找到资源 {found} 部，暂无资源 {still_none} 部{err_tail}"
+            ),
+            current=processed,
+            total=len(targets),
+        )
+    else:
+        progress.finish(
+            "ltx",
+            ok=True,
+            message=(
+                f"「{scope_name}」·「{tab_label}」扫描完成："
+                f"共 {len(targets)} 部，找到资源 {found} 部，暂无资源 {still_none} 部{err_tail}"
+            ),
+            current=len(targets),
+            total=len(targets),
+        )
     return {
         "ok": True,
+        "stopped": stopped,
         "scan_scope": "tab",
         "only": only_norm,
         "tab_label": tab_label,
         "library_id": lib_id,
         "library_name": scope_name,
-        "scanned": len(targets),
+        "scanned": processed,
         "candidates": len(targets),
         "already": 0,
         "found": found,
@@ -2657,10 +2924,26 @@ def download_by_fanhao(
             ltx_store.save_state()
             return {"ok": False, "error": "avdb 没找到匹配资源", "fanhao": key}
 
+        ck_skip = ltxlib_client.cookie_skip_reason(cfg)
+        if ck_skip:
+            logger.warning(f"🧩 [LTX] [LTXLib] {ck_skip}")
+            return {
+                "ok": False,
+                "error": f"avdb 没找到匹配资源（{ck_skip}）",
+                "fanhao": key,
+                "provider": "ltxlib",
+                "cookie_expired": True,
+            }
+
         # 阶段 A：先确认 LTXLib 是否收录有效资源（避免白白消耗每日领链配额）
         probe = ltxlib_client.lookup_fanhao(cfg, key)
         if not probe.get("ok"):
             p_err = str(probe.get("error") or "LTXLib 查询失败")
+            if probe.get("error_kind") == "cookie_expired":
+                ltx_store.set_ltxlib_cookie_invalid(
+                    ltxlib_client.cookie_digest(str(cfg.get("LTXLIB_COOKIE") or "")),
+                    p_err,
+                )
             ltx_store.upsert_item(key, source_state="none", source_provider="", source_count=0, source_note=p_err)
             ltx_store.save_state()
             return {"ok": False, "error": p_err, "fanhao": key, "provider": "ltxlib"}
@@ -2708,6 +2991,11 @@ def download_by_fanhao(
             direct_link=str(probe.get("direct_link") or ""),
         )
         ok = bool(sub["ok"])
+        if not ok and sub.get("error_kind") == "cookie_expired":
+            ltx_store.set_ltxlib_cookie_invalid(
+                ltxlib_client.cookie_digest(str(cfg.get("LTXLIB_COOKIE") or "")),
+                sub["error"],
+            )
         ltx_store.upsert_item(
             key,
             source_state="found",
@@ -3385,6 +3673,7 @@ def selftest(cfg: dict) -> dict:
         cfg.get("LTXLIB_FALLBACK_ENABLED")
         or cfg.get("LTXLIB_COOKIE")
         or cfg.get("LTXLIB_CD2_OFFLINE_DIR")
+        or cfg.get("LTXLIB_PROXY")
     )
     if want_ltxlib:
         out["ltxlib"] = ltxlib_client.selftest(cfg)

@@ -17,7 +17,15 @@ emby_logger = categorized("emby")
 
 # 同一时间只允许一个扫描任务在跑（Emby/avdb 都是自家服务，没必要并发）
 _job_lock = threading.Lock()
-_job: dict = {"running": False, "library_id": "", "library_name": "", "started_at": 0, "trigger": "", "result": None}
+_job: dict = {
+    "running": False,
+    "stopping": False,
+    "library_id": "",
+    "library_name": "",
+    "started_at": 0,
+    "trigger": "",
+    "result": None,
+}
 
 # 独立的 Emby 媒体库同步任务状态（与 LTX 扫描任务锁、进度条完全隔离）
 _refresh_lock = threading.Lock()
@@ -54,15 +62,24 @@ def _job_worker(
         logger.error(f"🧩 [LTX] 扫描任务异常: {e}")
         res = {"ok": False, "error": str(e), "library_id": lib_id}
         progress.finish("ltx", ok=False, message=str(e))
-    # 兜底：任何分支漏了 finish 都不至于让进度条永远卡在 running
-    if progress.is_running("ltx"):
-        progress.finish(
-            "ltx",
-            ok=bool(res.get("ok")),
-            message=(res.get("error") or "") if res.get("ok") is False else "",
-        )
-    with _job_lock:
-        _job.update({"running": False, "result": res, "finished_at": time.time()})
+    finally:
+        # 兜底：任何分支漏了 finish 都不至于让进度条永远卡在 running
+        if progress.is_running("ltx"):
+            progress.finish(
+                "ltx",
+                ok=bool(res.get("ok")) if "res" in locals() else False,
+                message=(res.get("error") or "") if ("res" in locals() and res.get("ok") is False) else "",
+            )
+        ltx.clear_scan_stop()
+        with _job_lock:
+            _job.update(
+                {
+                    "running": False,
+                    "stopping": False,
+                    "result": res if "res" in locals() else {"ok": False, "error": "任务异常中断", "library_id": lib_id},
+                    "finished_at": time.time(),
+                }
+            )
 
 
 def _start_job(
@@ -78,9 +95,11 @@ def _start_job(
         lib = ltx_store.find_library(lib_id)
         if not lib:
             return False, f"媒体库 {lib_id} 不存在"
+        ltx.clear_scan_stop()
         _job.update(
             {
                 "running": True,
+                "stopping": False,
                 "library_id": lib_id,
                 "library_name": lib.get("name") or lib_id,
                 "started_at": time.time(),
@@ -130,6 +149,7 @@ def get_config():
             "has_ltxlib_cookie": bool(cfg.get("LTXLIB_COOKIE")),
             "ltxlib_cookie_info": ltxlib_client.parse_cookie_info(str(cfg.get("LTXLIB_COOKIE") or "")),
             "ltxlib_cd2_source": ltxlib_client.resolve_cd2_config(cfg)[1],
+            "ltxlib_proxy_source": ltxlib_client.resolve_proxy_config(cfg)[1],
             "refresh": ltx_store.refresh_result(),
             "refresh_job": _refresh_job_snapshot(),
         }
@@ -161,6 +181,7 @@ def save_config():
         "AVDB_USER",
         "AVDB_PASS",
         "LTXLIB_BASE",
+        "LTXLIB_PROXY",
         "LTXLIB_COOKIE",
         "LTXLIB_CD2_OFFLINE_DIR",
         "LTXLIB_CD2_BASE",
@@ -198,6 +219,7 @@ def save_config():
         logger.warning(f"🧩 [LTX] 配置未保存: {res}")
         return jsonify({"ok": False, "error": res}), 400
 
+    ltxlib_client.clear_crypto_sessions()
     libs = res.get("LIBRARIES") or []
     logger.info(
         f"🧩 [LTX] 配置已保存：媒体库 {len(libs)} 个，"
@@ -213,6 +235,7 @@ def save_config():
             "scheduler": ltx_store.scheduler_status(),
             "ltxlib_cookie_info": ltxlib_client.parse_cookie_info(str(res.get("LTXLIB_COOKIE") or "")),
             "ltxlib_cd2_source": ltxlib_client.resolve_cd2_config(res)[1],
+            "ltxlib_proxy_source": ltxlib_client.resolve_proxy_config(res)[1],
         }
     )
 
@@ -234,6 +257,7 @@ def selftest():
         "AVDB_USER",
         "AVDB_PASS",
         "LTXLIB_BASE",
+        "LTXLIB_PROXY",
         "LTXLIB_COOKIE",
         "LTXLIB_CD2_OFFLINE_DIR",
         "LTXLIB_CD2_BASE",
@@ -328,6 +352,7 @@ def scan_all():
         scope_name = (lib_meta.get("name") or library_id) if library_id else "全部媒体库"
 
         def tab_worker():
+            res = None
             try:
                 res = ltx.run_tab_scan(
                     only=only, library_id=library_id, trigger="manual", dry_run=dry_run
@@ -336,21 +361,25 @@ def scan_all():
                 logger.error(f"🧩 [LTX] 「{tab_label}」扫描异常: {e}")
                 res = {"ok": False, "error": str(e), "scan_scope": "tab", "only": only, "tab_label": tab_label}
                 progress.finish("ltx", ok=False, message=str(e))
-            if progress.is_running("ltx"):
-                progress.finish(
-                    "ltx",
-                    ok=bool(res.get("ok")),
-                    message=(res.get("error") or "") if res.get("ok") is False else "",
-                )
-            with _job_lock:
-                _job.update({"running": False, "result": res, "finished_at": time.time()})
+            finally:
+                if progress.is_running("ltx"):
+                    progress.finish(
+                        "ltx",
+                        ok=bool(res and res.get("ok")),
+                        message=(res.get("error") or "") if (res and res.get("ok") is False) else "",
+                    )
+                ltx.clear_scan_stop()
+                with _job_lock:
+                    _job.update({"running": False, "stopping": False, "result": res, "finished_at": time.time()})
 
         with _job_lock:
             if _job.get("running"):
                 return jsonify({"ok": False, "error": "已有扫描任务正在运行"}), 409
+            ltx.clear_scan_stop()
             _job.update(
                 {
                     "running": True,
+                    "stopping": False,
                     "library_id": library_id,
                     "library_name": f"{tab_label} · {scope_name}",
                     "started_at": time.time(),
@@ -379,22 +408,37 @@ def scan_all():
 
     def worker():
         last_res = None
-        for lib in targets:
-            try:
-                last_res = ltx.run_library_task(
-                    lib["id"], trigger="manual", dry_run=dry_run, mode="full", auto_submit=False
+        try:
+            for lib in targets:
+                if ltx.is_scan_stop_requested():
+                    break
+                try:
+                    last_res = ltx.run_library_task(
+                        lib["id"], trigger="manual", dry_run=dry_run, mode="full", auto_submit=False
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.error(f"🧩 [LTX] 媒体库「{lib.get('name') or lib['id']}」失败: {e}")
+                if (last_res and last_res.get("stopped")) or ltx.is_scan_stop_requested():
+                    break
+        finally:
+            if progress.is_running("ltx"):
+                progress.finish(
+                    "ltx",
+                    ok=bool(last_res and last_res.get("ok")),
+                    message=(last_res.get("error") or "") if (last_res and last_res.get("ok") is False) else "",
                 )
-            except Exception as e:  # noqa: BLE001
-                logger.error(f"🧩 [LTX] 媒体库「{lib.get('name') or lib['id']}」失败: {e}")
-        with _job_lock:
-            _job.update({"running": False, "result": last_res, "finished_at": time.time()})
+            ltx.clear_scan_stop()
+            with _job_lock:
+                _job.update({"running": False, "stopping": False, "result": last_res, "finished_at": time.time()})
 
     with _job_lock:
         if _job.get("running"):
             return jsonify({"ok": False, "error": "已有扫描任务正在运行"}), 409
+        ltx.clear_scan_stop()
         _job.update(
             {
                 "running": True,
+                "stopping": False,
                 "library_id": library_id,
                 "library_name": job_name,
                 "started_at": time.time(),
@@ -408,6 +452,31 @@ def scan_all():
         )
     threading.Thread(target=worker, name="ltx-scan-all", daemon=True).start()
     return jsonify({"ok": True, "job": _job_snapshot()})
+
+
+@bp.route("/scan/stop", methods=["POST"])
+def stop_scan():
+    """请求停止当前正在运行的 LTX 扫描任务（幂等）。"""
+    with _job_lock:
+        running = bool(_job.get("running")) or progress.is_running("ltx")
+        if not running:
+            return jsonify(
+                {
+                    "ok": True,
+                    "running": False,
+                    "stopping": False,
+                    "message": "当前没有正在运行的扫描任务",
+                    "job": dict(_job),
+                }
+            )
+        if _job.get("running"):
+            _job["stopping"] = True
+        snap = dict(_job)
+    ltx.request_scan_stop()
+    if progress.is_running("ltx"):
+        progress.update("ltx", phase="正在停止扫描…")
+    logger.info("🧩 [LTX] 收到手动停止请求，正在中止当前扫描任务...")
+    return jsonify({"ok": True, "running": True, "stopping": True, "job": snap})
 
 
 def _job_snapshot() -> dict:
@@ -903,10 +972,12 @@ def reset():
 
 @bp.route("/state", methods=["GET"])
 def state():
+    snap = _job_snapshot()
     return jsonify(
         {
             "ok": True,
-            "job": _job_snapshot(),
+            "job": snap,
+            "scan_running": bool(snap.get("running") or progress.is_running("ltx")),
             "scheduler": ltx_store.scheduler_status(),
             "refresh": ltx_store.refresh_result(),
             "scans": {

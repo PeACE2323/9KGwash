@@ -91,6 +91,7 @@ DEFAULT_LTX_CONFIG = {
     # LTXLib（ltxlib.dpdns.org）兜底来源（仅在 avdb 无资源时启用，默认关闭）
     "LTXLIB_FALLBACK_ENABLED": False,
     "LTXLIB_BASE": "https://ltxlib.dpdns.org",
+    "LTXLIB_PROXY": "",
     "LTXLIB_COOKIE": "",
     "LTXLIB_CD2_OFFLINE_DIR": "",
     "LTXLIB_CD2_BASE": "",
@@ -468,6 +469,7 @@ def normalize_ltx_config(raw: dict) -> dict:
         str(out.get("LTXLIB_BASE") or "").strip().rstrip("/")
         or DEFAULT_LTX_CONFIG["LTXLIB_BASE"]
     )
+    out["LTXLIB_PROXY"] = str(out.get("LTXLIB_PROXY") or "").strip()
     out["LTXLIB_COOKIE"] = str(out.get("LTXLIB_COOKIE") or "").strip()
     # 兼容老配置：已精简移除 Trawl，显式丢弃残留字段
     out.pop("TRAWL_BASE", None)
@@ -511,6 +513,7 @@ def load_ltx_config() -> dict:
 def save_ltx_config(raw: dict) -> tuple[bool, dict | str]:
     global _cfg
     with _lock:
+        old_cookie = str((_cfg or {}).get("LTXLIB_COOKIE") or "")
         cfg = normalize_ltx_config(raw)
         # cron 写错就整体拒绝：存进去只会让定时静默失效，不如当场报错
         refresh_expr = cfg.get("EMBY_REFRESH_CRON") or ""
@@ -536,6 +539,12 @@ def save_ltx_config(raw: dict) -> tuple[bool, dict | str]:
         except Exception as e:  # noqa: BLE001
             return False, str(e)
         _cfg = cfg
+        new_cookie = str(cfg.get("LTXLIB_COOKIE") or "")
+        if new_cookie != old_cookie or not new_cookie:
+            st = load_state()
+            if st.get("ltxlib_cookie_invalid"):
+                st["ltxlib_cookie_invalid"] = {}
+                save_state()
         return True, cfg
 
 
@@ -570,7 +579,49 @@ def masked_config() -> dict:
 # 状态（候选 / 历史 / 定时去重）
 # ---------------------------------------------------------------------------
 def _empty_state() -> dict:
-    return {"items": {}, "scans": {}, "sched": {}, "token": {"value": "", "at": 0}, "refresh": {}}
+    return {
+        "items": {},
+        "scans": {},
+        "sched": {},
+        "token": {"value": "", "at": 0},
+        "refresh": {},
+        "ltxlib_cookie_invalid": {},
+    }
+
+
+def set_ltxlib_cookie_invalid(digest: str, error: str = "") -> None:
+    """记录当前 LTXLib Cookie 的运行期失效状态（按摘要绑定，避免误伤新 Cookie）。"""
+    d = str(digest or "").strip()
+    if not d:
+        return
+    with _lock:
+        st = load_state()
+        st["ltxlib_cookie_invalid"] = {
+            "digest": d,
+            "error": str(error or "").strip(),
+            "at": time.time(),
+        }
+
+
+def clear_ltxlib_cookie_invalid() -> bool:
+    """清除 LTXLib Cookie 的运行期失效状态；若此前确有记录则返回 True。"""
+    with _lock:
+        st = load_state()
+        had = bool(st.get("ltxlib_cookie_invalid"))
+        st["ltxlib_cookie_invalid"] = {}
+        return had
+
+
+def get_ltxlib_cookie_invalid(digest: str) -> dict:
+    """若传入摘要与已记录的失效 Cookie 一致，返回该记录的浅拷贝；否则返回空字典。"""
+    d = str(digest or "").strip()
+    if not d:
+        return {}
+    with _lock:
+        rec = load_state().get("ltxlib_cookie_invalid") or {}
+        if isinstance(rec, dict) and str(rec.get("digest") or "") == d:
+            return dict(rec)
+        return {}
 
 
 def load_state() -> dict:

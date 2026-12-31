@@ -49,6 +49,9 @@
     ltxSectionsError: "",
     ltxSelectedSections: [], // 全局已选板块（顺序即优先级）
     ltxTimer: null,
+    ltxScanning: false,
+    ltxStopping: false,
+    ltxActiveLibId: "",
     ltxPage: 1, // 候选列表当前页
     ltxPageSize: 50, // 每页条数
     ltxOnly: "", // 筛选条件（对应后端 only）
@@ -1934,10 +1937,41 @@
     el.className = "stat-value" + (cls ? " " + cls : "");
   }
 
+  function renderOverviewLtxlibAlert(alert) {
+    const box = $("overview-ltxlib-alert");
+    if (!box) return;
+    if (!alert || !alert.show) {
+      box.hidden = true;
+      box.classList.remove("is-danger", "is-warn");
+      return;
+    }
+    const isDanger = alert.level !== "warn";
+    box.classList.toggle("is-danger", isDanger);
+    box.classList.toggle("is-warn", !isDanger);
+    const titleEl = $("overview-ltxlib-alert-title");
+    const msgEl = $("overview-ltxlib-alert-msg");
+    const btnEl = $("overview-ltxlib-alert-btn");
+    if (titleEl) {
+      titleEl.textContent = isDanger
+        ? (alert.status === "invalid" ? "LTXLib Cookie 已失效" : "LTXLib Cookie 已过期")
+        : "LTXLib Cookie 即将过期";
+    }
+    if (msgEl) {
+      msgEl.textContent = alert.message || alert.summary || "";
+    }
+    if (btnEl) {
+      btnEl.classList.toggle("btn-danger", isDanger);
+      btnEl.classList.toggle("btn-ghost", !isDanger);
+    }
+    box.hidden = false;
+  }
+
   async function loadStatus() {
     try {
       const st = await api("/api/status");
       if (!st.success) return;
+
+      renderOverviewLtxlibAlert(st.ltxlib_cookie_alert);
 
       setStat("stat-mode", st.dry_run ? "DRY RUN" : "实弹武装", st.dry_run ? "warn" : "bad");
 
@@ -3437,6 +3471,7 @@
         fillLtxConfig(cfgRes.config, {
           cookieInfo: cfgRes.ltxlib_cookie_info,
           cd2Source: cfgRes.ltxlib_cd2_source,
+          proxySource: cfgRes.ltxlib_proxy_source,
         });
         state.ltxLibs = (cfgRes.config.LIBRARIES || []).map((x) => ({
           ...x,
@@ -3470,9 +3505,15 @@
     try {
       await loadLtxConfig();
       await refreshLtxItems(1);
-      // 若有任务在跑，接上轮询
+      // 若有任务在跑，接上轮询并切换为停止按钮
       const st = await api("/api/ltx/state");
-      if (st && st.job && st.job.running) startLtxPoll();
+      const job = (st && st.job) || {};
+      if (job.running || (st && st.scan_running)) {
+        syncLtxScanBtn(true, !!job.stopping, job.library_id || "");
+        startLtxPoll();
+      } else {
+        syncLtxScanBtn(false, false, "");
+      }
     } catch (e) {
       ltxSetMsg("ltx-msg", "加载失败: " + e.message, "bad");
     }
@@ -3497,7 +3538,7 @@
     }
   }
 
-  function renderLtxlibCookieBadge(info, cd2Source) {
+  function renderLtxlibCookieBadge(info, cd2Source, proxySource) {
     const badge = $("ltx-ltxlib-cookie-badge");
     if (badge) {
       const st = (info && info.status) || "missing";
@@ -3515,7 +3556,10 @@
     }
     const hint = $("ltx-ltxlib-cd2-hint");
     if (hint) {
-      hint.textContent = cd2Source ? `当前 CD2 来源：${cd2Source}` : "";
+      const parts = [];
+      if (cd2Source) parts.push(`CD2：${cd2Source}`);
+      if (proxySource) parts.push(`代理：${proxySource}`);
+      hint.textContent = parts.join(" · ");
     }
   }
 
@@ -3543,6 +3587,7 @@
 
     if ($("ltx-ltxlib-enabled")) $("ltx-ltxlib-enabled").checked = !!cfg.LTXLIB_FALLBACK_ENABLED;
     set("ltx-ltxlib-base", cfg.LTXLIB_BASE);
+    set("ltx-ltxlib-proxy", cfg.LTXLIB_PROXY);
     set("ltx-ltxlib-cookie", cfg.LTXLIB_COOKIE);
     set("ltx-ltxlib-cd2-dir", cfg.LTXLIB_CD2_OFFLINE_DIR);
     set("ltx-ltxlib-gap", cfg.LTXLIB_GAP != null ? cfg.LTXLIB_GAP : 1);
@@ -3550,7 +3595,7 @@
     set("ltx-ltxlib-cd2-user", cfg.LTXLIB_CD2_USER);
     set("ltx-ltxlib-cd2-pass", cfg.LTXLIB_CD2_PASS);
     set("ltx-ltxlib-cd2-token", cfg.LTXLIB_CD2_TOKEN);
-    if (extra) renderLtxlibCookieBadge(extra.cookieInfo, extra.cd2Source);
+    if (extra) renderLtxlibCookieBadge(extra.cookieInfo, extra.cd2Source, extra.proxySource);
   }
 
   function collectLtxConnectionConfig() {
@@ -3573,6 +3618,7 @@
       AVDB_AUTO_EXTRACT: $("ltx-avdb-auto-extract") ? $("ltx-avdb-auto-extract").checked : false,
       LTXLIB_FALLBACK_ENABLED: $("ltx-ltxlib-enabled") ? $("ltx-ltxlib-enabled").checked : false,
       LTXLIB_BASE: val("ltx-ltxlib-base"),
+      LTXLIB_PROXY: val("ltx-ltxlib-proxy"),
       LTXLIB_COOKIE: rawVal("ltx-ltxlib-cookie").trim(),
       LTXLIB_CD2_OFFLINE_DIR: val("ltx-ltxlib-cd2-dir"),
       LTXLIB_GAP: val("ltx-ltxlib-gap"),
@@ -3603,6 +3649,7 @@
       fillLtxConfig(res.config, {
         cookieInfo: res.ltxlib_cookie_info,
         cd2Source: res.ltxlib_cd2_source,
+        proxySource: res.ltxlib_proxy_source,
       });
       renderLtxLibs();
       syncLtxLibFilter();
@@ -3662,11 +3709,15 @@
       if (!ltxlib.skipped && (ltxlib.session || ltxlib.site || ltxlib.cd2)) {
         ltxlibOk = !!ltxlib.ok;
         const ck = ltxlib.cookie || {};
+        const px = ltxlib.proxy || {};
         const ss = ltxlib.session || {};
         const st = ltxlib.site || {};
         const cd = ltxlib.cd2 || {};
         const parts = [];
         parts.push(escapeHtml(ck.summary || "未配置 Cookie"));
+        if (px.source) {
+          parts.push(`代理：${escapeHtml(px.source)}${px.url ? ` (${escapeHtml(px.url)})` : ""}`);
+        }
         parts.push(
           ss.ok
             ? "加密会话正常"
@@ -3685,7 +3736,7 @@
         rows.push(
           `<div class="ltx-test-row ${ltxlibOk ? "ok" : "bad"}"><strong>LTXLib 兜底</strong> ${parts.join(" · ")}</div>`
         );
-        if (ck.status) renderLtxlibCookieBadge(ck, cd.source || "");
+        if (ck.status) renderLtxlibCookieBadge(ck, cd.source || "", px.source || "");
       }
       box.innerHTML = rows.join("");
       ltxSetMsg("ltx-msg", "自检完成", emby.ok && avdb.ok && ltxlibOk ? "ok" : "bad");
@@ -3809,7 +3860,7 @@
               <input type="checkbox" class="l-ltxlib-fallback switch"${lib.ltxlib_fallback === false ? "" : " checked"}>
               <span>LTXLib 兜底</span>
             </label>
-            <button type="button" class="btn btn-ghost btn-sm l-scan">🔍 扫描此库</button>
+            <button type="button" class="btn btn-ghost btn-sm l-scan" data-lib-id="${escapeHtml(lib.id)}">🔍 扫描此库</button>
             <button type="button" class="btn btn-subtle btn-sm l-del">移除</button>
           </span>
         </div>
@@ -3844,9 +3895,13 @@
         state.ltxLibs.splice(idx, 1);
         renderLtxLibs();
       });
-      row.querySelector(".l-scan").addEventListener("click", () => startLtxScan(lib.id));
+      row.querySelector(".l-scan").addEventListener("click", () => {
+        if (state.ltxScanning && state.ltxActiveLibId === lib.id) stopLtxScan();
+        else startLtxScan(lib.id);
+      });
       box.appendChild(row);
     });
+    syncLtxScanBtn(state.ltxScanning, state.ltxStopping, state.ltxActiveLibId);
   }
 
   function collectLtxLibs() {
@@ -3892,6 +3947,67 @@
     }
   }
 
+  function syncLtxScanBtn(running, stopping, activeLibId) {
+    state.ltxScanning = !!running;
+    state.ltxStopping = !!(running && stopping);
+    state.ltxActiveLibId = running ? (activeLibId || "") : "";
+
+    const btn = $("ltx-scan-btn");
+    if (btn) {
+      if (state.ltxScanning) {
+        btn.classList.remove("btn-ghost");
+        btn.classList.add("btn-danger");
+        btn.disabled = state.ltxStopping;
+        btn.textContent = state.ltxStopping ? "⏹ 停止中…" : "⏹ 停止扫描";
+        btn.title = state.ltxStopping ? "正在停止当前扫描任务" : "点击停止当前 LTX 扫描任务";
+      } else {
+        btn.classList.remove("btn-danger");
+        btn.classList.add("btn-ghost");
+        btn.disabled = false;
+        btn.textContent = "🔍 扫描";
+        btn.title = "扫描当前选中标签下的影片是否有 LTX 资源";
+      }
+    }
+
+    document.querySelectorAll("#ltx-lib-list .l-scan").forEach((b) => {
+      const id = b.dataset.libId || "";
+      if (state.ltxScanning && id && id === state.ltxActiveLibId) {
+        b.classList.remove("btn-ghost");
+        b.classList.add("btn-danger");
+        b.disabled = state.ltxStopping;
+        b.textContent = state.ltxStopping ? "⏹ 停止中…" : "⏹ 停止";
+      } else if (state.ltxScanning) {
+        b.classList.remove("btn-danger");
+        b.classList.add("btn-ghost");
+        b.disabled = true;
+        b.textContent = "🔍 扫描此库";
+      } else {
+        b.classList.remove("btn-danger");
+        b.classList.add("btn-ghost");
+        b.disabled = false;
+        b.textContent = "🔍 扫描此库";
+      }
+    });
+  }
+
+  async function stopLtxScan() {
+    syncLtxScanBtn(true, true, state.ltxActiveLibId);
+    ltxSetMsg("ltx-scan-msg", "正在停止扫描…");
+    try {
+      const res = await apiPost("/api/ltx/scan/stop", {});
+      if (res && res.running === false) {
+        syncLtxScanBtn(false, false, "");
+        ltxSetMsg("ltx-scan-msg", res.message || "扫描已停止");
+        await refreshLtxItems();
+        return;
+      }
+      startLtxPoll();
+    } catch (e) {
+      syncLtxScanBtn(true, false, state.ltxActiveLibId);
+      ltxSetMsg("ltx-scan-msg", "停止失败: " + e.message, "bad");
+    }
+  }
+
   async function startLtxScan(libId) {
     ltxSetMsg("ltx-scan-msg", "启动扫描…");
     try {
@@ -3901,6 +4017,7 @@
         ltxSetMsg("ltx-scan-msg", res.error || "启动失败", "bad");
         return;
       }
+      syncLtxScanBtn(true, false, libId || "");
       ltxSetMsg("ltx-scan-msg", "扫描中…");
       beginProgressWatch("ltx");
       startLtxPoll();
@@ -3922,6 +4039,7 @@
         ltxSetMsg("ltx-scan-msg", res.error || "启动失败", "bad");
         return;
       }
+      syncLtxScanBtn(true, false, state.ltxLibId || "");
       ltxSetMsg("ltx-scan-msg", `「${tabLabel}」扫描中…`);
       beginProgressWatch("ltx");
       startLtxPoll();
@@ -3985,15 +4103,31 @@
       try {
         const res = await api("/api/ltx/state");
         const job = (res && res.job) || {};
-        if (job.running) {
+        if (job.running || (res && res.scan_running)) {
+          syncLtxScanBtn(true, !!job.stopping, job.library_id || "");
           const secs = Math.max(0, Math.round(Date.now() / 1000 - (job.started_at || 0)));
-          ltxSetMsg("ltx-scan-msg", `扫描中：${job.library_name || ""}（${secs}s）`);
+          const prefix = job.stopping ? "正在停止" : "扫描中";
+          ltxSetMsg("ltx-scan-msg", `${prefix}：${job.library_name || ""}（${secs}s）`);
           state.ltxTimer = setTimeout(tick, 2500);
           return;
         }
+        syncLtxScanBtn(false, false, "");
         const r = job.result || {};
         if (r && r.ok === false) {
           ltxSetMsg("ltx-scan-msg", "扫描失败：" + (r.error || ""), "bad");
+        } else if (r && r.stopped) {
+          if (r.scan_scope === "tab") {
+            const errTail = r.errors ? ` · 失败 ${r.errors}` : "";
+            ltxSetMsg(
+              "ltx-scan-msg",
+              `「${r.tab_label || "标签"}」扫描已停止：已查 ${r.scanned || 0} 部 · 找到资源 ${r.found || 0} · 暂无资源 ${r.still_none || 0}${errTail}`
+            );
+          } else {
+            ltxSetMsg(
+              "ltx-scan-msg",
+              `扫描已停止：已处理 ${r.scanned || 0} · 已是 LTX ${r.already || 0} · 找到资源 ${r.found || 0}`
+            );
+          }
         } else if (r && r.ok) {
           if (r.scan_scope === "tab") {
             const errTail = r.errors ? ` · 失败 ${r.errors}` : "";
@@ -4594,6 +4728,17 @@
       savedTab = "task";
     }
     switchLtxTab(savedTab);
+    if ($("overview-ltxlib-alert-btn")) {
+      $("overview-ltxlib-alert-btn").addEventListener("click", () => {
+        switchView("config");
+        setTimeout(() => {
+          const sec = $("cfg-sec-conn");
+          if (sec && sec.scrollIntoView) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+          const inp = $("ltx-ltxlib-cookie");
+          if (inp && inp.focus) inp.focus();
+        }, 120);
+      });
+    }
     if ($("ltx-save-btn")) $("ltx-save-btn").addEventListener("click", saveLtx);
     if ($("ltx-test-btn")) $("ltx-test-btn").addEventListener("click", ltxSelftest);
     if ($("ltx-sections-refresh-btn")) {
@@ -4604,7 +4749,12 @@
     if ($("ltx-refresh-emby-btn")) $("ltx-refresh-emby-btn").addEventListener("click", triggerEmbyRefresh);
     if ($("ltx-fetch-libs-btn")) $("ltx-fetch-libs-btn").addEventListener("click", fetchLtxLibs);
     if ($("ltx-save-libs-btn")) $("ltx-save-libs-btn").addEventListener("click", saveLtxLibs);
-    if ($("ltx-scan-btn")) $("ltx-scan-btn").addEventListener("click", scanSelectedLtx);
+    if ($("ltx-scan-btn")) {
+      $("ltx-scan-btn").addEventListener("click", () => {
+        if (state.ltxScanning) stopLtxScan();
+        else scanSelectedLtx();
+      });
+    }
     if ($("ltx-refresh-btn")) $("ltx-refresh-btn").addEventListener("click", () => refreshLtxItems(1));
     if ($("ltx-filter")) {
       $("ltx-filter").addEventListener("change", () => {

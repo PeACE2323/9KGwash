@@ -2233,6 +2233,116 @@ def section_pending_extract():
         ltx.AVDB_EXTRACT_POLL_INTERVALS = old_intervals
 
 
+def section_stop_scan():
+    import threading
+
+    print("[P] 扫描中途手动停止与前端停止按钮")
+    reset_store()
+    ltx_store.clear_state()
+    ltx_store.save_ltx_config(base_cfg(LIBRARIES=[lib(id="lib1", name="库1")]))
+    ltx.clear_scan_stop()
+
+    # 1) run_library_task 收到停止信号后中止并保存已扫描成果
+    FAKE.reset()
+    FAKE.add(
+        "GET",
+        "/Items",
+        lambda _u, _kw: Resp(
+            200,
+            {
+                "Items": [
+                    {"Id": "1", "Name": "STP-001", "Path": "/media/STP-001.mp4"},
+                    {"Id": "2", "Name": "STP-002", "Path": "/media/STP-002.mp4"},
+                    {"Id": "3", "Name": "STP-003", "Path": "/media/STP-003.mp4"},
+                ]
+            },
+        ),
+    )
+
+    _stp_calls = [0]
+
+    def _stp_search(_u, kw):
+        _stp_calls[0] += 1
+        if _stp_calls[0] == 2:
+            ltx.request_scan_stop()
+        return Resp(200, {"data": [{"tid": 1, "title": "hit", "section": "LTX破解"}]})
+
+    FAKE.add("POST", "/api/v1/articles/search", _stp_search)
+    res_lib_stop = ltx.run_library_task("lib1", trigger="manual", dry_run=True, mode="full", auto_submit=False)
+    ltx.clear_scan_stop()
+    check(
+        "P1 run_library_task 收到停止信号中止并保留已查结果",
+        res_lib_stop.get("ok") is True and res_lib_stop.get("stopped") is True and _stp_calls[0] == 2 and res_lib_stop.get("found") == 1,
+        (res_lib_stop, _stp_calls),
+    )
+    check("P1b 已扫描条目已落盘", ltx_store.get_item("STP-001").get("source_state") == "found")
+
+    # 2) run_tab_scan 收到停止信号后中止
+    for i in range(1, 5):
+        ltx_store.upsert_item(f"TABSTP-{i:03d}", library_id="lib1", library_name="库1", is_ltx=False, source_state="none")
+    _tab_stp_calls = [0]
+
+    def _tab_stp_search(_u, kw):
+        _tab_stp_calls[0] += 1
+        if _tab_stp_calls[0] == 2:
+            ltx.request_scan_stop()
+        return Resp(200, {"data": []})
+
+    FAKE.reset()
+    FAKE.add("POST", "/api/v1/articles/search", _tab_stp_search)
+    res_tab_stop = ltx.run_tab_scan(only="none", library_id="lib1", trigger="manual")
+    ltx.clear_scan_stop()
+    check(
+        "P2 run_tab_scan 收到停止信号中止并返回 scanned=2",
+        res_tab_stop.get("ok") is True and res_tab_stop.get("stopped") is True and res_tab_stop.get("scanned") == 2 and _tab_stp_calls[0] == 2,
+        (res_tab_stop, _tab_stp_calls),
+    )
+
+    # 3) API POST /api/ltx/scan/stop 空闲时幂等 & 运行中可中止
+    from app.factory import create_app
+
+    app = create_app()
+    client = app.test_client()
+    r_idle = client.post("/api/ltx/scan/stop", json={})
+    d_idle = r_idle.get_json() or {}
+    check("P3 空闲时 POST /api/ltx/scan/stop 幂等返回", r_idle.status_code == 200 and d_idle.get("ok") is True and d_idle.get("running") is False, d_idle)
+
+    _api_gate = threading.Event()
+    _api_calls = [0]
+
+    def _slow_search(_u, _kw):
+        _api_calls[0] += 1
+        _api_gate.wait(timeout=2.0)
+        return Resp(200, {"data": []})
+
+    FAKE.reset()
+    FAKE.add("POST", "/api/v1/articles/search", _slow_search)
+    r_start = client.post("/api/ltx/scan_all", json={"only": "none", "library_id": "lib1"})
+    check("P4 启动后台按标签扫描", r_start.status_code == 200 and (r_start.get_json() or {}).get("ok") is True)
+    for _ in range(50):
+        if _api_calls[0] >= 1:
+            break
+        time.sleep(0.02)
+    r_stop = client.post("/api/ltx/scan/stop", json={})
+    d_stop = r_stop.get_json() or {}
+    _api_gate.set()
+    check("P4b 运行中 POST /api/ltx/scan/stop 返回 stopping=True", r_stop.status_code == 200 and d_stop.get("stopping") is True, d_stop)
+    jb = {}
+    for _ in range(100):
+        jb = client.get("/api/ltx/job").get_json()["job"]
+        if not jb.get("running"):
+            break
+        time.sleep(0.02)
+    check("P4c 后台扫描顺利中止", not jb.get("running") and (jb.get("result") or {}).get("stopped") is True, jb)
+
+    # 4) 前端 JS 静态检查
+    js_txt = open(os.path.join(BASE, "app", "static", "js", "app.js"), encoding="utf-8").read()
+    check(
+        "P5 app.js 含停止扫描按钮逻辑",
+        all(tok in js_txt for tok in ("stopLtxScan", "syncLtxScanBtn", '"/api/ltx/scan/stop"', "⏹ 停止扫描")),
+    )
+
+
 def main():
     try:
         section_a()
@@ -2250,6 +2360,7 @@ def main():
         section_m()
         section_n()
         section_pending_extract()
+        section_stop_scan()
     finally:
         ltx.requests = _REAL_REQUESTS
         shutil.rmtree(TMP, ignore_errors=True)

@@ -4369,6 +4369,61 @@ html[data-theme="light"] .ms-opt.is-checked .ms-opt-box::after {
   background: rgba(248, 113, 113, 0.12);
   border: 1px solid rgba(248, 113, 113, 0.35);
 }
+.overview-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+  padding: 12px 16px;
+  border-radius: var(--r-md, 12px);
+  border: 1px solid var(--danger-border, rgba(248, 113, 113, 0.45));
+  background: rgba(248, 113, 113, 0.1);
+}
+.overview-alert[hidden] {
+  display: none;
+}
+.overview-alert.is-danger {
+  border-color: var(--danger-border, rgba(248, 113, 113, 0.45));
+  background: rgba(248, 113, 113, 0.12);
+}
+.overview-alert.is-warn {
+  border-color: rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+}
+.overview-alert-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+.overview-alert-ico {
+  font-size: 18px;
+  line-height: 1.3;
+  flex-shrink: 0;
+}
+.overview-alert-text {
+  min-width: 0;
+}
+.overview-alert-title {
+  display: block;
+  font-size: var(--fs-md, 13.5px);
+  color: var(--text);
+}
+.overview-alert.is-danger .overview-alert-title {
+  color: var(--red-text, #f87171);
+}
+.overview-alert.is-warn .overview-alert-title {
+  color: var(--amber, #f59e0b);
+}
+.overview-alert-msg {
+  margin: 4px 0 0;
+  font-size: var(--fs-sm, 12.5px);
+  color: var(--text-dim);
+  line-height: 1.45;
+}
 #ltxs-view-queue {
   display: flex;
   flex-direction: column;

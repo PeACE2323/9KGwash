@@ -884,6 +884,303 @@ check("HTML 进度条数量仍为 3", html.count('class="progress"') == 3, html.
 old_lib = ltx_store.normalize_library({"id": "legacy", "name": "旧库", "enabled": True})
 check("老媒体库配置默认开启 ltxlib_fallback", old_lib["ltxlib_fallback"] is True, old_lib)
 
+
+print("\n=== H. 持久连接复用、瞬时传输重试、代理与网络熔断 ===")
+import ssl  # noqa: E402
+
+# 1) 阶段 A 模拟前 2 次抛 ConnectionResetError / SSLEOFError，第 3 次成功
+reset_all()
+_retry_hits = [0]
+
+
+def _flaky_movie(_u, _kw):
+    _retry_hits[0] += 1
+    if _retry_hits[0] == 1:
+        raise ConnectionResetError(104, "Connection reset by peer")
+    if _retry_hits[0] == 2:
+        raise ssl.SSLEOFError(8, "[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol")
+    return Resp(
+        200,
+        text=init_html(
+            {
+                "gated": False,
+                "firstPage": {
+                    "items": [
+                        {
+                            "code": "FLAKY-001",
+                            "pending": False,
+                            "linkPending": False,
+                            "hasLink": True,
+                            "linkType": "ed2k",
+                            "size": 7 * 1024**3,
+                        }
+                    ]
+                },
+            }
+        ),
+    )
+
+
+FAKE_LIB.add("GET", "/movie/FLAKY-001", _flaky_movie)
+r_flaky = ltxlib_client.lookup_fanhao(base_ltx_cfg(), "FLAKY-001")
+check("阶段 A 遇 RST + SSLEOFError 自动重试并恢复", r_flaky["ok"] and r_flaky["found"] and _retry_hits[0] == 3, (r_flaky, _retry_hits))
+
+# 2) 连续 3 次网络异常返回 error_kind=network
+reset_all()
+_fail_hits = [0]
+
+
+def _always_rst(_u, _kw):
+    _fail_hits[0] += 1
+    raise ConnectionResetError(104, "Connection reset by peer")
+
+
+FAKE_LIB.add("GET", "/movie/RST-001", _always_rst)
+r_rst = ltxlib_client.lookup_fanhao(base_ltx_cfg(), "RST-001")
+check("阶段 A 连续 3 次网络失败返回 network", (not r_rst["ok"]) and r_rst["error_kind"] == "network" and _fail_hits[0] == 3, (r_rst, _fail_hits))
+
+# 3) 真实 Session 探测连接复用 & 异常后重建
+reset_all()
+_created_sessions = []
+
+
+class FakeProbeSession:
+    def __init__(self):
+        self.headers = {}
+        self.proxies = {}
+        self.trust_env = True
+        self.closed = False
+        self.calls = 0
+        self.fail_next = False
+        _created_sessions.append(self)
+
+    def get(self, url, **kw):
+        self.calls += 1
+        if self.fail_next:
+            self.fail_next = False
+            raise ConnectionResetError(104, "Connection reset by peer")
+        return Resp(200, text=init_html({"gated": False, "firstPage": {"items": []}}))
+
+    def close(self):
+        self.closed = True
+
+
+class FakeSessionModule:
+    Session = FakeProbeSession
+
+
+orig_req_probe = ltxlib_client.requests
+try:
+    ltxlib_client.requests = FakeSessionModule
+    cfg_px = base_ltx_cfg(LTXLIB_PROXY="socks5://127.0.0.1:7890")
+    r_p1 = ltxlib_client.lookup_fanhao(cfg_px, "KEEP-001")
+    r_p2 = ltxlib_client.lookup_fanhao(cfg_px, "KEEP-002")
+    check(
+        "阶段 A 复用同一 Session 并正确应用独立代理",
+        r_p1["ok"] and r_p2["ok"] and len(_created_sessions) == 1 and _created_sessions[0].calls == 2 and _created_sessions[0].proxies.get("https") == "socks5://127.0.0.1:7890",
+        len(_created_sessions),
+    )
+    _created_sessions[0].fail_next = True
+    r_p3 = ltxlib_client.lookup_fanhao(cfg_px, "KEEP-003")
+    check(
+        "阶段 A 传输异常后销毁旧 Session 并重建重试成功",
+        r_p3["ok"] and len(_created_sessions) == 2 and _created_sessions[0].closed and _created_sessions[1].calls == 1,
+        len(_created_sessions),
+    )
+    cfg_dir = base_ltx_cfg(LTXLIB_PROXY="direct")
+    ltxlib_client.lookup_fanhao(cfg_dir, "DIR-001")
+    check(
+        "LTXLIB_PROXY=direct 强制直连且 trust_env=False",
+        len(_created_sessions) == 3 and _created_sessions[2].trust_env is False and not _created_sessions[2].proxies,
+        (_created_sessions[2].trust_env, _created_sessions[2].proxies),
+    )
+finally:
+    ltxlib_client.clear_probe_sessions()
+    ltxlib_client.requests = orig_req_probe
+
+# 4) 阶段 B 握手与领链瞬时连接重置自动重试恢复
+reset_all()
+_sess_try = [0]
+
+
+def _flaky_sess(_u, kw):
+    _sess_try[0] += 1
+    if _sess_try[0] == 1:
+        raise ConnectionResetError(104, "Connection reset by peer")
+    return CRYPTO_SRV.handle_session(kw)
+
+
+_claim_net_try = [0]
+
+
+def _flaky_claim(_u, kw):
+    _claim_net_try[0] += 1
+    if _claim_net_try[0] == 1:
+        raise ssl.SSLEOFError(8, "[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred")
+    return CRYPTO_SRV.encrypt_response(
+        kw,
+        {"results": [{"code": "NET-001", "link": "ed2k://|file|NET-001.mp4|5368709120|AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA|/", "name": "NET-001.mp4"}]},
+    )
+
+
+FAKE_LIB.add("POST", "/api/crypto/session", _flaky_sess)
+FAKE_LIB.add("POST", "/api/resources/claim", _flaky_claim)
+r_net_claim = ltxlib_client.claim_link(base_ltx_cfg(), "NET-001")
+check("阶段 B 握手与领链遇瞬时异常自动重试恢复", r_net_claim["ok"] and _claim_net_try[0] == 2 and _sess_try[0] >= 3, (r_net_claim, _sess_try, _claim_net_try))
+
+# 5) 代理配置解析优先级 + API/自检脱敏展示
+reset_all()
+ltx_submit_store.save_submit_config({"PROXY_URL": "http://user:pass@127.0.0.1:7890"})
+px_inh, px_inh_src = ltxlib_client.resolve_proxy_config(base_ltx_cfg(LTXLIB_PROXY=""))
+check("LTXLIB_PROXY 留空复用频道投稿 PROXY_URL", px_inh_src == "复用频道投稿代理" and px_inh == "http://user:pass@127.0.0.1:7890", (px_inh, px_inh_src))
+px_dir, px_dir_src = ltxlib_client.resolve_proxy_config(base_ltx_cfg(LTXLIB_PROXY="direct"))
+check("LTXLIB_PROXY=direct 返回强制直连", px_dir_src == "强制直连" and px_dir == "", (px_dir, px_dir_src))
+px_own, px_own_src = ltxlib_client.resolve_proxy_config(base_ltx_cfg(LTXLIB_PROXY="socks5://10.0.0.1:1080"))
+check("LTXLIB_PROXY 独立填写覆盖", px_own_src == "独立代理" and px_own == "socks5://10.0.0.1:1080", (px_own, px_own_src))
+check("代理 URL 认证信息脱敏", "***@" in ltxlib_client._mask_proxy_url(px_inh) and "pass" not in ltxlib_client._mask_proxy_url(px_inh))
+
+FAKE_LTX.reset()
+FAKE_LIB.reset()
+CRYPTO_SRV.sessions.clear()
+ltxlib_client.clear_crypto_sessions()
+ltx_store.save_ltx_config(base_ltx_cfg(LTXLIB_PROXY=""))
+FAKE_LTX.add("GET", "/Library/MediaFolders", lambda _u, _kw: Resp(200, {"Items": []}))
+FAKE_LTX.add("POST", "/api/v1/articles/search", lambda _u, _kw: Resp(200, {"data": []}))
+FAKE_LIB.add("GET", "/movie/SNIS-614", lambda _u, _kw: Resp(200, text=init_html({"gated": False, "firstPage": {"items": []}})))
+FAKE_LIB.add("POST", "/api/crypto/session", lambda _u, kw: CRYPTO_SRV.handle_session(kw))
+FAKE_LIB.add("GET", "/api/auth/me", lambda _u, kw: CRYPTO_SRV.encrypt_response(kw, {"authenticated": True}, method="GET", path="/api/auth/me"))
+r_st_px = client.post("/api/ltx/selftest", json={"LTXLIB_CD2_BASE": "http://cd2.test:19798"})
+d_st_px = ((r_st_px.get_json() or {}).get("result") or {}).get("ltxlib", {}).get("proxy") or {}
+check("selftest 返回脱敏代理信息", d_st_px.get("source") == "复用频道投稿代理" and "***@" in d_st_px.get("url", ""), d_st_px)
+
+# 6) 连续网络失败熔断 & 保留原 source_state=found
+reset_all()
+ltx_store.clear_state()
+ltx_store.save_ltx_config(
+    base_ltx_cfg(
+        LIBRARIES=[{"id": "lib1", "name": "库1", "enabled": True, "judge": "path", "ltxlib_fallback": True}]
+    )
+)
+for i in range(1, 11):
+    ltx_store.upsert_item(
+        f"NETF-{i:03d}",
+        library_id="lib1",
+        library_name="库1",
+        is_ltx=False,
+        source_state="found" if i == 1 else "none",
+    )
+FAKE_LTX.add("POST", "/api/v1/articles/search", lambda _u, _kw: Resp(200, {"data": []}))
+_tab_net_calls = [0]
+
+
+def _tab_always_rst(_u, _kw):
+    _tab_net_calls[0] += 1
+    raise ConnectionResetError(104, "Connection reset by peer")
+
+
+FAKE_LIB.add("GET", "/movie/", _tab_always_rst)
+ltx.run_tab_scan(only="", library_id="lib1", trigger="manual")
+check(
+    "连续网络失败达阈值后触发本轮熔断不再刷屏",
+    _tab_net_calls[0] == ltx.LTXLIB_NET_FAIL_THRESHOLD * 3,
+    _tab_net_calls[0],
+)
+check(
+    "原 found 条目遇网络异常不被覆写为 none",
+    ltx_store.get_item("NETF-001").get("source_state") == "found",
+    ltx_store.get_item("NETF-001"),
+)
+
+# 7) 前端代理输入框检查
+check("HTML 含 LTXLib 代理输入框", 'id="ltx-ltxlib-proxy"' in html)
+js_app_txt = open(os.path.join(BASE, "app", "static", "js", "app.js"), encoding="utf-8").read()
+check("app.js 读写 LTXLIB_PROXY", "LTXLIB_PROXY" in js_app_txt and "ltx-ltxlib-proxy" in js_app_txt)
+
+
+print("\n=== I. Cookie 过期跳过兜底查询与首页提醒 ===")
+reset_all()
+ltx_store.clear_state()
+expired_cookie = make_cookie(exp_sec=time.time() - 3600)
+ltx_store.save_ltx_config(
+    base_ltx_cfg(
+        LTXLIB_FALLBACK_ENABLED=True,
+        LTXLIB_COOKIE=expired_cookie,
+        LIBRARIES=[{"id": "lib1", "name": "库1", "enabled": True, "judge": "path", "ltxlib_fallback": True}],
+    )
+)
+FAKE_LTX.add("GET", "/Items", lambda _u, _kw: Resp(200, {"Items": [{"Id": "1", "Name": "EXP-001", "Path": "/media/EXP-001.mp4"}]}))
+FAKE_LTX.add("POST", "/api/v1/articles/search", lambda _u, _kw: Resp(200, {"data": []}))
+ltx.run_library_task("lib1", trigger="manual", dry_run=True, mode="full", auto_submit=False)
+check("Cookie 过期时 run_library_task 直接跳过 LTXLib（0 请求）", len(FAKE_LIB.calls) == 0, FAKE_LIB.calls)
+
+ltx_store.upsert_item("EXP-002", library_id="lib1", library_name="库1", is_ltx=False, source_state="none")
+ltx.run_tab_scan(only="none", library_id="lib1", trigger="manual")
+check("Cookie 过期时 run_tab_scan 直接跳过 LTXLib（0 请求）", len(FAKE_LIB.calls) == 0, FAKE_LIB.calls)
+
+dl_exp = ltx.download_by_fanhao("EXP-002", dry_run=False)
+check(
+    "Cookie 过期时 download_by_fanhao 直接跳过 LTXLib",
+    (not dl_exp.get("ok")) and dl_exp.get("cookie_expired") is True and len(FAKE_LIB.calls) == 0,
+    (dl_exp, FAKE_LIB.calls),
+)
+
+st_exp = client.get("/api/status").get_json() or {}
+al_exp = st_exp.get("ltxlib_cookie_alert") or {}
+check(
+    "Cookie 过期且开启兜底时 /api/status 返回首页 danger 提醒",
+    al_exp.get("show") is True and al_exp.get("expired") is True and al_exp.get("level") == "danger" and al_exp.get("status") == "expired",
+    al_exp,
+)
+
+# 关闭 LTXLib 兜底时即使过期也不在首页打扰
+ltx_store.save_ltx_config(base_ltx_cfg(LTXLIB_FALLBACK_ENABLED=False, LTXLIB_COOKIE=expired_cookie))
+al_off = ((client.get("/api/status").get_json() or {}).get("ltxlib_cookie_alert")) or {}
+check("关闭 LTXLib 兜底时首页不提醒", al_off.get("show") is False and al_off.get("status") == "disabled", al_off)
+
+# 即将过期：仅 warn 提醒，不跳过查询
+soon_cookie = make_cookie(exp_sec=time.time() + 3600)
+ltx_store.save_ltx_config(
+    base_ltx_cfg(
+        LTXLIB_FALLBACK_ENABLED=True,
+        LTXLIB_COOKIE=soon_cookie,
+        LIBRARIES=[{"id": "lib1", "name": "库1", "enabled": True, "judge": "path", "ltxlib_fallback": True}],
+    )
+)
+al_soon = ((client.get("/api/status").get_json() or {}).get("ltxlib_cookie_alert")) or {}
+check("即将过期时首页返回 warn 提醒且 expired=False", al_soon.get("show") is True and al_soon.get("expired") is False and al_soon.get("level") == "warn", al_soon)
+
+# 运行期服务端返回 gated=True -> 记录失效 -> 首页提醒 + 下次直接跳过 -> 保存新 Cookie 自动清除
+FAKE_LIB.reset()
+valid_cookie_1 = make_cookie(exp_sec=time.time() + 5 * 86400)
+valid_cookie_2 = make_cookie(exp_sec=time.time() + 6 * 86400)
+ltx_store.save_ltx_config(
+    base_ltx_cfg(
+        LTXLIB_FALLBACK_ENABLED=True,
+        LTXLIB_COOKIE=valid_cookie_1,
+        LIBRARIES=[{"id": "lib1", "name": "库1", "enabled": True, "judge": "path", "ltxlib_fallback": True}],
+    )
+)
+FAKE_LIB.add("GET", "/movie/", lambda _u, _kw: Resp(200, text=init_html({"gated": True, "firstPage": {"items": []}})))
+ltx.run_tab_scan(only="none", library_id="lib1", trigger="manual")
+al_inv = ((client.get("/api/status").get_json() or {}).get("ltxlib_cookie_alert")) or {}
+check("运行期 cookie_expired 后首页返回 invalid 提醒", al_inv.get("show") is True and al_inv.get("expired") is True and al_inv.get("status") == "invalid", al_inv)
+
+FAKE_LIB.reset()
+ltx.run_tab_scan(only="none", library_id="lib1", trigger="manual")
+check("运行期失效后下次 run_tab_scan 直接跳过 LTXLib（0 请求）", len(FAKE_LIB.calls) == 0, FAKE_LIB.calls)
+
+client.post("/api/ltx/config", json={"LTXLIB_COOKIE": valid_cookie_2})
+al_clr = ((client.get("/api/status").get_json() or {}).get("ltxlib_cookie_alert")) or {}
+check("保存新有效 Cookie 后自动清除失效标记且首页不再提醒", al_clr.get("show") is False, al_clr)
+
+# 前端首页提醒 DOM / CSS / JS 检查
+overview_html = html[html.find('id="view-overview"') : html.find('id="view-hound"')]
+css_txt = open(os.path.join(BASE, "app", "static", "css", "app.css"), encoding="utf-8").read()
+check("首页含 Cookie 过期提醒横幅与跳转按钮", 'id="overview-ltxlib-alert"' in overview_html and 'id="overview-ltxlib-alert-btn"' in overview_html)
+check("app.css 含 .overview-alert 样式", ".overview-alert" in css_txt and ".overview-alert.is-danger" in css_txt and ".overview-alert.is-warn" in css_txt)
+check("app.js 含 renderOverviewLtxlibAlert 与 ltxlib_cookie_alert", "renderOverviewLtxlibAlert" in js_app_txt and "ltxlib_cookie_alert" in js_app_txt)
+
+ltx_store.clear_state()
 shutil.rmtree(TMP, ignore_errors=True)
 print(f"\n结果: {_ok} 通过, {_fail} 失败")
 sys.exit(1 if _fail else 0)

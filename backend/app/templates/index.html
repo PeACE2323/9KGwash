@@ -121,6 +121,17 @@
       <div class="content" id="content">
         <!-- ---------- 视图：运行概览 ---------- -->
         <section class="view active" id="view-overview">
+          <div class="overview-alert" id="overview-ltxlib-alert" role="alert" hidden>
+            <div class="overview-alert-body">
+              <span class="overview-alert-ico" aria-hidden="true">⚠️</span>
+              <div class="overview-alert-text">
+                <strong class="overview-alert-title" id="overview-ltxlib-alert-title">LTXLib Cookie 已过期</strong>
+                <p class="overview-alert-msg" id="overview-ltxlib-alert-msg"></p>
+              </div>
+            </div>
+            <button type="button" class="btn btn-sm btn-danger" id="overview-ltxlib-alert-btn">去更新 Cookie</button>
+          </div>
+
           <div class="stat-grid">
             <div class="card stat stat-accent-mode">
               <div class="stat-label">运行模式</div>
@@ -1040,6 +1051,13 @@
                         data-tip="请填写含 CD2 根目录云盘名的完整逻辑路径，兜底获取的磁力/ED2K 会直接推送到此目录。">?</span>
                 </span>
                 <input type="text" class="ctl mono" id="ltx-ltxlib-cd2-dir" placeholder="如 /115open/9KG/洗版">
+              </label>
+              <label class="field span-2">
+                <span>LTXLib 代理地址（可选）
+                  <span class="help-dot" tabindex="0" role="note" aria-label="LTXLib 代理说明"
+                        data-tip="留空自动复用「频道投稿」的代理地址（PROXY_URL）；可填 http:// 或 socks5:// 独立覆盖；填 direct 强制直连不走代理。">?</span>
+                </span>
+                <input type="text" class="ctl mono" id="ltx-ltxlib-proxy" placeholder="留空复用频道投稿代理，填 direct 强制直连（如 socks5://192.168.6.2:7890）">
               </label>
             </div>
             <details class="ltx-cd2-override">
