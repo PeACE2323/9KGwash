@@ -180,6 +180,8 @@ def save_config():
         "AVDB_TOKEN",
         "AVDB_USER",
         "AVDB_PASS",
+        "AVDB_DOWNLOADER",
+        "AVDB_SAVE_PATH",
         "LTXLIB_BASE",
         "LTXLIB_PROXY",
         "LTXLIB_COOKIE",
@@ -205,6 +207,7 @@ def save_config():
         "MAX_PER_RUN",
         "DRY_RUN",
         "AVDB_AUTO_EXTRACT",
+        "AVDB_EXTRACT_MIN_SIZE_GB",
         "EMBY_REFRESH_CRON",
         "LIBRARIES",
         "LTXLIB_FALLBACK_ENABLED",
@@ -256,6 +259,8 @@ def selftest():
         "AVDB_TOKEN",
         "AVDB_USER",
         "AVDB_PASS",
+        "AVDB_DOWNLOADER",
+        "AVDB_SAVE_PATH",
         "LTXLIB_BASE",
         "LTXLIB_PROXY",
         "LTXLIB_COOKIE",
@@ -577,6 +582,11 @@ def _row_of(key: str, it: dict) -> dict:
         "source_section": it.get("source_section", ""),
         "source_provider": it.get("source_provider", ""),
         "source_size": it.get("source_size", ""),
+        "source_size_bytes": int(it.get("source_size_bytes") or 0),
+        "source_file_count": int(it.get("source_file_count") or 0),
+        "source_post_tid": int(it.get("source_post_tid") or 0),
+        "local_size": it.get("local_size", ""),
+        "local_size_bytes": int(it.get("local_size_bytes") or 0),
         "source_link_pending": bool(it.get("source_link_pending")),
         "source_link_status": it.get("source_link_status", ""),
         "source_note": it.get("source_note", ""),
@@ -713,7 +723,13 @@ def download_one():
     allow_extract = data.get("allow_extract")
     if allow_extract is not None:
         allow_extract = bool(allow_extract)
-    res = ltx.download_by_fanhao(fanhao, dry_run=dry_run, allow_extract=allow_extract)
+    raw_tids = data.get("tids")
+    selected_tids = None
+    if isinstance(raw_tids, list):
+        selected_tids = [int(t) for t in raw_tids if str(t).isdigit() and int(t) > 0]
+    res = ltx.download_by_fanhao(
+        fanhao, dry_run=dry_run, allow_extract=allow_extract, selected_tids=selected_tids
+    )
     return jsonify(res), (200 if res.get("ok") else 400)
 
 
@@ -776,7 +792,14 @@ def _batch_snapshot() -> dict:
     return snap
 
 
-def _eligible(row: dict, auto_extract: bool = False) -> bool:
+def _below_extract_min_size(row: dict, min_size_gb: float) -> bool:
+    if min_size_gb <= 0 or not row.get("source_link_pending"):
+        return False
+    sb = int(row.get("source_size_bytes") or 0)
+    return sb > 0 and sb < min_size_gb * (1024**3)
+
+
+def _eligible(row: dict, auto_extract: bool = False, min_size_gb: float = 0.0) -> bool:
     """是否还值得去补下载：已经是 LTX、已经**真实**提交过、或已明确无资源的跳过。
 
     模拟运行留下的 ``dry_run`` 状态不算提交过——关掉模拟之后应当还能补下，
@@ -790,6 +813,8 @@ def _eligible(row: dict, auto_extract: bool = False) -> bool:
     if row.get("download_state") == "submitted":
         return False
     if row.get("source_link_pending") and not auto_extract:
+        return False
+    if auto_extract and _below_extract_min_size(row, min_size_gb):
         return False
     return True
 
@@ -817,11 +842,16 @@ def download_batch():
 
     cfg = ltx_store.current_ltx_config()
     auto_extract = bool(cfg.get("AVDB_AUTO_EXTRACT", False))
+    try:
+        min_size_gb = float(cfg.get("AVDB_EXTRACT_MIN_SIZE_GB") or 0.0)
+    except (TypeError, ValueError):
+        min_size_gb = 0.0
     skipped = 0
     skipped_submitted = 0
     skipped_ltx = 0
     skipped_none = 0
     skipped_pending = 0
+    skipped_small = 0
     pending_count = 0
     if isinstance(raw_list, list) and raw_list:
         wanted = list(dict.fromkeys(str(x or "").strip() for x in raw_list if str(x or "").strip()))[
@@ -829,7 +859,11 @@ def download_batch():
         ]
         wanted_set = set(wanted)
         rows = {x["fanhao"]: x for x in _filter_rows("", "", "") if x["fanhao"] in wanted_set}
-        fanhaos = [x for x in wanted if rows.get(x) and _eligible(rows[x], auto_extract=auto_extract)][:MAX_BATCH]
+        fanhaos = [
+            x
+            for x in wanted
+            if rows.get(x) and _eligible(rows[x], auto_extract=auto_extract, min_size_gb=min_size_gb)
+        ][:MAX_BATCH]
         pending_count = sum(1 for x in fanhaos if rows.get(x, {}).get("source_link_pending"))
         skipped = len(wanted) - len(fanhaos)
         for x in wanted:
@@ -844,6 +878,8 @@ def download_batch():
                 skipped_none += 1
             elif row.get("source_link_pending") and not auto_extract:
                 skipped_pending += 1
+            elif auto_extract and _below_extract_min_size(row, min_size_gb):
+                skipped_small += 1
     else:
         try:
             limit = int(data.get("limit") or cfg.get("MAX_PER_RUN") or 30)
@@ -855,7 +891,7 @@ def download_batch():
             str(data.get("q") or ""),
             str(data.get("library_id") or ""),
         )
-        pool = [r for r in rows if _eligible(r, auto_extract=auto_extract)]
+        pool = [r for r in rows if _eligible(r, auto_extract=auto_extract, min_size_gb=min_size_gb)]
         chosen = pool[:limit]
         fanhaos = [r["fanhao"] for r in chosen]
         pending_count = sum(1 for r in chosen if r.get("source_link_pending"))
@@ -869,6 +905,8 @@ def download_batch():
                 skipped_none += 1
             elif r.get("source_link_pending") and not auto_extract:
                 skipped_pending += 1
+            elif auto_extract and _below_extract_min_size(r, min_size_gb):
+                skipped_small += 1
 
     if not fanhaos:
         why = []
@@ -880,6 +918,8 @@ def download_batch():
             why.append(f"{skipped_none} 个暂无资源")
         if skipped_pending:
             why.append(f"{skipped_pending} 个待提取链接（未开启自动提取）")
+        if skipped_small:
+            why.append(f"{skipped_small} 个待提取体积低于门槛 {min_size_gb:g} GB")
         tail = f"（{'、'.join(why)}）" if why else ""
         return (
             jsonify(
@@ -891,6 +931,7 @@ def download_batch():
                     "skipped_ltx": skipped_ltx,
                     "skipped_none": skipped_none,
                     "skipped_pending": skipped_pending,
+                    "skipped_small": skipped_small,
                     "pending_count": pending_count,
                 }
             ),
@@ -909,6 +950,7 @@ def download_batch():
                 "skipped_ltx": skipped_ltx,
                 "skipped_none": skipped_none,
                 "skipped_pending": skipped_pending,
+                "skipped_small": skipped_small,
                 "pending_count": pending_count,
                 "auto_extract": auto_extract,
                 "dry_run": eff_dry,

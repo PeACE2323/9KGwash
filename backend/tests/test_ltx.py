@@ -2090,7 +2090,10 @@ def section_pending_extract():
         res_q = ltx.download_by_fanhao("SNOS-284", dry_run=False, allow_extract=True)
         check(
             "O7 异步排队轮询出链并提交",
-            res_q.get("ok") is True and res_q.get("extracted") is True and res_q.get("tid") == 2841 and FAKE.count("POST", "/extract") == 1,
+            res_q.get("ok") is True
+            and res_q.get("extracted") is True
+            and res_q.get("tid") == 2841
+            and FAKE.count("POST", "/telegram-monitor/articles/284/extract") == 1,
             str(res_q),
         )
 
@@ -2343,6 +2346,341 @@ def section_stop_scan():
     )
 
 
+def section_open_api_v2():
+    print("[Q] AVDB Go 20270101-0102 开放接口、post_tid、分集下载与体积过滤")
+    old_intervals = ltx.AVDB_EXTRACT_POLL_INTERVALS
+    ltx.AVDB_EXTRACT_POLL_INTERVALS = (0, 0)
+    try:
+        # ---- Q1: 纯访问令牌搜索走 GET /api/v1/articles/torrents?num=...&include_pending=true 且仅带 X-API-Key ----
+        reset_store()
+        ltx_store.clear_state()
+        cfg_ak = base_cfg(AVDB_TOKEN="ak-plain", AVDB_USER="", AVDB_PASS="")
+        FAKE.reset()
+        FAKE.add(
+            "GET",
+            "/api/v1/articles/torrents",
+            lambda u, k: Resp(
+                200,
+                {
+                    "code": 0,
+                    "data": [
+                        {
+                            "id": 9001,
+                            "post_tid": 9001,
+                            "website": "ltx",
+                            "section": "LTX破解",
+                            "number": "OPEN-001",
+                            "size_bytes": int(6.5 * 1024**3),
+                            "download_url": "",
+                            "link_pending": True,
+                            "link_status": "pending",
+                            "link_source_key": "sk-9001",
+                        }
+                    ],
+                },
+            ),
+        )
+        rows_q1, err_q1 = ltx.avdb_search(cfg_ak, "ak-plain", "OPEN-001", {"section": ""})
+        c_q1 = FAKE.calls[-1]
+        check(
+            "Q1 纯访问令牌查询走 torrents 且仅带 X-API-Key",
+            err_q1 == ""
+            and len(rows_q1) == 1
+            and c_q1["method"] == "GET"
+            and "/api/v1/articles/torrents" in c_q1["url"]
+            and (c_q1.get("params") or {}).get("num") == "OPEN-001"
+            and (c_q1.get("params") or {}).get("include_pending") == "true"
+            and (c_q1.get("headers") or {}).get("X-API-Key") == "ak-plain"
+            and "Authorization" not in (c_q1.get("headers") or {})
+            and FAKE.count("POST", "/articles/search") == 0,
+            f"{err_q1} / {c_q1}",
+        )
+
+        # ---- Q2 & Q3 & Q4: 纯访问令牌取链走 /articles/{tid}/extract + post_tid 精准轮询 + 多文件分集完整提交 ----
+        reset_store()
+        ltx_store.clear_state()
+        cfg_ak_dl = base_cfg(
+            AVDB_TOKEN="ak-plain",
+            AVDB_USER="",
+            AVDB_PASS="",
+            AVDB_DOWNLOADER="115",
+            AVDB_SAVE_PATH="0",
+            DRY_RUN=False,
+            AVDB_AUTO_EXTRACT=True,
+            SECTIONS=["LTX破解"],
+            LIBRARIES=[lib(sections=["LTX破解"])],
+        )
+        ltx_store.save_ltx_config(cfg_ak_dl)
+        FAKE.reset()
+        post_poll_n = {"n": 0}
+        dl_tids = []
+
+        def _torrents_q2(u, k):
+            params = k.get("params") or {}
+            if "post_tid" in params:
+                assert "num" not in params and "keyword" not in params, f"post_tid 混传参数: {params}"
+                post_poll_n["n"] += 1
+                if post_poll_n["n"] == 1:
+                    return Resp(
+                        200,
+                        {"code": 0, "data": [{"id": 9001, "post_tid": 9001, "link_status": "resolving"}]},
+                    )
+                return Resp(
+                    200,
+                    {
+                        "code": 0,
+                        "data": [
+                            {"id": 9101, "post_tid": 9001, "section": "LTX破解", "size_bytes": int(4.2 * 1024**3), "link_status": "ready", "download_url": "ed2k://|file|a|1|2|/"},
+                            {"id": 9102, "post_tid": 9001, "section": "LTX破解", "size_bytes": int(3.8 * 1024**3), "link_status": "ready", "download_url": "ed2k://|file|b|1|2|/"},
+                        ],
+                    },
+                )
+            return Resp(
+                200,
+                {
+                    "code": 0,
+                    "data": [
+                        {
+                            "id": 9001,
+                            "post_tid": 9001,
+                            "section": "LTX破解",
+                            "size_bytes": int(8.0 * 1024**3),
+                            "link_pending": True,
+                            "link_status": "pending",
+                            "link_source_key": "sk-9001",
+                            "title": "OPEN-002 分集",
+                        }
+                    ],
+                },
+            )
+
+        def _dl_manual_q2(u, k):
+            dl_tids.append(int((k.get("params") or {}).get("tid") or 0))
+            return Resp(200, {"code": 0, "message": "ok"})
+
+        FAKE.add("GET", "/api/v1/articles/torrents", _torrents_q2)
+        FAKE.add(
+            "POST",
+            "/api/v1/articles/9001/extract",
+            lambda u, k: Resp(200, {"code": 0, "data": {"queued": True, "post_tid": 9001}}),
+        )
+        FAKE.add("GET", "/api/v1/articles/download/manual", _dl_manual_q2)
+
+        res_q2 = ltx.download_by_fanhao("OPEN-002", dry_run=False, allow_extract=True)
+        extract_calls = [c for c in FAKE.calls if c["method"] == "POST" and "/api/v1/articles/9001/extract" in c["url"]]
+        it_q2 = ltx_store.get_item("OPEN-002")
+        check(
+            "Q2-Q4 开放取链 + post_tid 精准轮询 + 双分集全量提交",
+            res_q2.get("ok") is True
+            and res_q2.get("extracted") is True
+            and len(extract_calls) == 1
+            and "Authorization" not in (extract_calls[0].get("headers") or {})
+            and (extract_calls[0].get("headers") or {}).get("X-API-Key") == "ak-plain"
+            and dl_tids == [9101, 9102]
+            and len(res_q2.get("parts") or []) == 2
+            and "2/2" in str(res_q2.get("note") or "")
+            and it_q2.get("source_post_tid") == 9001
+            and it_q2.get("source_file_count") == 2,
+            f"{res_q2} / dl_tids={dl_tids} / it={it_q2}",
+        )
+
+        # ---- Q5: manual 404/501 兼容 manul + raw/manual 回退 + 未填下载器指引 ----
+        FAKE.reset()
+        FAKE.add("GET", "/api/v1/articles/download/manual", lambda u, k: Resp(404, {"detail": "not found"}))
+        FAKE.add("GET", "/api/v1/articles/download/manul", lambda u, k: Resp(200, {"code": 0, "message": "ok"}))
+        ok_m1, note_m1 = ltx.avdb_submit(cfg_ak_dl, "ak-plain", 55)
+        check("Q5a manual 404 自动回退 manul 成功", ok_m1 is True and "manul" in note_m1, note_m1)
+
+        FAKE.reset()
+        FAKE.add("GET", "/api/v1/articles/download/manual", lambda u, k: Resp(500, {"message": "dl fail"}))
+        FAKE.add(
+            "POST",
+            "/api/v1/articles/download/raw/manual",
+            lambda u, k: Resp(200, {"code": 0, "message": "ok"})
+            if (k.get("json") or {}).get("magnet") == "ed2k://|file|x|1|2|/"
+            else Resp(400, {"message": "bad magnet"}),
+        )
+        ok_m2, note_m2 = ltx.avdb_submit(cfg_ak_dl, "ak-plain", 56, download_url="ed2k://|file|x|1|2|/")
+        check("Q5b manual 失败回退 raw/manual 成功", ok_m2 is True and "raw/manual" in note_m2, note_m2)
+
+        FAKE.reset()
+        FAKE.add("GET", "/api/v1/articles/download", lambda u, k: Resp(401, {"detail": "jwt required"}))
+        ok_m3, note_m3 = ltx.avdb_submit(cfg_ak, "ak-plain", 57)
+        check("Q5c 未填下载器/路径时纯令牌给出清晰指引", ok_m3 is False and "下载器" in note_m3, note_m3)
+
+        # ---- Q6: 断点续查 source_post_tid 直接拿已导出文件提交，不重复调 /extract ----
+        reset_store()
+        ltx_store.clear_state()
+        ltx_store.save_ltx_config(cfg_ak_dl)
+        ltx_store.upsert_item("OPEN-006", library_id="lib1", is_ltx=False, source_state="found", source_link_pending=True, source_post_tid=6001)
+        FAKE.reset()
+        FAKE.add(
+            "GET",
+            "/api/v1/articles/torrents",
+            lambda u, k: Resp(
+                200,
+                {
+                    "code": 0,
+                    "data": [{"id": 6101, "post_tid": 6001, "section": "LTX破解", "link_status": "ready", "download_url": "magnet:?xt=urn:btih:abc"}],
+                },
+            )
+            if (k.get("params") or {}).get("post_tid") == 6001
+            else Resp(200, {"code": 0, "data": []}),
+        )
+        FAKE.add("GET", "/api/v1/articles/download/manual", lambda u, k: Resp(200, {"code": 0, "message": "ok"}))
+        res_q6 = ltx.download_by_fanhao("OPEN-006", dry_run=False, allow_extract=True)
+        check(
+            "Q6 断点续查 source_post_tid 直接提交且不重复取链",
+            res_q6.get("ok") is True and res_q6.get("tid") == 6101 and FAKE.count("POST", "/extract") == 0,
+            f"{res_q6} / extract={FAKE.count('POST', '/extract')}",
+        )
+
+        # ---- Q7: 原帖已换成文件 ID 时自动通过 post_tid 转译新文件 ID 提交 ----
+        FAKE.reset()
+        conv_tids = []
+
+        def _dl_conv(u, k):
+            t = int((k.get("params") or {}).get("tid") or 0)
+            conv_tids.append(t)
+            if t == 7001:
+                return Resp(400, {"code": 400, "message": "原帖已换成文件 ID，请用 post_tid 查询文件 ID"})
+            return Resp(200, {"code": 0, "message": "ok"})
+
+        FAKE.add("GET", "/api/v1/articles/download/manual", _dl_conv)
+        FAKE.add(
+            "GET",
+            "/api/v1/articles/torrents",
+            lambda u, k: Resp(
+                200,
+                {
+                    "code": 0,
+                    "data": [{"id": 7101, "post_tid": 7001, "section": "LTX破解", "link_status": "ready"}],
+                },
+            ),
+        )
+        sub_q7 = ltx.submit_with_fallback(
+            cfg_ak_dl,
+            "ak-plain",
+            "OPEN-007",
+            lib(sections=["LTX破解"]),
+            [{"id": 7001, "section": "LTX破解", "link_pending": False}],
+            "LTX破解",
+        )
+        check(
+            "Q7 原帖转文件 ID 自动转译提交成功",
+            sub_q7.get("ok") is True and sub_q7.get("tid") == 7101 and conv_tids == [7001, 7101],
+            f"{sub_q7} / {conv_tids}",
+        )
+
+        # ---- Q8 & Q9: 扫描落盘体积/分集数/本地体积 + AVDB_EXTRACT_MIN_SIZE_GB 门槛过滤 ----
+        reset_store()
+        ltx_store.clear_state()
+        cfg_min = base_cfg(
+            AVDB_TOKEN="ak-plain",
+            AVDB_USER="",
+            AVDB_PASS="",
+            AVDB_DOWNLOADER="115",
+            AVDB_SAVE_PATH="0",
+            DRY_RUN=False,
+            AVDB_AUTO_EXTRACT=True,
+            AVDB_EXTRACT_MIN_SIZE_GB=5.0,
+            SECTIONS=["LTX破解"],
+            LIBRARIES=[lib(sections=["LTX破解"])],
+        )
+        ltx_store.save_ltx_config(cfg_min)
+        FAKE.reset()
+        FAKE.add(
+            "GET",
+            "/Items",
+            lambda u, k: Resp(
+                200,
+                {
+                    "Items": [
+                        {
+                            "Id": "em1",
+                            "Name": "OPEN-008",
+                            "Path": "/m/OPEN-008.mp4",
+                            "MediaSources": [{"Size": int(4.5 * 1024**3)}],
+                        }
+                    ]
+                },
+            ),
+        )
+        FAKE.add(
+            "GET",
+            "/api/v1/articles/torrents",
+            lambda u, k: Resp(
+                200,
+                {
+                    "code": 0,
+                    "data": [
+                        {
+                            "id": 8001,
+                            "post_tid": 8001,
+                            "section": "LTX破解",
+                            "announced_size_bytes": int(2.2 * 1024**3),
+                            "file_count": 2,
+                            "link_pending": True,
+                            "link_status": "pending",
+                            "link_source_key": "sk-8001",
+                        }
+                    ],
+                },
+            ),
+        )
+        FAKE.add("POST", "/api/v1/articles/8001/extract", lambda u, k: Resp(200, {"code": 0, "data": {"queued": True}}))
+        res_q8 = ltx.run_library_task("lib1", trigger="schedule", dry_run=False, mode="full", auto_submit=True)
+        it_q8 = ltx_store.get_item("OPEN-008")
+        check(
+            "Q8 落盘 AVDB 公布体积、分集数、post_tid 与本地体积",
+            it_q8.get("source_size") == "2.20 GB"
+            and it_q8.get("source_size_bytes") == int(2.2 * 1024**3)
+            and it_q8.get("source_file_count") == 2
+            and it_q8.get("source_post_tid") == 8001
+            and it_q8.get("local_size") == "4.50 GB",
+            str(it_q8),
+        )
+        check(
+            "Q9 定时自动取链低于 AVDB_EXTRACT_MIN_SIZE_GB 门槛自动跳过",
+            res_q8.get("submitted") == 0 and FAKE.count("POST", "/extract") == 0 and "低于设定门槛" in (it_q8.get("source_note") or ""),
+            f"{res_q8} / {it_q8}",
+        )
+
+        # 批量预检同样跳过过小待提取
+        client = create_app().test_client()
+        r_pre_sm = client.post("/api/ltx/download_batch", json={"fanhaos": ["OPEN-008"], "preview": True})
+        j_sm = r_pre_sm.get_json() or {}
+        check(
+            "Q9b 批量预检跳过低于体积门槛的待提取条目",
+            r_pre_sm.status_code == 400 and j_sm.get("skipped_small") == 1,
+            str(j_sm),
+        )
+
+        # ---- Q10: 前端静态结构检查 ----
+        html_txt = open(os.path.join(BASE, "app", "templates", "index.html"), encoding="utf-8").read()
+        js_txt = open(os.path.join(BASE, "app", "static", "js", "app.js"), encoding="utf-8").read()
+        check(
+            "Q10a index.html 含下载器/路径/最小体积输入框",
+            all(i in html_txt for i in ('id="ltx-avdb-downloader"', 'id="ltx-avdb-save-path"', 'id="ltx-avdb-extract-min-gb"')),
+        )
+        check(
+            "Q10b app.js 含新字段与体积/分集弹窗展示",
+            all(
+                tok in js_txt
+                for tok in (
+                    "AVDB_DOWNLOADER",
+                    "AVDB_SAVE_PATH",
+                    "AVDB_EXTRACT_MIN_SIZE_GB",
+                    "资源体积：",
+                    "本地体积：",
+                    "source_file_count",
+                )
+            ),
+        )
+    finally:
+        ltx.AVDB_EXTRACT_POLL_INTERVALS = old_intervals
+
+
 def main():
     try:
         section_a()
@@ -2361,6 +2699,7 @@ def main():
         section_n()
         section_pending_extract()
         section_stop_scan()
+        section_open_api_v2()
     finally:
         ltx.requests = _REAL_REQUESTS
         shutil.rmtree(TMP, ignore_errors=True)

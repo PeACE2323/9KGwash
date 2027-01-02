@@ -446,6 +446,25 @@ def _avdb_headers(token: str) -> dict:
     return headers
 
 
+def _avdb_api_key_headers(token: str) -> dict:
+    """开放接口（含仅 X-API-Key 入口）专用单头。"""
+    headers = {"Accept": "application/json"}
+    tok = str(token or "").strip()
+    if tok:
+        headers["X-API-Key"] = tok
+    return headers
+
+
+def _avdb_open_headers(token: str) -> dict:
+    """兼容访问令牌或 JWT 的开放接口请求头（严格单头，避免混合鉴权头干扰）。"""
+    tok = str(token or "").strip()
+    if not tok:
+        return {"Accept": "application/json"}
+    if looks_like_jwt(tok):
+        return _avdb_headers(tok)
+    return _avdb_api_key_headers(tok)
+
+
 _SECTION_TOP_ORDER = ("LTX破解", "LTXJAV", "LTX")
 
 
@@ -581,8 +600,8 @@ def avdb_sections(cfg: dict, token: str = "") -> tuple[list[dict], str]:
     if r.status_code in (401, 403):
         if not looks_like_jwt(token):
             return [], (
-                "avdb 的 /api/v1/articles/* 只认 JWT，访问令牌不够："
-                "请填 avdb 账号密码（自动登录），或浏览器登录后把 JWT 粘到 Token 框"
+                "当前为纯访问令牌模式，avdb 板块列表接口仅支持登录 JWT："
+                "可直接手动输入板块名（如 LTX破解、LTXJAV），或填写 avdb 账号密码"
             )
         return [], "avdb 凭据无效或已过期（JWT 会过期，请重新登录或填账号密码）"
     if r.status_code != 200:
@@ -597,6 +616,61 @@ def avdb_sections(cfg: dict, token: str = "") -> tuple[list[dict], str]:
     return _parse_sections_payload(payload), ""
 
 
+def avdb_post_torrents(
+    cfg: dict, token: str, post_tid: int
+) -> tuple[list[dict], str]:
+    """按原帖 ID（``post_tid``）精准查询取链进度与已导出的文件列表。
+
+    ``post_tid`` 必须单独传入，严禁与 ``num`` 或 ``keyword`` 混传。
+    """
+    base = _avdb_base(cfg)
+    ptid = _num(post_tid)
+    if not base:
+        return [], "未填写 avdb 地址"
+    if ptid <= 0:
+        return [], "无效的 post_tid"
+
+    can_relogin = bool(cfg.get("AVDB_USER") and cfg.get("AVDB_PASS"))
+    cur_token = token
+    r = None
+    for attempt in range(2):
+        try:
+            r = requests.get(
+                f"{base}/api/v1/articles/torrents",
+                params={"post_tid": ptid},
+                headers=_avdb_open_headers(cur_token),
+                timeout=TIMEOUT,
+            )
+        except Exception as e:  # noqa: BLE001
+            return [], f"查询 post_tid 失败: {e}"
+        if r.status_code in (401, 403) and attempt == 0 and can_relogin:
+            new_tok, _err = avdb_token(cfg, force_login=True)
+            if new_tok and new_tok != cur_token:
+                cur_token = new_tok
+                continue
+        break
+
+    if r is None:
+        return [], "查询 post_tid 失败"
+    if r.status_code in (401, 403):
+        return [], "avdb 凭据无效或已过期"
+    if r.status_code != 200:
+        msg = ""
+        try:
+            msg = _avdb_extract_msg(r.json())
+        except Exception:  # noqa: BLE001
+            msg = ""
+        return [], (f"torrents(post_tid) 返回 {r.status_code}: {msg}" if msg else f"torrents(post_tid) 返回 {r.status_code}")
+    try:
+        payload = r.json()
+    except Exception:  # noqa: BLE001
+        return [], "avdb 返回的不是 JSON"
+    ok_biz, biz_err = _avdb_check_payload(payload)
+    if not ok_biz:
+        return [], biz_err
+    return _as_list(payload), ""
+
+
 def avdb_search(
     cfg: dict,
     token: str,
@@ -604,10 +678,50 @@ def avdb_search(
     lib: dict | None = None,
     section: str | None = None,
 ) -> tuple[list[dict], str]:
-    """按番号搜索 avdb，返回条目列表（未在本地过滤）。"""
+    """按番号搜索 avdb，返回条目列表。
+
+    纯访问令牌优先走开放接口 ``GET /api/v1/articles/torrents?num=...&include_pending=true``；
+    若遇旧版 AVDB（404/405/501）或使用 JWT，则走 ``POST /api/v1/articles/search``。
+    """
     base = _avdb_base(cfg)
     if not base:
         return [], "未填写 avdb 地址"
+    sec = str(section if section is not None else ((lib or {}).get("section") or "")).strip()
+
+    if not looks_like_jwt(token):
+        try:
+            rt = requests.get(
+                f"{base}/api/v1/articles/torrents",
+                params={"num": number, "include_pending": "true"},
+                headers=_avdb_api_key_headers(token),
+                timeout=TIMEOUT,
+            )
+        except Exception:  # noqa: BLE001
+            rt = None
+        if rt is not None:
+            if rt.status_code in (401, 403):
+                return [], "avdb 访问令牌无效或已过期"
+            if rt.status_code == 200:
+                try:
+                    t_payload = rt.json()
+                except Exception:  # noqa: BLE001
+                    return [], "avdb 返回的不是 JSON"
+                ok_biz, biz_err = _avdb_check_payload(t_payload)
+                if not ok_biz:
+                    return [], biz_err
+                t_rows = _as_list(t_payload)
+                if sec and any(bool(_section_of(it)) for it in t_rows):
+                    sec_low = sec.lower()
+                    t_rows = [it for it in t_rows if _section_of(it).lower() == sec_low]
+                return t_rows, ""
+            if rt.status_code not in (404, 405, 501):
+                msg = ""
+                try:
+                    msg = _avdb_extract_msg(rt.json())
+                except Exception:  # noqa: BLE001
+                    msg = ""
+                return [], (f"avdb 查询返回状态码 {rt.status_code}: {msg}" if msg else f"avdb 查询返回状态码 {rt.status_code}")
+
     body = {
         "page": 1,
         "page_size": 50,
@@ -615,7 +729,6 @@ def avdb_search(
         "search_mode": "number",
         "include_resource_groups": False,
     }
-    sec = str(section if section is not None else ((lib or {}).get("section") or "")).strip()
     if sec:
         body["section"] = sec
     try:
@@ -704,6 +817,22 @@ _SIZE_KEYS = (
     "byte_size",
     "total_size",
     "totalSize",
+    "total_size_bytes",
+    "totalSizeBytes",
+    "total_size_gb",
+    "totalSizeGB",
+    "announced_size",
+    "announcedSize",
+    "announced_size_bytes",
+    "announcedSizeBytes",
+    "announced_size_gb",
+    "announcedSizeGB",
+    "jasna_size",
+    "jasnaSize",
+    "jasna_size_bytes",
+    "jasnaSizeBytes",
+    "display_size",
+    "displaySize",
     "video_size",
     "videoSize",
     "torrent_size",
@@ -869,15 +998,115 @@ def _sort_by_size_desc(items: list[dict]) -> list[dict]:
 
 
 def _is_link_pending(item: dict) -> bool:
-    """判断 avdb 搜索结果条目是否处于「待提取链接」状态（link_pending）。"""
+    """判断 avdb 搜索结果条目是否处于「待提取链接」状态（link_pending / link_status）。"""
     if not isinstance(item, dict):
         return False
+    status = _link_status_of(item)
+    if status == "ready":
+        return False
     val = _first(item, "link_pending", "linkPending", default=False)
-    if isinstance(val, bool):
+    if isinstance(val, bool) and val:
+        return True
+    if isinstance(val, str) and val.strip().lower() in ("true", "1", "yes"):
+        return True
+    if val and not isinstance(val, (bool, str)):
+        return True
+    if status in ("pending", "resolving", "failed"):
+        return True
+    return False
+
+
+def _post_tid_of(item: dict) -> int:
+    """读取条目的原帖 ID（``post_tid``）；若缺失且为待提取原帖，则回落自身 ``id/tid``。"""
+    if not isinstance(item, dict):
+        return 0
+    val = _num(_first(item, "post_tid", "postTid", default=0))
+    if val > 0:
         return val
-    if isinstance(val, str):
-        return val.strip().lower() in ("true", "1", "yes")
-    return bool(val)
+    if _is_link_pending(item):
+        return _num(_first(item, *_TID_KEYS))
+    return 0
+
+
+def _file_count_of(item: dict) -> int:
+    """读取条目的文件/分集数量；识别不到返回 0。"""
+    if not isinstance(item, dict):
+        return 0
+    for k in ("file_count", "files_count", "fileCount", "part_count", "parts_count", "total_files", "totalFiles"):
+        v = _num(_first(item, k, default=0))
+        if v > 0:
+            return v
+    rlinks = _first(item, "resource_links", "resourceLinks")
+    if isinstance(rlinks, list) and rlinks:
+        return len(rlinks)
+    return 0
+
+
+def _download_url_of(item: dict) -> str:
+    """提取条目的原始下载链接（magnet: 或 ed2k://）。"""
+    if not isinstance(item, dict):
+        return ""
+    for k in ("download_url", "downloadUrl", "magnet", "magnet_link", "link"):
+        v = _first(item, k)
+        if isinstance(v, str):
+            s = v.strip()
+            low = s.lower()
+            if low.startswith("magnet:") or low.startswith("ed2k://"):
+                return s
+    return ""
+
+
+def _item_size_bytes(item: dict) -> int:
+    """从 Emby 条目读取本地视频文件大小（字节）；识别不到返回 0。"""
+    if not isinstance(item, dict):
+        return 0
+    sources = _first(item, "MediaSources", "media_sources")
+    if isinstance(sources, list) and sources and isinstance(sources[0], dict):
+        sz = _num(_first(sources[0], "Size", "size", default=0))
+        if sz > 0:
+            return sz
+    return max(0, _num(_first(item, "Size", "size", default=0)))
+
+
+def _is_post_converted_error(err: str) -> bool:
+    """判断错误文案是否提示「原帖已换成文件 ID，请改用 post_tid 查询文件 ID」。"""
+    msg = str(err or "")
+    low = msg.lower()
+    return (
+        "post_tid" in low
+        or "文件 id" in low
+        or "文件id" in low
+        or "已换成文件" in msg
+        or "改用文件" in msg
+    )
+
+
+def _extract_min_size_skip_reason(cfg: dict, item: dict) -> str:
+    """若配置了 ``AVDB_EXTRACT_MIN_SIZE_GB`` 且待提取条目已知体积低于门槛，返回跳过说明。"""
+    try:
+        min_gb = float(cfg.get("AVDB_EXTRACT_MIN_SIZE_GB") or 0.0)
+    except (TypeError, ValueError):
+        min_gb = 0.0
+    if min_gb <= 0:
+        return ""
+    sb = _size_bytes_of(item)
+    if sb <= 0:
+        return ""
+    threshold = min_gb * (1024**3)
+    if sb < threshold:
+        return f"待提取资源体积 {_format_size(sb)} 低于设定门槛 {min_gb:g} GB，已跳过自动取链"
+    return ""
+
+
+def _avdb_source_fields(row: dict, picked_section: str = "") -> dict:
+    """提取需落盘的 AVDB 资源元信息字段（体积、分集数、原帖 ID）。"""
+    sb = _size_bytes_of(row)
+    return {
+        "source_size": _size_label_of(row),
+        "source_size_bytes": int(sb) if sb > 0 else 0,
+        "source_file_count": _file_count_of(row),
+        "source_post_tid": _post_tid_of(row),
+    }
 
 
 def _link_status_of(item: dict) -> str:
@@ -1119,11 +1348,115 @@ def avdb_library_status(cfg: dict, token: str, numbers: list[str]) -> tuple[dict
     return out, ""
 
 
-def avdb_submit(cfg: dict, token: str, tid: int) -> tuple[bool, str]:
-    """提交一个下载任务。先试 ``GET /articles/download?tid=``，失败再走 link 接口。"""
+def _avdb_submit_manual(
+    cfg: dict, token: str, tid: int, download_url: str = ""
+) -> tuple[bool, str]:
+    """纯访问令牌模式下调用开放手动下载接口（优先 ``manual``，兼容旧 ``manul``，失败回退 ``raw/manual``）。"""
+    base = _avdb_base(cfg)
+    dl = str(cfg.get("AVDB_DOWNLOADER") or "").strip()
+    save_path = str(cfg.get("AVDB_SAVE_PATH") or "").strip()
+    headers = _avdb_api_key_headers(token)
+    first_err = ""
+
+    for suffix in ("manual", "manul"):
+        try:
+            r = requests.get(
+                f"{base}/api/v1/articles/download/{suffix}",
+                params={"tid": tid, "downloader": dl, "save_path": save_path},
+                headers=headers,
+                timeout=TIMEOUT,
+            )
+        except Exception as e:  # noqa: BLE001
+            first_err = f"download/{suffix} 异常: {e}"
+            break
+        if r.status_code in (404, 405, 501) and suffix == "manual":
+            first_err = f"download/{suffix} 返回 {r.status_code}"
+            continue
+        if r.status_code == 200:
+            payload = None
+            try:
+                payload = r.json()
+            except Exception:  # noqa: BLE001
+                payload = None
+            if payload is None:
+                return True, f"已提交（download/{suffix}）"
+            ok_biz, biz_err = _avdb_check_payload(payload)
+            if ok_biz:
+                return True, f"已提交（download/{suffix}）"
+            first_err = biz_err
+            break
+        msg = ""
+        try:
+            msg = _avdb_extract_msg(r.json())
+        except Exception:  # noqa: BLE001
+            msg = ""
+        first_err = (
+            f"download/{suffix} 返回 {r.status_code}: {msg}"
+            if msg
+            else f"download/{suffix} 返回 {r.status_code}"
+        )
+        break
+
+    if download_url and not _is_post_converted_error(first_err):
+        for suffix in ("manual", "manul"):
+            try:
+                r2 = requests.post(
+                    f"{base}/api/v1/articles/download/raw/{suffix}",
+                    json={"magnet": download_url, "downloader": dl, "save_path": save_path},
+                    headers=headers,
+                    timeout=TIMEOUT,
+                )
+            except Exception as e:  # noqa: BLE001
+                link_err = f"download/raw/{suffix} 异常: {e}"
+                return False, f"{first_err}（raw 回退失败: {link_err}）" if first_err else link_err
+            if r2.status_code in (404, 405, 501) and suffix == "manual":
+                continue
+            if r2.status_code == 200:
+                p2 = None
+                try:
+                    p2 = r2.json()
+                except Exception:  # noqa: BLE001
+                    p2 = None
+                if p2 is None:
+                    return True, f"已提交（download/raw/{suffix}）"
+                ok_raw, raw_err = _avdb_check_payload(p2)
+                if ok_raw:
+                    return True, f"已提交（download/raw/{suffix}）"
+                return False, f"{first_err}（raw 回退失败: {raw_err}）" if first_err else raw_err
+            msg2 = ""
+            try:
+                msg2 = _avdb_extract_msg(r2.json())
+            except Exception:  # noqa: BLE001
+                msg2 = ""
+            link_err = (
+                f"download/raw/{suffix} 返回 {r2.status_code}: {msg2}"
+                if msg2
+                else f"download/raw/{suffix} 返回 {r2.status_code}"
+            )
+            return False, f"{first_err}（raw 回退失败: {link_err}）" if first_err else link_err
+
+    return False, first_err or "手动下载提交失败"
+
+
+def avdb_submit(
+    cfg: dict, token: str, tid: int, *, download_url: str = ""
+) -> tuple[bool, str]:
+    """提交一个下载任务。
+
+    - 纯访问令牌且已配置 ``AVDB_DOWNLOADER`` + ``AVDB_SAVE_PATH``：走开放接口 ``download/manual``（兼容 ``manul`` 与 ``raw/manual``）；
+    - 其他情况：走 ``GET /articles/download?tid=``，失败再走 magnets + ``download/link``。
+    """
     base = _avdb_base(cfg)
     if not base or not tid:
         return False, "缺少 tid"
+
+    is_api_key = not looks_like_jwt(token)
+    has_manual_target = bool(
+        str(cfg.get("AVDB_DOWNLOADER") or "").strip()
+        and str(cfg.get("AVDB_SAVE_PATH") or "").strip()
+    )
+    if is_api_key and has_manual_target:
+        return _avdb_submit_manual(cfg, token, tid, download_url=download_url)
 
     try:
         r = requests.get(
@@ -1144,6 +1477,12 @@ def avdb_submit(cfg: dict, token: str, tid: int) -> tuple[bool, str]:
             if ok_biz:
                 return True, "已提交（download）"
             first_err = biz_err
+        elif r.status_code in (401, 403) and is_api_key:
+            first_err = (
+                "纯访问令牌下载需在连接设置中填写 avdb 下载器与保存路径"
+                "（或填写 avdb 账号密码以按 AVDB 规则自动下载）"
+            )
+            return False, first_err
         else:
             msg = ""
             try:
@@ -1154,22 +1493,26 @@ def avdb_submit(cfg: dict, token: str, tid: int) -> tuple[bool, str]:
     except Exception as e:  # noqa: BLE001
         first_err = f"download 异常: {e}"
 
+    if _is_post_converted_error(first_err):
+        return False, first_err
+
     # 兜底：先取磁力链，再用 link 接口提交
-    magnet = ""
-    try:
-        r2 = requests.post(
-            f"{base}/api/v1/articles/magnets",
-            json={"tids": [tid], "include_resource_groups": False},
-            headers=_avdb_headers(token),
-            timeout=TIMEOUT,
-        )
-        if r2.status_code == 200:
-            p2 = r2.json()
-            ok_m, _ = _avdb_check_payload(p2)
-            if ok_m:
-                magnet = _extract_magnet(p2)
-    except Exception:  # noqa: BLE001
-        pass
+    magnet = download_url or ""
+    if not magnet:
+        try:
+            r2 = requests.post(
+                f"{base}/api/v1/articles/magnets",
+                json={"tids": [tid], "include_resource_groups": False},
+                headers=_avdb_headers(token),
+                timeout=TIMEOUT,
+            )
+            if r2.status_code == 200:
+                p2 = r2.json()
+                ok_m, _ = _avdb_check_payload(p2)
+                if ok_m:
+                    magnet = _extract_magnet(p2)
+        except Exception:  # noqa: BLE001
+            pass
     if not magnet:
         return False, first_err
 
@@ -1208,70 +1551,101 @@ def avdb_submit(cfg: dict, token: str, tid: int) -> tuple[bool, str]:
         return False, link_err
 
 
-def avdb_extract_link(
+def _avdb_extract_link_detail(
     cfg: dict, token: str, tid: int, source_key: str, retry: bool = False
-) -> tuple[bool, bool, str]:
-    """触发 Avdb 为待提取条目取链（``POST /api/v1/telegram-monitor/articles/{tid}/extract``）。
+) -> tuple[bool, bool, int, str]:
+    """触发 Avdb 为待提取条目取链，返回 ``(ok, queued, post_tid, error)``。
 
-    返回 ``(ok, queued, error)``：``queued=False`` 表示即时出链，``queued=True`` 表示已入队等待 TG 机器人回复。
+    纯访问令牌优先走开放接口 ``POST /api/v1/articles/{tid}/extract``（严格仅带 ``X-API-Key``）；
+    遇旧版 AVDB（404/405/501）或使用 JWT 时走 ``POST /api/v1/telegram-monitor/articles/{tid}/extract``。
     """
     base = _avdb_base(cfg)
     src_key = str(source_key or "").strip()
     if not base:
-        return False, False, "未填写 avdb 地址"
+        return False, False, 0, "未填写 avdb 地址"
     if not tid or not src_key:
-        return False, False, "缺少 tid 或 link_source_key，无法触发提取"
+        return False, False, 0, "缺少 tid 或 link_source_key，无法触发提取"
 
-    can_relogin = bool(cfg.get("AVDB_USER") and cfg.get("AVDB_PASS"))
+    body = {"confirmed": True, "source_key": src_key, "retry": bool(retry)}
     cur_token = token
     r = None
-    for attempt in range(2):
+
+    if not looks_like_jwt(cur_token):
         try:
-            r = requests.post(
-                f"{base}/api/v1/telegram-monitor/articles/{tid}/extract",
-                json={"confirmed": True, "source_key": src_key, "retry": bool(retry)},
-                headers=_avdb_headers(cur_token),
+            ro = requests.post(
+                f"{base}/api/v1/articles/{tid}/extract",
+                json=body,
+                headers=_avdb_api_key_headers(cur_token),
                 timeout=TIMEOUT,
             )
         except Exception as e:  # noqa: BLE001
-            return False, False, f"触发提取链接异常: {e}"
-        if r.status_code in (401, 403) and attempt == 0 and can_relogin:
-            new_tok, _err = avdb_token(cfg, force_login=True)
-            if new_tok and new_tok != cur_token:
-                cur_token = new_tok
-                continue
-        break
+            return False, False, 0, f"触发提取链接异常: {e}"
+        if ro.status_code not in (404, 405, 501):
+            r = ro
 
     if r is None:
-        return False, False, "触发提取链接失败"
+        can_relogin = bool(cfg.get("AVDB_USER") and cfg.get("AVDB_PASS"))
+        for attempt in range(2):
+            try:
+                r = requests.post(
+                    f"{base}/api/v1/telegram-monitor/articles/{tid}/extract",
+                    json=body,
+                    headers=_avdb_headers(cur_token),
+                    timeout=TIMEOUT,
+                )
+            except Exception as e:  # noqa: BLE001
+                return False, False, 0, f"触发提取链接异常: {e}"
+            if r.status_code in (401, 403) and attempt == 0 and can_relogin:
+                new_tok, _err = avdb_token(cfg, force_login=True)
+                if new_tok and new_tok != cur_token:
+                    cur_token = new_tok
+                    continue
+            break
+
+    if r is None:
+        return False, False, 0, "触发提取链接失败"
     if r.status_code in (401, 403):
         if not looks_like_jwt(cur_token):
-            return False, False, (
-                "avdb 的提取链接接口只认 JWT，访问令牌不够："
-                "请填 avdb 账号密码（自动登录），或浏览器登录后把 JWT 粘到 Token 框"
+            return False, False, 0, (
+                "avdb 的提取链接接口未接受当前访问令牌："
+                "请确认 AVDB 已升级至 20270101-1846+ 且令牌有效，或改填 avdb 账号密码"
             )
-        return False, False, "avdb 凭据无效或已过期（JWT 会过期，请重新登录或填账号密码）"
+        return False, False, 0, "avdb 凭据无效或已过期（JWT 会过期，请重新登录或填账号密码）"
     if r.status_code != 200:
         msg = ""
         try:
             msg = _avdb_extract_msg(r.json())
         except Exception:  # noqa: BLE001
             msg = ""
-        return False, False, (f"extract 返回 {r.status_code}: {msg}" if msg else f"extract 返回 {r.status_code}")
+        return False, False, 0, (f"extract 返回 {r.status_code}: {msg}" if msg else f"extract 返回 {r.status_code}")
 
     try:
         payload = r.json()
     except Exception:  # noqa: BLE001
-        return False, False, "avdb 提取链接接口返回的不是 JSON"
+        return False, False, 0, "avdb 提取链接接口返回的不是 JSON"
     ok_biz, biz_err = _avdb_check_payload(payload)
     if not ok_biz:
-        return False, False, biz_err
+        return False, False, 0, biz_err
 
     data = _first(payload, "data", default=payload)
     queued = True
+    post_tid = tid
     if isinstance(data, dict):
         queued = bool(_first(data, "queued", default=True))
-    return True, queued, ""
+        pt = _num(_first(data, "post_tid", "postTid", default=0))
+        if pt > 0:
+            post_tid = pt
+    return True, queued, post_tid, ""
+
+
+def avdb_extract_link(
+    cfg: dict, token: str, tid: int, source_key: str, retry: bool = False
+) -> tuple[bool, bool, str]:
+    """触发 Avdb 为待提取条目取链，返回 ``(ok, queued, error)``。"""
+    ok, queued, _post_tid, err = _avdb_extract_link_detail(
+        cfg, token, tid, source_key, retry=retry
+    )
+    return ok, queued, err
 
 
 def avdb_extract_and_wait(
@@ -1285,12 +1659,13 @@ def avdb_extract_and_wait(
 ) -> tuple[list[dict], str, str, dict]:
     """为单个待提取条目触发取链并按退避策略轮询重查，直到出链、失败或超时。
 
+    优先使用 ``GET /api/v1/articles/torrents?post_tid=...`` 精准查进度与全部导出分集；
+    若遇旧版 AVDB 或返回空列表，自动回退按番号 ``search_and_pick()`` 轮询。
     返回 ``(ready_rows, picked_section, error, meta)``。
     若原状态已是 ``resolving``，严禁重复调用 ``/extract``（防止重复扣费），直接进入轮询等待。
-    当 ``retry_on_attempted=True`` 且首次请求为 ``retry=False`` 返回「已尝试取链」时，
-    自动携带 ``retry=True`` 重试一次，并对重试后的前几轮旧 ``failed`` 状态给予宽限防误杀。
     """
     tid = _num(_first(pending_row, *_TID_KEYS))
+    post_tid = _post_tid_of(pending_row) or tid
     source_key = _link_source_key_of(pending_row)
     status = _link_status_of(pending_row)
     use_retry = status == "failed"
@@ -1299,9 +1674,9 @@ def avdb_extract_and_wait(
         queued = True
         extracted = False
         intervals = tuple(AVDB_EXTRACT_POLL_INTERVALS)
-        logger.info(f"   [-] ⏳ [提取中] {key} (tid={tid}) Avdb 已在取链中，直接轮询等待回复（不重复触发）")
+        logger.info(f"   [-] ⏳ [提取中] {key} (tid={tid}, post_tid={post_tid}) Avdb 已在取链中，直接轮询等待回复（不重复触发）")
     else:
-        ok, queued, err = avdb_extract_link(
+        ok, queued, ret_post_tid, err = _avdb_extract_link_detail(
             cfg, token, tid, source_key, retry=use_retry
         )
         if not ok:
@@ -1309,19 +1684,21 @@ def avdb_extract_and_wait(
                 [],
                 "",
                 err,
-                {"extracted": False, "queued": False, "status": "error", "tid": tid},
+                {"extracted": False, "queued": False, "status": "error", "tid": tid, "post_tid": post_tid},
             )
+        if ret_post_tid > 0:
+            post_tid = ret_post_tid
         extracted = True
         if queued:
             intervals = tuple(AVDB_EXTRACT_POLL_INTERVALS)
             logger.info(
-                f"   [-] ⏳ [提取排队] {key} (tid={tid}, status={status or 'pending'}, retry={use_retry}) "
+                f"   [-] ⏳ [提取排队] {key} (tid={tid}, post_tid={post_tid}, status={status or 'pending'}, retry={use_retry}) "
                 f"已加入 Avdb 提取队列，开始轮询等待出链"
             )
         else:
             intervals = (0.0,) + tuple(AVDB_EXTRACT_POLL_INTERVALS[:2])
             logger.info(
-                f"   [-] 🔗 [即时提取] {key} (tid={tid}, status={status or 'pending'}, retry={use_retry}) "
+                f"   [-] 🔗 [即时提取] {key} (tid={tid}, post_tid={post_tid}, status={status or 'pending'}, retry={use_retry}) "
                 f"Avdb 已取得链接，刷新检索结果"
             )
 
@@ -1336,6 +1713,61 @@ def avdb_extract_and_wait(
         for poll_idx, wait_s in enumerate(poll_intervals):
             if wait_s > 0:
                 time.sleep(wait_s)
+
+            # 1) 优先按 post_tid 精准查进度与已导出的分集文件
+            if post_tid > 0:
+                p_rows, p_err = avdb_post_torrents(cfg, token, post_tid)
+                if not p_err and p_rows:
+                    p_ready = _sort_by_size_desc([r for r in p_rows if not _is_link_pending(r)])
+                    if p_ready:
+                        p_sec = _section_of(p_ready[0]) or _section_of(pending_row)
+                        return (
+                            p_ready,
+                            p_sec,
+                            "",
+                            {
+                                "extracted": extracted,
+                                "queued": is_queued,
+                                "status": "ready",
+                                "tid": tid,
+                                "post_tid": post_tid,
+                                "from_post_tid": True,
+                            },
+                        )
+                    p_failed = None
+                    for r in p_rows:
+                        if _link_status_of(r) == "failed":
+                            p_failed = r
+                            break
+                    if p_failed is not None:
+                        err_msg = _link_error_of(p_failed) or "Avdb 提取链接失败"
+                        if (
+                            not seen_non_failed
+                            and prev_error
+                            and err_msg == prev_error
+                            and poll_idx < stale_grace
+                        ):
+                            logger.info(
+                                f"   [-] ⏳ [等待刷新] {key} (post_tid={post_tid}) 重试后仍读到旧 failed 状态，继续等待队列更新"
+                            )
+                            continue
+                        return (
+                            [],
+                            _section_of(p_failed) or _section_of(pending_row),
+                            err_msg,
+                            {
+                                "extracted": extracted,
+                                "queued": is_queued,
+                                "status": "failed",
+                                "tid": tid,
+                                "post_tid": post_tid,
+                                "from_post_tid": True,
+                            },
+                        )
+                    seen_non_failed = True
+                    continue
+
+            # 2) 旧版 AVDB 或 post_tid 暂无可见条目时，回退按番号重搜
             rows, picked_sec, s_err = search_and_pick(cfg, token, key, lib)
             if s_err:
                 continue
@@ -1345,9 +1777,15 @@ def avdb_extract_and_wait(
                     ready_rows,
                     picked_sec,
                     "",
-                    {"extracted": extracted, "queued": is_queued, "status": "ready", "tid": tid},
+                    {
+                        "extracted": extracted,
+                        "queued": is_queued,
+                        "status": "ready",
+                        "tid": tid,
+                        "post_tid": post_tid,
+                        "from_post_tid": False,
+                    },
                 )
-            # 检查对应待提取条目是否已明确转为 failed
             for r in rows:
                 if not _is_link_pending(r):
                     continue
@@ -1371,7 +1809,14 @@ def avdb_extract_and_wait(
                             [],
                             picked_sec,
                             err_msg,
-                            {"extracted": extracted, "queued": is_queued, "status": "failed", "tid": tid},
+                            {
+                                "extracted": extracted,
+                                "queued": is_queued,
+                                "status": "failed",
+                                "tid": tid,
+                                "post_tid": post_tid,
+                                "from_post_tid": False,
+                            },
                         )
                     seen_non_failed = True
                     break
@@ -1380,7 +1825,13 @@ def avdb_extract_and_wait(
             [],
             "",
             "已触发 Avdb 提取链接，正在等待 TG 机器人回复，请稍后重试下载",
-            {"extracted": extracted, "queued": True, "status": "resolving", "tid": tid},
+            {
+                "extracted": extracted,
+                "queued": True,
+                "status": "resolving",
+                "tid": tid,
+                "post_tid": post_tid,
+            },
         )
 
     res_rows, res_sec, res_err, res_meta = _poll_once(
@@ -1400,14 +1851,18 @@ def avdb_extract_and_wait(
         logger.info(
             f"   [-] 🔁 [重试提取] {key} (tid={tid}) Avdb 提示此前已尝试取链，携带 retry=True 重试一次"
         )
-        ok2, queued2, err2 = avdb_extract_link(cfg, token, tid, source_key, retry=True)
+        ok2, queued2, ret_pt2, err2 = _avdb_extract_link_detail(
+            cfg, token, tid, source_key, retry=True
+        )
         if not ok2:
             return (
                 [],
                 "",
                 err2,
-                {"extracted": extracted, "queued": False, "status": "error", "tid": tid},
+                {"extracted": extracted, "queued": False, "status": "error", "tid": tid, "post_tid": post_tid},
             )
+        if ret_pt2 > 0:
+            post_tid = ret_pt2
         extracted = True
         intervals2 = (
             tuple(AVDB_EXTRACT_POLL_INTERVALS)
@@ -1435,32 +1890,159 @@ def submit_with_fallback(
     picked_section: str = "",
     allow_extract: bool = False,
     retry_on_attempted: bool = False,
+    selected_tids: list[int] | None = None,
 ) -> dict:
     """按「现成链接优先 → 板块优先级 → 同板块体积从大到小」逐个尝试提交下载。
 
-    若全部现成链接均失败或不存在，且存在 ``link_pending`` 候选：
-    - ``allow_extract=False``：绝不调 ``/extract`` 或 ``/download``，直接返回 ``needs_extract_confirm=True``；
-    - ``allow_extract=True``：优先对首个待提取候选调用 ``avdb_extract_and_wait()``，出链后再提交下载。
+    支持：
+    - 同一 ``post_tid`` 拆出的多个分集文件自动一并提交（可由 ``selected_tids`` 指定子集）；
+    - 原帖已换成文件 ID 时自动通过 ``post_tid`` 查询最新文件 ID 并提交；
+    - 全部现成链接失败或不存在且存在 ``link_pending`` 候选时，按 ``allow_extract`` 分流。
     """
     tried_tids: set[int] = set()
-    tried: list[dict] = []
     failures: list[dict] = []
+    tried: list[dict] = []
     attempt_idx = 0
     total_seen = len(rows)
     rows_have_section = any(bool(_section_of(r)) for r in rows)
     ready_rows = [r for r in rows if not _is_link_pending(r)]
     pending_rows = [r for r in rows if _is_link_pending(r)]
+    wanted_tids = {int(t) for t in (selected_tids or []) if _num(t) > 0}
 
-    def _try_rows(cand_rows: list[dict], fallback_sec: str, extracted_flag: bool = False) -> dict | None:
+    def _submit_episode_group(
+        group_rows: list[dict], fallback_sec: str, extracted_flag: bool, group_post_tid: int
+    ) -> dict | None:
         nonlocal attempt_idx
-        for row in cand_rows:
-            if _is_link_pending(row):
+        targets = [r for r in group_rows if not _is_link_pending(r) and _num(_first(r, *_TID_KEYS)) > 0]
+        if wanted_tids:
+            picked = [r for r in targets if _num(_first(r, *_TID_KEYS)) in wanted_tids]
+            if picked:
+                targets = picked
+        if not targets:
+            return None
+
+        # 按 tid 去重保留顺序
+        dedup_targets: list[dict] = []
+        seen_local: set[int] = set()
+        for r in targets:
+            t_id = _num(_first(r, *_TID_KEYS))
+            if t_id in seen_local or t_id in tried_tids:
                 continue
+            seen_local.add(t_id)
+            dedup_targets.append(r)
+        if not dedup_targets:
+            return None
+
+        parts: list[dict] = []
+        ok_parts = 0
+        fail_parts = 0
+        for p_row in dedup_targets:
+            f_tid = _num(_first(p_row, *_TID_KEYS))
+            f_title = str(_first(p_row, "title", "name", default="") or "")
+            f_sec = _section_of(p_row) or fallback_sec
+            f_size = _size_label_of(p_row)
+            f_url = _download_url_of(p_row)
+            tried_tids.add(f_tid)
+            if attempt_idx > 0 and AVDB_GAP > 0:
+                time.sleep(AVDB_GAP)
+            attempt_idx += 1
+            p_ok, p_note = avdb_submit(cfg, token, f_tid, download_url=f_url)
+            parts.append(
+                {
+                    "tid": f_tid,
+                    "title": f_title,
+                    "size": f_size,
+                    "ok": p_ok,
+                    "note": p_note if p_ok else "",
+                    "error": "" if p_ok else p_note,
+                }
+            )
+            tried.append(
+                {
+                    "tid": f_tid,
+                    "section": f_sec,
+                    "size": f_size,
+                    "ok": p_ok,
+                    "note": p_note if p_ok else "",
+                    "error": "" if p_ok else p_note,
+                }
+            )
+            if p_ok:
+                ok_parts += 1
+            else:
+                fail_parts += 1
+
+        first_row = dedup_targets[0]
+        sec0 = _section_of(first_row) or fallback_sec
+        site0 = sec0 or _site_of(first_row)
+        total_group = len(dedup_targets)
+        if ok_parts > 0:
+            ok_first = next((p for p in parts if p["ok"]), parts[0])
+            if total_group > 1:
+                if fail_parts == 0:
+                    note = f"已提交全部分集（{ok_parts}/{total_group}）"
+                else:
+                    note = f"已提交部分分集（{ok_parts}/{total_group}，失败 {fail_parts}）"
+            else:
+                note = ok_first.get("note") or "已提交"
+            if extracted_flag:
+                note = f"{note}（已提取链接）"
+            return {
+                "ok": True,
+                "tid": ok_first["tid"],
+                "post_tid": group_post_tid,
+                "title": ok_first["title"] or str(_first(first_row, "title", "name", default="") or ""),
+                "section": sec0,
+                "site": site0,
+                "size": _size_label_of(first_row),
+                "size_bytes": max(0, int(_size_bytes_of(first_row))),
+                "file_count": total_group,
+                "parts": parts,
+                "note": note,
+                "error": "",
+                "fallback": len(failures) > 0,
+                "extracted": extracted_flag,
+                "link_pending": False,
+                "link_status": "",
+                "needs_extract_confirm": False,
+                "tried": tried,
+                "count": total_seen,
+            }
+
+        err_join = "；".join(f"tid={p['tid']}: {p['error']}" for p in parts if p.get("error"))
+        label = _cand_label(sec0, _size_label_of(first_row), _num(_first(first_row, *_TID_KEYS)))
+        failures.append(
+            {"tid": _num(_first(first_row, *_TID_KEYS)), "section": sec0, "size": _size_label_of(first_row), "label": label, "error": err_join or "分集提交失败"}
+        )
+        return None
+
+    def _try_rows(
+        cand_rows: list[dict],
+        fallback_sec: str,
+        extracted_flag: bool = False,
+        from_post_tid: bool = False,
+        group_post_tid: int = 0,
+    ) -> dict | None:
+        nonlocal attempt_idx
+        ready_cands = [r for r in cand_rows if not _is_link_pending(r)]
+        if not ready_cands:
+            return None
+
+        # 情况 1：明确来自同一 post_tid 的多文件分集，整组提交
+        if from_post_tid and len(ready_cands) > 1:
+            return _submit_episode_group(
+                ready_cands, fallback_sec, extracted_flag, group_post_tid or _post_tid_of(ready_cands[0])
+            )
+
+        for row in ready_cands:
             tid = _num(_first(row, *_TID_KEYS))
             title = str(_first(row, "title", "name", default="") or "")
             sec = _section_of(row) or fallback_sec
             site = sec or _site_of(row)
             size_label = _size_label_of(row)
+            size_b = _size_bytes_of(row)
+            f_url = _download_url_of(row)
+            r_post_tid = _post_tid_of(row)
             label = _cand_label(sec, size_label, tid)
             if not tid:
                 if failures:
@@ -1471,6 +2053,21 @@ def submit_with_fallback(
                 continue
             if tid in tried_tids:
                 continue
+
+            # 若同 post_tid 下存在多个不同 tid 的现成文件，视为分集组一并提交
+            if r_post_tid > 0:
+                siblings = [
+                    x
+                    for x in ready_cands
+                    if _post_tid_of(x) == r_post_tid and _num(_first(x, *_TID_KEYS)) > 0
+                ]
+                distinct_tids = {_num(_first(x, *_TID_KEYS)) for x in siblings}
+                if len(distinct_tids) > 1:
+                    hit_grp = _submit_episode_group(siblings, fallback_sec, extracted_flag, r_post_tid)
+                    if hit_grp is not None:
+                        return hit_grp
+                    continue
+
             tried_tids.add(tid)
             if failures:
                 prev = failures[-1]
@@ -1480,7 +2077,25 @@ def submit_with_fallback(
             if attempt_idx > 0 and AVDB_GAP > 0:
                 time.sleep(AVDB_GAP)
             attempt_idx += 1
-            ok, submit_note = avdb_submit(cfg, token, tid)
+            ok, submit_note = avdb_submit(cfg, token, tid, download_url=f_url)
+
+            # 原帖已换成文件 ID 时，自动通过 post_tid 转译并接续提交
+            if not ok and _is_post_converted_error(submit_note):
+                lookup_pt = r_post_tid or tid
+                p_rows, p_err = avdb_post_torrents(cfg, token, lookup_pt)
+                if not p_err and p_rows:
+                    p_ready = _sort_by_size_desc(
+                        [x for x in p_rows if not _is_link_pending(x) and _num(_first(x, *_TID_KEYS)) != tid]
+                    )
+                    if p_ready:
+                        logger.info(
+                            f"   [-] 🔀 [原帖转译] {key} 原帖 tid={tid} 已拆出 {len(p_ready)} 个文件 ID，自动改用新文件 ID 提交"
+                        )
+                        hit_conv = _submit_episode_group(p_ready, sec, extracted_flag, lookup_pt)
+                        if hit_conv is not None:
+                            return hit_conv
+                        continue
+
             if ok:
                 tried.append({"tid": tid, "section": sec, "size": size_label, "ok": True, "note": submit_note})
                 is_fallback = len(failures) > 0
@@ -1498,10 +2113,14 @@ def submit_with_fallback(
                 return {
                     "ok": True,
                     "tid": tid,
+                    "post_tid": r_post_tid,
                     "title": title,
                     "section": sec,
                     "site": site,
                     "size": size_label,
+                    "size_bytes": max(0, int(size_b)) if size_b > 0 else 0,
+                    "file_count": 1,
+                    "parts": [{"tid": tid, "title": title, "size": size_label, "ok": True, "note": submit_note, "error": ""}],
                     "note": note,
                     "error": "",
                     "fallback": is_fallback,
@@ -1561,6 +2180,7 @@ def submit_with_fallback(
     if pending_rows:
         target = pending_rows[0]
         p_tid = _num(_first(target, *_TID_KEYS))
+        p_post_tid = _post_tid_of(target) or p_tid
         p_title = str(_first(target, "title", "name", default="") or "")
         p_sec = _section_of(target) or picked_section
         p_site = p_sec or _site_of(target)
@@ -1570,6 +2190,7 @@ def submit_with_fallback(
             return {
                 "ok": False,
                 "tid": p_tid,
+                "post_tid": p_post_tid,
                 "title": p_title,
                 "section": p_sec,
                 "site": p_site,
@@ -1587,8 +2208,15 @@ def submit_with_fallback(
         ext_rows, ext_sec, ext_err, ext_meta = avdb_extract_and_wait(
             cfg, token, key, lib, target, retry_on_attempted=retry_on_attempted
         )
+        res_post_tid = _num(ext_meta.get("post_tid")) or p_post_tid
         if ext_rows:
-            hit = _try_rows(ext_rows, ext_sec or p_sec, extracted_flag=True)
+            hit = _try_rows(
+                ext_rows,
+                ext_sec or p_sec,
+                extracted_flag=True,
+                from_post_tid=bool(ext_meta.get("from_post_tid")),
+                group_post_tid=res_post_tid,
+            )
             if hit is not None:
                 return hit
             if failures:
@@ -1598,6 +2226,7 @@ def submit_with_fallback(
             return {
                 "ok": False,
                 "tid": p_tid,
+                "post_tid": res_post_tid,
                 "title": p_title,
                 "section": ext_sec or p_sec,
                 "site": p_site,
@@ -1615,6 +2244,7 @@ def submit_with_fallback(
         return {
             "ok": False,
             "tid": p_tid,
+            "post_tid": res_post_tid,
             "title": p_title,
             "section": ext_sec or p_sec,
             "site": p_site,
@@ -1631,6 +2261,7 @@ def submit_with_fallback(
 
     # 全部候选与板块均提交失败
     tid0 = _num(_first(rows[0], *_TID_KEYS)) if rows else 0
+    post_tid0 = _post_tid_of(rows[0]) if rows else 0
     title0 = str(_first(rows[0], "title", "name", default="") or "") if rows else ""
     sec0 = (picked_section or _section_of(rows[0])) if rows else ""
     site0 = (sec0 or _site_of(rows[0])) if rows else ""
@@ -1645,6 +2276,7 @@ def submit_with_fallback(
     return {
         "ok": False,
         "tid": tid0,
+        "post_tid": post_tid0,
         "title": title0,
         "section": sec0,
         "site": site0,
@@ -1696,6 +2328,7 @@ def judge_item(cfg: dict, lib: dict, item: dict, status_map: dict | None = None)
         if hit:
             hits.append(f"avdb:{hit}")
 
+    local_size_bytes = _item_size_bytes(item)
     return {
         "key": key,
         "kind": kind,
@@ -1705,6 +2338,8 @@ def judge_item(cfg: dict, lib: dict, item: dict, status_map: dict | None = None)
         "tags": tags,
         "is_ltx": bool(hits),
         "hits": hits,
+        "local_size_bytes": local_size_bytes,
+        "local_size": _format_size(local_size_bytes),
     }
 
 
@@ -1963,7 +2598,10 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
             chunk = keys[i : i + 100]
             got, st_err = avdb_library_status(cfg, token, chunk)
             if st_err:
-                logger.warning(f"🧩 [LTX] avdb 来源反查失败（已降级为只靠路径/标签）: {st_err}")
+                if not looks_like_jwt(token) and ("401" in st_err or "403" in st_err):
+                    logger.info("🧩 [LTX] 当前为纯访问令牌模式，跳过 L3 avdb 来源反查（仅使用路径/标签判定）。")
+                else:
+                    logger.warning(f"🧩 [LTX] avdb 来源反查失败（已降级为只靠路径/标签）: {st_err}")
                 break
             status_map.update(got)
             if _sleep_or_stop(AVDB_GAP):
@@ -1994,6 +2632,8 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
                     judge_hits=info["hits"],
                     tags=info["tags"][:12],
                     cover_sig=_cover_sig(it),
+                    local_size=info.get("local_size") or "",
+                    local_size_bytes=int(info.get("local_size_bytes") or 0),
                 )
             if idx % 25 == 0 or idx == len(items):
                 already_n = sum(1 for j in judged if j["is_ltx"])
@@ -2297,6 +2937,7 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
         all_pending = all(_is_link_pending(r) for r in rows)
         pending_status = _link_status_of(rows[0]) if all_pending else ""
         pending_note = _pending_summary(rows[0]) if all_pending else ""
+        src_meta = _avdb_source_fields(rows[0], picked_section)
         ltx_store.upsert_item(
             key,
             source_state="found",
@@ -2309,6 +2950,7 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
             source_link_pending=all_pending,
             source_link_status=pending_status,
             source_note=pending_note,
+            **src_meta,
         )
         if len(rows) > 1:
             logger.info(
@@ -2331,6 +2973,13 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
             logger.info(f"   [-] ⏭️ [跳过待提取] {key} {pending_note}")
             details.append({"fanhao": key, "title": cand["title"], "state": "跳过待提取链接", "note": pending_note})
             continue
+        if all_pending and allow_extract:
+            min_skip = _extract_min_size_skip_reason(cfg, rows[0])
+            if min_skip:
+                logger.info(f"   [-] ⏭️ [体积过滤] {key} {min_skip}")
+                ltx_store.upsert_item(key, source_note=min_skip)
+                details.append({"fanhao": key, "title": cand["title"], "state": "跳过待提取（体积偏小）", "note": min_skip})
+                continue
         if dry_run:
             if all_pending:
                 logger.info(f"   [-] 🧪 [模拟] 将先通过 Avdb 提取链接再提交下载: {key} (tid={tid}) {title}")
@@ -2359,6 +3008,15 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
                 )
             else:
                 logger.info(f"   [-] ✅ [下载] {key} 已提交 (tid={sub['tid']}) {sub['title']}")
+            sub_size_updates = {}
+            if sub.get("size"):
+                sub_size_updates["source_size"] = sub["size"]
+            if sub.get("size_bytes"):
+                sub_size_updates["source_size_bytes"] = int(sub["size_bytes"])
+            if sub.get("file_count"):
+                sub_size_updates["source_file_count"] = int(sub["file_count"])
+            if sub.get("post_tid"):
+                sub_size_updates["source_post_tid"] = int(sub["post_tid"])
             ltx_store.upsert_item(
                 key,
                 source_count=sub["count"],
@@ -2372,6 +3030,7 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
                 download_state="submitted",
                 download_note=sub["note"],
                 submitted_at=time.time(),
+                **sub_size_updates,
             )
             details.append({"fanhao": key, "title": cand["title"], "state": "已提交下载", "note": sub["title"]})
         elif sub.get("link_pending") and sub.get("link_status") == "resolving":
@@ -2381,6 +3040,7 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
                 source_count=sub["count"],
                 source_link_pending=True,
                 source_link_status="resolving",
+                source_post_tid=int(sub.get("post_tid") or 0) or None,
                 source_note=sub["error"],
                 download_note=sub["error"],
             )
@@ -2392,6 +3052,7 @@ def _run_library_task(lib_id: str, trigger: str, dry_run: bool | None, mode: str
                 source_count=sub["count"],
                 source_link_pending=bool(sub.get("link_pending")),
                 source_link_status=str(sub.get("link_status") or ""),
+                source_post_tid=int(sub.get("post_tid") or 0) or None,
                 source_note=sub["error"] if sub.get("link_pending") else "",
                 download_state="failed",
                 download_note=sub["error"],
@@ -2782,6 +3443,7 @@ def _run_tab_scan(
         all_pending = all(_is_link_pending(r) for r in rows)
         pending_status = _link_status_of(rows[0]) if all_pending else ""
         pending_note = _pending_summary(rows[0]) if all_pending else ""
+        src_meta = _avdb_source_fields(rows[0], picked_section)
         ltx_store.upsert_item(
             key,
             source_state="found",
@@ -2794,6 +3456,7 @@ def _run_tab_scan(
             source_link_pending=all_pending,
             source_link_status=pending_status,
             source_note=pending_note,
+            **src_meta,
         )
         state_label = "找到待提取资源（仅扫描，不自动提取）" if all_pending else "找到资源（仅扫描，不自动下载）"
         details.append({"fanhao": key, "title": title_hint, "state": state_label, "note": pending_note or title})
@@ -2890,12 +3553,16 @@ def _default_lib(cfg: dict) -> dict:
 
 
 def download_by_fanhao(
-    fanhao: str, dry_run: bool | None = None, allow_extract: bool | None = None
+    fanhao: str,
+    dry_run: bool | None = None,
+    allow_extract: bool | None = None,
+    selected_tids: list[int] | None = None,
 ) -> dict:
     """手动为单个番号找 LTX 资源并提交下载（严格优先 avdb，无资源时按开关走 LTXLib 兜底）。
 
     ``allow_extract`` 为 None 时跟随 ``AVDB_AUTO_EXTRACT`` 配置；
     显式传入 True 时允许为 ``link_pending`` 条目触发 Avdb 提取链接并轮询等待提交。
+    ``selected_tids`` 可选，用于在多文件分集时指定只下载某几个文件 ID。
     """
     key = str(fanhao or "").strip().upper()
     if not key:
@@ -2917,6 +3584,20 @@ def download_by_fanhao(
     rows, picked_section, err = search_and_pick(cfg, token, key, lib)
     if err:
         return {"ok": False, "error": err, "fanhao": key}
+
+    # 断续恢复：若上次已记录 source_post_tid 且本次未查到现成链接，先只读查一次 post_tid 是否已出链
+    prev_post_tid = _num(item.get("source_post_tid"))
+    has_ready = any(not _is_link_pending(r) for r in rows) if rows else False
+    if prev_post_tid > 0 and not has_ready:
+        p_rows, p_err = avdb_post_torrents(cfg, token, prev_post_tid)
+        if not p_err and p_rows:
+            p_ready = _sort_by_size_desc([r for r in p_rows if not _is_link_pending(r)])
+            if p_ready:
+                logger.info(
+                    f"🧩 [LTX] 🔄 [断点续查] {key} 通过历史 post_tid={prev_post_tid} 找到 {len(p_ready)} 个已导出文件，直接复用提交"
+                )
+                rows = p_ready
+                picked_section = _section_of(p_ready[0]) or picked_section or str(item.get("source_section") or "")
 
     if not rows:
         if not is_ltxlib_enabled(cfg, lib):
@@ -3037,6 +3718,7 @@ def download_by_fanhao(
     all_pending = all(_is_link_pending(r) for r in rows)
     pending_status = _link_status_of(rows[0]) if all_pending else ""
     pending_note = _pending_summary(rows[0]) if all_pending else ""
+    src_meta = _avdb_source_fields(rows[0], picked_section)
 
     if dry_run:
         if not tid:
@@ -3054,6 +3736,7 @@ def download_by_fanhao(
             source_link_status=pending_status,
             source_note=pending_note,
             download_state="dry_run",
+            **src_meta,
         )
         ltx_store.save_state()
         if all_pending:
@@ -3071,6 +3754,10 @@ def download_by_fanhao(
             "count": len(rows),
             "link_pending": all_pending,
             "link_status": pending_status,
+            "size": src_meta["source_size"],
+            "size_bytes": src_meta["source_size_bytes"],
+            "file_count": src_meta["source_file_count"],
+            "post_tid": src_meta["source_post_tid"],
         }
 
     if all_pending and not eff_allow_extract:
@@ -3086,6 +3773,7 @@ def download_by_fanhao(
             source_link_pending=True,
             source_link_status=pending_status,
             source_note=pending_note,
+            **src_meta,
         )
         ltx_store.save_state()
         logger.info(f"🧩 [LTX] ⏸️ {key} 仅命中待提取链接，等待确认提取: {pending_note}")
@@ -3101,6 +3789,10 @@ def download_by_fanhao(
             "needs_extract_confirm": True,
             "error": pending_note,
             "note": pending_note,
+            "size": src_meta["source_size"],
+            "size_bytes": src_meta["source_size_bytes"],
+            "file_count": src_meta["source_file_count"],
+            "post_tid": src_meta["source_post_tid"],
         }
 
     sub = submit_with_fallback(
@@ -3112,6 +3804,7 @@ def download_by_fanhao(
         picked_section,
         allow_extract=eff_allow_extract,
         retry_on_attempted=True,
+        selected_tids=selected_tids,
     )
     ok = bool(sub["ok"])
     still_pending = bool(sub.get("link_pending"))
@@ -3122,6 +3815,12 @@ def download_by_fanhao(
         dl_state = None
     else:
         dl_state = "failed"
+    sub_meta = {
+        "source_size": sub.get("size") or src_meta["source_size"],
+        "source_size_bytes": int(sub.get("size_bytes") or src_meta["source_size_bytes"]),
+        "source_file_count": int(sub.get("file_count") or src_meta["source_file_count"]),
+        "source_post_tid": int(sub.get("post_tid") or src_meta["source_post_tid"]),
+    }
     ltx_store.upsert_item(
         key,
         source_state="found",
@@ -3137,6 +3836,7 @@ def download_by_fanhao(
         download_state=dl_state,
         download_note=sub["note"] if ok else sub["error"],
         submitted_at=time.time() if ok else None,
+        **sub_meta,
     )
     ltx_store.save_state()
     if ok:
@@ -3160,9 +3860,14 @@ def download_by_fanhao(
         "ok": ok,
         "fanhao": key,
         "tid": sub["tid"],
+        "post_tid": sub_meta["source_post_tid"],
         "title": sub["title"],
         "section": sub["section"],
         "count": sub["count"],
+        "size": sub_meta["source_size"],
+        "size_bytes": sub_meta["source_size_bytes"],
+        "file_count": sub_meta["source_file_count"],
+        "parts": sub.get("parts") or [],
         "note": sub["note"],
         "error": sub["error"],
         "fallback": sub["fallback"],
@@ -3656,7 +4361,13 @@ def selftest(cfg: dict) -> dict:
         if not token:
             info["error"] = tok_err
         else:
+            is_jwt = looks_like_jwt(token)
+            info["auth_mode"] = "jwt" if is_jwt else "api_key"
             info["token_source"] = "长期 Token" if cfg.get("AVDB_TOKEN") else "账号密码换取"
+            info["manual_target_ready"] = bool(
+                str(cfg.get("AVDB_DOWNLOADER") or "").strip()
+                and str(cfg.get("AVDB_SAVE_PATH") or "").strip()
+            )
             # 用一个已知存在的番号探一次搜索，验证权限与响应结构
             rows, s_err = avdb_search(cfg, token, "ABP-123", {"section": ""})
             if s_err:

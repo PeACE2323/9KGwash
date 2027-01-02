@@ -73,6 +73,11 @@ DEFAULT_LTX_CONFIG = {
     "AVDB_TOKEN": "",
     "AVDB_USER": "",
     "AVDB_PASS": "",
+    # 纯访问令牌模式手动下载目标（留空则走 JWT 按 AVDB 规则下载）
+    "AVDB_DOWNLOADER": "",
+    "AVDB_SAVE_PATH": "",
+    # 取链前最小体积门槛（GB，0 = 不限；定时/批量自动取链跳过低于此值的已知体积原帖）
+    "AVDB_EXTRACT_MIN_SIZE_GB": 0.0,
     # 「已经是 LTX 版」的判定关键字（文件名 / Emby 标签 / avdb 来源，不分大小写）
     "MARK_KEYWORDS": ["ltx"],
     # 启用的 avdb 资源板块及下载优先级（顺序即优先级，留空 = 不限板块）
@@ -449,6 +454,14 @@ def normalize_ltx_config(raw: dict) -> dict:
     out["AVDB_TOKEN"] = str(out.get("AVDB_TOKEN") or "").strip()
     out["AVDB_USER"] = str(out.get("AVDB_USER") or "").strip()
     out["AVDB_PASS"] = str(out.get("AVDB_PASS") or "")
+    out["AVDB_DOWNLOADER"] = str(out.get("AVDB_DOWNLOADER") or "").strip()
+    out["AVDB_SAVE_PATH"] = str(out.get("AVDB_SAVE_PATH") or "").strip()
+    try:
+        min_gb_raw = out.get("AVDB_EXTRACT_MIN_SIZE_GB")
+        min_gb_val = 0.0 if min_gb_raw is None or str(min_gb_raw).strip() == "" else float(min_gb_raw)
+        out["AVDB_EXTRACT_MIN_SIZE_GB"] = max(0.0, min(200.0, round(min_gb_val, 3)))
+    except (TypeError, ValueError):
+        out["AVDB_EXTRACT_MIN_SIZE_GB"] = 0.0
 
     out["MARK_KEYWORDS"] = _norm_keywords(out.get("MARK_KEYWORDS"))
     out["SECTIONS"] = _norm_sections(out.get("SECTIONS"))

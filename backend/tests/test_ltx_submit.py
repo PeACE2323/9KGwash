@@ -528,6 +528,15 @@ check(
 quota_msg = "⚠️ 额度不足，本次需 1，剩余额度 0。成功投稿可获得额度。\n未扣额度。"
 check("取链「额度不足」提示不误触发风控熔断", tg_submitter.detect_risk_or_ban(quota_msg) == "")
 check(
+    "Jasna 新格式「剩余 N 点」回执不误触发风控熔断",
+    tg_submitter.detect_risk_or_ban("⚠️ 额度不足，本次需 1 点，剩余 0 点。") == ""
+    and tg_submitter.detect_risk_or_ban("额度不足，需 2 点，剩余 1 点") == "",
+)
+check(
+    "无余额上下文的纯「额度不足」仍正常触发风控检测",
+    tg_submitter.detect_risk_or_ban("账号额度不足，请联系管理员") != "",
+)
+check(
     "expect_fanhao_status=True 拒绝纯 ED2K 查重消息",
     tg_submitter.parse_check_reply(fig1_ask_fh, ["🏠 返回面板"], fanhao="STARS-480", expect_fanhao_status=True)["matched"] is False,
 )
@@ -2816,7 +2825,7 @@ js_main = open(os.path.join(BASE, "app", "static", "js", "app.js"), "r", encodin
 js_sub = open(os.path.join(BASE, "app", "static", "js", "ltx_submit.js"), "r", encoding="utf-8").read()
 css = open(os.path.join(BASE, "app", "static", "css", "app.css"), "r", encoding="utf-8").read()
 
-check("版本号已升至 9.45.2", BASE_VERSION == "9.45.2", BASE_VERSION)
+check("版本号已升至 9.46.0", BASE_VERSION == "9.46.0", BASE_VERSION)
 check("HTML 含 Bot 超时、最大获取链接数与色花堂配置", 'id="ltxs-bot-timeout"' in html and 'id="ltxs-javdb-max-links"' in html and 'id="ltxs-sht-base"' in html and 'id="ltxs-sht-cookie"' in html and 'id="ltxs-sht-test-btn"' in html and 'id="ltxs-javdb-pages"' not in html)
 check("ltx_submit.js 含新配置与色花堂审图控件", "BOT_REPLY_TIMEOUT" in js_sub and "JAVDB_MAX_LINKS" in js_sub and "SEHUATANG_COOKIE" in js_sub and "submit_98t" in js_sub and "js-copy-ed2k" in js_sub and "js-sub-type" in js_sub and "js-sht-url" in js_sub)
 check("HTML 含每日离线上限输入框与徽章", 'id="ltxs-daily-offline-limit"' in html and 'id="ltxs-offline-daily-badge"' in html)

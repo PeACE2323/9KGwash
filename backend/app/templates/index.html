@@ -961,15 +961,23 @@
               </label>
               <label class="field">
                 <span>avdb 访问令牌 / JWT</span>
-                <input type="password" class="ctl" id="ltx-avdb-token" placeholder="有限权限；搜库需要 JWT">
+                <input type="password" class="ctl" id="ltx-avdb-token" placeholder="支持访问令牌（查/取链/手动下载）或 JWT">
               </label>
               <label class="field">
-                <span>avdb 账号（推荐）</span>
-                <input type="text" class="ctl" id="ltx-avdb-user" placeholder="填账号密码才能搜库下载">
+                <span>avdb 账号（可选）</span>
+                <input type="text" class="ctl" id="ltx-avdb-user" placeholder="填账号密码可按 AVDB 规则自动下载并读板块">
               </label>
               <label class="field">
                 <span>avdb 密码</span>
-                <input type="password" class="ctl" id="ltx-avdb-pass" placeholder="留空则只能用令牌">
+                <input type="password" class="ctl" id="ltx-avdb-pass" placeholder="留空则使用访问令牌">
+              </label>
+              <label class="field">
+                <span>avdb 下载器（纯令牌模式）</span>
+                <input type="text" class="ctl" id="ltx-avdb-downloader" placeholder="如 115 / clouddrive2；填账号密码时留空">
+              </label>
+              <label class="field">
+                <span>avdb 保存路径（纯令牌模式）</span>
+                <input type="text" class="ctl mono" id="ltx-avdb-save-path" placeholder="如 0 或目录路径；填账号密码时留空">
               </label>
             </div>
 
@@ -985,6 +993,13 @@
               <label class="field">
                 <span>单次最多提交下载数</span>
                 <input type="text" class="ctl" id="ltx-max-per-run" placeholder="30">
+              </label>
+              <label class="field">
+                <span>取链前最小体积（GB）
+                  <span class="help-dot" tabindex="0" role="note" aria-label="取链前最小体积说明"
+                        data-tip="0 表示不限。开启「自动提取待取链资源」后，定时补全与批量下载将跳过 Jasna 公布体积低于此门槛的待提取原帖，避免浪费点数；体积未知时不拦截。">?</span>
+                </span>
+                <input type="number" class="ctl" id="ltx-avdb-extract-min-gb" min="0" max="200" step="0.5" placeholder="0 表示不限，如 3.5">
               </label>
               <div class="field span-2">
                 <div class="ltx-field-head">

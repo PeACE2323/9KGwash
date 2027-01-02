@@ -117,6 +117,9 @@ _RISK_24H_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Jasna 新旧取链余额回执（如「剩余 0 点」「本次需 1 点，剩余 0 点」）
+_JASNA_POINT_RECEIPT_RE = re.compile(r"剩余\s*\d+(?:\.\d+)?\s*点")
+
 # 查重「阻塞 / 已收录」判断词
 _DUP_BLOCK_KEYWORDS = (
     "已收录相同文件",
@@ -194,6 +197,7 @@ def detect_risk_or_ban(text: str) -> str:
                 "成功投稿可获得额度" in body
                 or "未扣额度" in body
                 or ("本次需" in body and "剩余额度" in body)
+                or (("本次需" in body or "需 " in body or "需" in body) and _JASNA_POINT_RECEIPT_RE.search(body))
             ):
                 continue
             return f"Bot 返回疑似风控/限制文案（命中「{kw}」）"
